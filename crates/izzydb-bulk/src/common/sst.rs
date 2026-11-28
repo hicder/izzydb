@@ -214,6 +214,7 @@ pub fn compute_config_hash(config: &CollectionConfig) -> Result<u64> {
     }
     config.segment.seal_rows.hash(&mut h);
     config.segment.defer_column_build.hash(&mut h);
+    config.bit_sliced_index.hash(&mut h);
     schema.encode().hash(&mut h);
     Ok(h.finish())
 }

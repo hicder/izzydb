@@ -1,6 +1,6 @@
 //! Seal-time construction of per-segment bit-sliced indexes.
 //!
-//! `cf_bsi` stores one presence bitmap and up to eight value planes per
+//! `cf_bsi` stores one presence bitmap and up to 64 value planes per
 //! `(segment, attribute, 65,536-row chunk)`. The index is built when a segment is sealed
 //! (online writes) or emitted directly by the bulk importer, so it never adds per-insert
 //! read-modify-write amplification.

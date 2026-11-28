@@ -201,10 +201,16 @@ pub(crate) fn make_min_heap() -> BinaryHeap<HeapEntry> {
 }
 
 /// Ordered key for a queued leaf centroid.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 struct LeafKey {
     dist: f32,
     node_id: NodeId,
+}
+
+impl PartialEq for LeafKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
 }
 
 impl Eq for LeafKey {}
@@ -228,8 +234,16 @@ impl PartialOrd for LeafKey {
 /// Unlike the shared traversal heap, leaves never compete with internal nodes, and hopeless
 /// leaves are evicted instead of being sifted into an unbounded heap. Backed by an ordered set
 /// so both the nearest and the farthest queued leaf are available in `O(log n)`.
+///
+/// ```text
+/// let mut q = BoundedLeafQueue::new(64);
+/// q.push(HeapEntry { dist: 1.5, node_id: 9, level: 0 });
+/// assert_eq!(q.best_dist(), Some(1.5));
+/// ```
 pub(crate) struct BoundedLeafQueue {
+    /// Nearest `cap` queued leaves, ordered by `(dist, node_id)`.
     set: BTreeSet<LeafKey>,
+    /// Maximum number of retained leaves.
     cap: usize,
 }
 
@@ -270,14 +284,15 @@ impl BoundedLeafQueue {
             });
             return;
         }
-        if let Some(worst) = self.set.last()
-            && entry.dist < worst.dist
-        {
-            self.set.pop_last();
-            self.set.insert(LeafKey {
+        if let Some(worst) = self.set.last() {
+            let key = LeafKey {
                 dist: entry.dist,
                 node_id: entry.node_id,
-            });
+            };
+            if key < *worst {
+                self.set.pop_last();
+                self.set.insert(key);
+            }
         }
     }
 

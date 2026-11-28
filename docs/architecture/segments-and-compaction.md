@@ -78,7 +78,7 @@ Every mutation (`upsert`, `patch`, `delete`, and `*_batch`) executes inside one 
   2. Reads `old_row` from `cf_rows` (`RowView`) to decrement `default[0x06]` live attribute counts and FTS `TermRecord.doc_freq` + `FtsMeta` stats; never modifies sealed `cf_attr_postings`, `0x12` zone maps, or sealed `cf_fts_skips` chunks.
   3. If the collection has vectors and the old row had one, marks it stale by incrementing `AnnMeta.stale_rows` (deferred leaf vacuum; the vector is only deleted from the ANN tree eagerly if the old leaf happens to split/repack or when `vacuum_ann` scans it).
 - **Append new row (on `upsert` or `patch`):**
-  1. Allocates a fresh `new_row = (open_seg, local)` via `SegmentStore::alloc_row`, seals `open_seg` if `row_count >= seal_rows` (building `cf_columns` unless `defer_column_build` is true, plus `cf_bsi` planes when `bit_sliced_index` is enabled).
+  1. Allocates a fresh `new_row = (open_seg, local)` via `SegmentStore::alloc_row`, seals `open_seg` if `row_count >= seal_rows` (building `cf_columns` and, when `bit_sliced_index` is enabled, `cf_bsi` planes unless `defer_column_build` is true).
   2. Writes `cf_rows[new_row]`, `cf_id_map[doc_id] = new_row`, `cf_row_doc_ids`, optional `cf_vectors[new_row]`, inline `cf_attr_postings` + `0x06` counts + `0x12` zone widening, FTS blocks, and (on `patch`) carries over per-row detached attribute values from `old_row` to `new_row` (`upsert` does **not** carry over unmentioned detached columns).
   3. Routes into the global ANN tree (`ClusteringTree`), inserting `(new_row, quant_code)` (and reusing/evicting any dead slot in the target leaf).
 

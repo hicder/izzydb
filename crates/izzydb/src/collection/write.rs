@@ -16,7 +16,7 @@ use crate::attr_index::AttributeIndex;
 use crate::detached::{
     self,
 };
-use crate::filter_plan::{self};
+use crate::filter_plan::{self, FilterPlanTrace};
 use crate::fts_index::FtsIndex;
 use crate::segments::{RowIndexHook, RowResolver, SegmentStore};
 use crate::tree::AnnIndex;
@@ -275,12 +275,23 @@ impl Collection {
 
     /// Resolve all live `DocId`s matching `filter`, sorted ascending.
     pub fn resolve_filter_doc_ids(&self, filter: &Filter) -> Result<Vec<DocId>> {
+        let mut trace = FilterPlanTrace::default();
+        self.resolve_filter_doc_ids_with_trace(filter, &mut trace)
+    }
+
+    /// Resolve all live `DocId`s matching `filter` while recording planner diagnostics.
+    pub fn resolve_filter_doc_ids_with_trace(
+        &self,
+        filter: &Filter,
+        trace: &mut FilterPlanTrace,
+    ) -> Result<Vec<DocId>> {
         filter.validate(&self.schema)?;
-        let rowset = filter_plan::materialize_filter(
+        let rowset = filter_plan::materialize_filter_with_trace(
             &self.storage,
             &self.schema,
             filter,
             &self.fts_index,
+            trace,
         )?;
         let rows: Vec<RowId> = rowset.iter().collect();
         let mut doc_ids = RowResolver::resolve_all(&self.storage, &rows)?;

@@ -355,6 +355,9 @@ pub fn verify_collection_invariants(
     if config.vector.is_some() {
         verify_leaf_attrs(storage, mem_schema)?;
     }
+    if config.bit_sliced_index {
+        verify_bsi(storage, mem_schema, &seg_snap)?;
+    }
 
     // 4. Attribute postings, counts (0x06), zones (0x12), and cf_columns.
     let mut expected_zones: HashMap<(SegmentId, AttrId, u8), ZoneEntry> = HashMap::new();

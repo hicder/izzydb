@@ -352,6 +352,10 @@ impl PackedLeafNode {
         debug_assert_eq!(self.codes.len(), padded_slots * rabitq_words);
 
         let attr_len = self.attr_block.len();
+        assert!(
+            attr_len <= 0x00FF_FFFF,
+            "PackedLeafNode attr block too large: {attr_len} bytes"
+        );
         let total = LEAF_HEADER_LEN
             + mask_words * 8
             + padded_slots * (8 + rabitq_words * 8 + 8)

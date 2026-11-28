@@ -174,23 +174,27 @@ pub(super) fn build_ssts_timed(
     if let Some(tree) = built_tree.as_mut() {
         let n_docs = staged.docs_imported as usize;
         let seal_rows = config.collection.segment.seal_rows as usize;
-        let mut rows_by_row_id = Vec::with_capacity(n_docs);
+        let path = stage_dir.join("rows_by_row_id.bin");
+        let file = File::create(&path).map_err(map_io)?;
+        let mut writer = BufWriter::new(file);
+        let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
         let mut pos = 0usize;
         for leaf in &mut tree.leaves {
             for entry in &mut leaf.entries {
                 entry.row_id =
                     RowId::new((pos / seal_rows) as SegmentId, (pos % seal_rows) as LocalId);
-                rows_by_row_id.push(entry.vec_idx);
+                buf.extend_from_slice(&entry.vec_idx.to_le_bytes());
+                if buf.len() >= 60 * 1024 {
+                    writer.write_all(&buf).map_err(map_io)?;
+                    buf.clear();
+                }
                 pos += 1;
             }
         }
+        writer.write_all(&buf).map_err(map_io)?;
+        writer.flush().map_err(map_io)?;
+        drop(writer);
         debug_assert_eq!(pos, n_docs);
-        let path = stage_dir.join("rows_by_row_id.bin");
-        let mut buf = Vec::with_capacity(n_docs * 4);
-        for staged_row in rows_by_row_id {
-            buf.extend_from_slice(&staged_row.to_le_bytes());
-        }
-        fs::write(&path, &buf).map_err(map_io)?;
         staged.rows_by_row_id_path = Some(path);
     }
 

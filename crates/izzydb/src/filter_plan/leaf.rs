@@ -18,7 +18,9 @@ use izzydb_storage::leaf_attrs::{
 ///   -> And([Cmp(0, Lt, Float(10.0)), Eq(1, Bool(true))])
 /// ```
 pub(crate) struct LeafAttrFilter {
+    /// Leaf attribute specs in dense column order.
     specs: Vec<LeafAttrSpec>,
+    /// Compiled predicate indexing into `specs`.
     predicate: LeafPredicate,
 }
 

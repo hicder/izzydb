@@ -90,6 +90,17 @@ pub(super) fn load_postings_for_keys(
             },
         )?;
         Ok(finalize_seg_map(snap, by_seg))
+    } else if let [attr_key] = attr_keys {
+        let mut by_seg: BTreeMap<SegmentId, RoaringBitmap> = BTreeMap::new();
+        storage.visit_attr_postings_for_value(attr_key, |seg, bytes| {
+            if !snap.is_visible_segment(seg) {
+                return Ok(());
+            }
+            let dst = by_seg.entry(seg).or_default();
+            SegPostingView::parse(bytes)?.or_into(dst)?;
+            Ok(())
+        })?;
+        Ok(finalize_seg_map(snap, by_seg))
     } else {
         let mut accum: BTreeMap<SegmentId, SegBitsetAccum> = BTreeMap::new();
         for key in attr_keys {
@@ -247,6 +258,7 @@ pub(super) fn load_postings_range(
         for seg in eligible_segs.iter() {
             if let Some(bm) = load_bsi_segment(ctx.storage, ctx.snap, seg, attr_id, lo, hi)? {
                 resolved_segs.insert(seg);
+                ctx.trace.bsi_segments_evaluated += 1;
                 if !bm.is_empty() {
                     by_seg.insert(seg, bm);
                 }
@@ -256,6 +268,11 @@ pub(super) fn load_postings_range(
 
     let start_val = lo.map_or(&[][..], |(b, _)| b.as_slice());
     let mut visited_segs = RoaringBitmap::new();
+    for seg in resolved_segs.iter() {
+        visited_segs.insert(seg);
+    }
+    // Every eligible segment was answered by the BSI: no value-major posting scan is needed.
+    let bsi_resolved_all = entry.storage != ColumnStorage::Detached && resolved_segs == eligible_segs;
 
     if entry.storage == ColumnStorage::Detached {
         let col_gen = current_detached_gen(ctx.storage, attr_id)?;
@@ -309,31 +326,33 @@ pub(super) fn load_postings_range(
         )?;
     } else {
         let mut accum: BTreeMap<SegmentId, SegBitsetAccum> = BTreeMap::new();
-        ctx.storage.visit_attr_postings_range(
-            attr_id,
-            tag,
-            start_val,
-            |val_bytes, seg, bytes| {
-                if let Some((lo_b, lo_incl)) = lo
-                    && (val_bytes < lo_b.as_slice() || (!*lo_incl && val_bytes == lo_b.as_slice()))
-                {
-                    return Ok(true);
-                }
-                if let Some((hi_b, hi_incl)) = hi
-                    && (val_bytes > hi_b.as_slice() || (!*hi_incl && val_bytes == hi_b.as_slice()))
-                {
-                    return Ok(false);
-                }
-                if !eligible_segs.contains(seg) || resolved_segs.contains(seg) {
-                    return Ok(true);
-                }
-                visited_segs.insert(seg);
-                let view = SegPostingView::parse(bytes)?;
-                let acc = accum.entry(seg).or_default();
-                view.or_into_accum(acc)?;
-                Ok(true)
-            },
-        )?;
+        if !bsi_resolved_all {
+            ctx.storage.visit_attr_postings_range(
+                attr_id,
+                tag,
+                start_val,
+                |val_bytes, seg, bytes| {
+                    if let Some((lo_b, lo_incl)) = lo
+                        && (val_bytes < lo_b.as_slice() || (!*lo_incl && val_bytes == lo_b.as_slice()))
+                    {
+                        return Ok(true);
+                    }
+                    if let Some((hi_b, hi_incl)) = hi
+                        && (val_bytes > hi_b.as_slice() || (!*hi_incl && val_bytes == hi_b.as_slice()))
+                    {
+                        return Ok(false);
+                    }
+                    if !eligible_segs.contains(seg) || resolved_segs.contains(seg) {
+                        return Ok(true);
+                    }
+                    visited_segs.insert(seg);
+                    let view = SegPostingView::parse(bytes)?;
+                    let acc = accum.entry(seg).or_default();
+                    view.or_into_accum(acc)?;
+                    Ok(true)
+                },
+            )?;
+        }
         for (seg, acc) in accum {
             let rb = acc.into_roaring();
             let entry = by_seg.entry(seg).or_default();
@@ -437,14 +456,19 @@ fn load_bsi_segment(
         let keys: Vec<(SegmentId, AttrId, u32, u8)> =
             (0..width).map(|plane| (seg, attr_id, chunk, plane)).collect();
         let slices = storage.multi_get_bsi_planes_pinned(&keys)?;
-        let planes: Vec<(u8, Option<Box<[u64; BSI_WORDS]>>)> = keys
-            .iter()
-            .zip(slices.iter())
-            .map(|(&(_, _, _, plane), slice)| {
-                let decoded = slice.as_ref().and_then(|bytes| decode_plane(bytes));
-                (plane, decoded)
-            })
-            .collect();
+        let mut planes: Vec<(u8, Option<Box<[u64; BSI_WORDS]>>)> =
+            Vec::with_capacity(keys.len());
+        for (&(_, _, _, plane), slice) in keys.iter().zip(slices.iter()) {
+            let decoded = match slice.as_ref() {
+                Some(bytes) => Some(decode_plane(bytes).ok_or_else(|| {
+                    TreeError::CorruptedData(format!(
+                        "invalid cf_bsi value plane {plane} for seg {seg} attr {attr_id} chunk {chunk}"
+                    ))
+                })?),
+                None => None,
+            };
+            planes.push((plane, decoded));
+        }
         let chunk_bsi = BsiChunk::new(base, width, present, planes);
         let mut mask = match lo_bound {
             Some((lo, true)) => chunk_bsi.greater_equal(lo),

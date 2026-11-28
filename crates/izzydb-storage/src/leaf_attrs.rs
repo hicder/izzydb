@@ -321,10 +321,23 @@ impl LeafAttrBlock {
 pub struct LeafAttrView<'a> {
     /// Number of slots covered by every column.
     pub slot_cap: usize,
+    /// Columns in ascending `attr_id` order.
     columns: Vec<LeafAttrColumnView<'a>>,
 }
 
 impl<'a> LeafAttrView<'a> {
+    /// Build an empty view for a leaf that predates the colocated attribute block.
+    ///
+    /// All columns are treated as absent, which matches rows written before the attribute was
+    /// added to the schema.
+    #[inline]
+    pub fn empty(slot_cap: usize) -> Self {
+        Self {
+            slot_cap,
+            columns: Vec::new(),
+        }
+    }
+
     /// Parse `bytes` into a borrowed view.
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
         if bytes.is_empty() {
@@ -425,9 +438,13 @@ pub struct LeafAttrColumnView<'a> {
     pub attr_type: AttributeType,
     /// `1` for losslessly narrowed `f32` float columns, `0` otherwise.
     pub encoding: u8,
+    /// Number of slots covered by the column.
     slot_cap: usize,
+    /// Number of 64-bit words in the presence and bool masks.
     words: usize,
+    /// Little-endian presence mask bytes.
     present: &'a [u8],
+    /// Slot-aligned value payload after the presence mask.
     payload: &'a [u8],
 }
 
@@ -451,22 +468,18 @@ impl<'a> LeafAttrColumnView<'a> {
         let expected = match attr_type {
             AttributeType::Bool => words * 8,
             AttributeType::Int | AttributeType::Uint => {
-                if values.is_empty() {
-                    0
-                } else {
-                    if values.len() < 9 {
-                        return Err(TreeError::CorruptedData(
-                            "LeafAttrBlock integer column truncated".into(),
-                        ));
-                    }
-                    let width = values[8] as usize;
-                    if !matches!(width, 0 | 1 | 2 | 4 | 8) {
-                        return Err(TreeError::CorruptedData(format!(
-                            "invalid LeafAttrBlock delta width: {width}"
-                        )));
-                    }
-                    9 + slot_cap * width
+                if values.len() < 9 {
+                    return Err(TreeError::CorruptedData(
+                        "LeafAttrBlock integer column truncated".into(),
+                    ));
                 }
+                let width = values[8] as usize;
+                if !matches!(width, 0 | 1 | 2 | 4 | 8) {
+                    return Err(TreeError::CorruptedData(format!(
+                        "invalid LeafAttrBlock delta width: {width}"
+                    )));
+                }
+                9 + slot_cap * width
             }
             AttributeType::Float => match encoding {
                 0 => slot_cap * 8,
@@ -646,8 +659,11 @@ impl<'a> LeafAttrColumnView<'a> {
 /// ```
 #[derive(Debug, Clone)]
 pub struct LeafAttrBlockBuilder {
+    /// Number of slots covered by every column.
     slot_cap: usize,
+    /// Slot-aligned columns being accumulated.
     columns: Vec<LeafAttrColumn>,
+    /// Attribute specs in dense column order.
     specs: Vec<LeafAttrSpec>,
 }
 
@@ -674,10 +690,13 @@ impl LeafAttrBlockBuilder {
         match (spec.attr_type, value) {
             (AttributeType::Bool, AttributeValue::Bool(v)) => {
                 col.present[slot >> 6] |= 1u64 << (slot & 63);
-                if let LeafAttrValues::Bool(words) = &mut col.values
-                    && *v
-                {
-                    words[slot >> 6] |= 1u64 << (slot & 63);
+                if let LeafAttrValues::Bool(words) = &mut col.values {
+                    let bit = 1u64 << (slot & 63);
+                    if *v {
+                        words[slot >> 6] |= bit;
+                    } else {
+                        words[slot >> 6] &= !bit;
+                    }
                 }
                 true
             }
@@ -886,7 +905,9 @@ fn is_present_mask(mask: &[u64], slot: usize) -> bool {
 
 #[inline]
 fn delta_width(span: u64) -> u8 {
-    if span <= u8::MAX as u64 {
+    if span == 0 {
+        0
+    } else if span <= u8::MAX as u64 {
         1
     } else if span <= u16::MAX as u64 {
         2
@@ -1048,7 +1069,7 @@ impl NodeSummary {
 
     /// Encode this summary.
     pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(9 + self.attrs.len() * 28);
+        let mut buf = Vec::with_capacity(8 + self.attrs.len() * 32);
         buf.push(NODE_SUMMARY_VERSION);
         buf.push(u8::from(self.complete));
         buf.extend_from_slice(&self.row_count.to_le_bytes());
@@ -1092,7 +1113,7 @@ impl NodeSummary {
         let mut off = 8;
         let mut attrs = Vec::with_capacity(count);
         for _ in 0..count {
-            if off + 28 > bytes.len() {
+            if off + 32 > bytes.len() {
                 return Err(TreeError::CorruptedData(
                     "NodeSummary attribute truncated".into(),
                 ));
@@ -1199,5 +1220,54 @@ mod tests {
         assert_eq!(summary.attr(2).unwrap().present_count, 1);
         let decoded_summary = NodeSummary::decode(&summary.encode()).unwrap();
         assert_eq!(decoded_summary, summary);
+    }
+
+    #[test]
+    fn bool_overwrite_clears_the_bit_and_presence_survives() {
+        let specs = [LeafAttrSpec {
+            attr_id: 0,
+            attr_type: AttributeType::Bool,
+        }];
+        let mut builder = LeafAttrBlockBuilder::new(&specs, 2);
+        builder.set(0, 0, &AttributeValue::Bool(true));
+        builder.set(0, 0, &AttributeValue::Bool(false));
+        let block = builder.finish();
+        let col = block.column(0).unwrap();
+        assert_eq!(col.value_at(0), Some(LeafAttrValue::Bool(false)));
+        assert!(col.is_present(0));
+    }
+
+    #[test]
+    fn truncated_integer_payload_is_rejected() {
+        // Version + slot_cap=1 + count=1, then an Int column with only a presence mask.
+        let mut bytes = vec![LEAF_ATTR_BLOCK_VERSION];
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.push(AttributeType::Int.as_u8());
+        bytes.push(0);
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        assert!(LeafAttrView::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn truncated_node_summary_attribute_is_rejected() {
+        let summary = NodeSummary {
+            row_count: 1,
+            attrs: vec![AttrSummary {
+                attr_id: 0,
+                attr_type: AttributeType::Int,
+                present_count: 1,
+                has_values: true,
+                min: 1,
+                max: 1,
+                bits: 0,
+            }],
+            complete: true,
+        };
+        let mut bytes = summary.encode();
+        bytes.truncate(bytes.len() - 4);
+        assert!(NodeSummary::decode(&bytes).is_err());
     }
 }

@@ -25,7 +25,9 @@ use crate::columns::force_row_fallback_enabled;
 ///   -> ColumnPredicate::Cmp(0, CmpOp::Lt, ColRhs::Float(60.0))
 /// ```
 pub(crate) struct CompiledColumnFilter {
+    /// Dense attribute slots referenced by `predicate`, in ascending `AttrId` order.
     attrs: Vec<AttrId>,
+    /// Predicate tree indexing into `attrs`.
     predicate: ColumnPredicate,
 }
 
@@ -61,8 +63,15 @@ impl CompiledColumnFilter {
 }
 
 /// Query-local column filter that batches `cf_columns` lookups for sorted candidate rows.
+///
+/// ```text
+/// let filter = ColumnFilter::new(&schema, &Filter::Gte("score", 60.0.into())).unwrap();
+/// let hits = filter.match_candidates(&storage, &snap, &sorted_rows)?;
+/// ```
 pub(crate) struct ColumnFilter<'a> {
+    /// Compiled predicate evaluated against `cf_columns` blocks.
     compiled: CompiledColumnFilter,
+    /// Original filter kept for diagnostics and future fallback decisions.
     _filter: &'a Filter,
 }
 
@@ -476,7 +485,8 @@ pub(super) fn try_eval_column_filter_segment(
             keys.push((seg, attr, blk));
         }
     }
-    let slices = storage.multi_get_column_blocks_pinned(&keys, attrs.len() == 1)?;
+    // `keys` is emitted in ascending `(seg, attr, block)` order regardless of attribute count.
+    let slices = storage.multi_get_column_blocks_pinned(&keys, true)?;
 
     let num_blocks = by_block.len();
     let mut out = RoaringBitmap::new();

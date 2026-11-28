@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use izzydb::bsi_codec::{BSI_BASE_PLANE, BSI_PRESENT_PLANE};
 use izzydb::{
     AttributeType, Attributes, Collection, CollectionConfig, DistanceMetric, Document, Filter,
-    Liveness, ScalarValue, SearchOptions, TreeConfig,
+    FilterPlanTrace, FilteredSearchRegime, Liveness, ScalarValue, SearchOptions, TreeConfig,
 };
 
 fn config(seal_rows: u32, bsi: bool) -> CollectionConfig {
@@ -107,6 +107,7 @@ fn leaf_attrs_survive_churn_reopen_and_search_only_returns_matches() {
 
     let base_opts = SearchOptions::new(10, 8)
         .with_rerank(64)
+        .with_exact_scan_threshold(0)
         .with_max_expanded_leaves(512);
     let pruned_opts = base_opts.with_summary_pruning(true);
 
@@ -118,7 +119,18 @@ fn leaf_attrs_survive_churn_reopen_and_search_only_returns_matches() {
             .collect();
         assert!(!matched.is_empty());
         let query = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let hits = col.search(&query, base_opts, Some(filter)).unwrap();
+        let mut trace = FilterPlanTrace::default();
+        let hits = col
+            .search_with_trace(&query, base_opts, Some(filter), &mut trace)
+            .unwrap();
+        assert!(
+            matches!(
+                trace.regime,
+                Some(FilteredSearchRegime::MaskedTraversal | FilteredSearchRegime::PostFilter)
+            ),
+            "leaf fast path was not exercised: {:?}",
+            trace.regime
+        );
         let pruned = col.search(&query, pruned_opts, Some(filter)).unwrap();
         assert_eq!(
             hits.iter().map(|h| h.id).collect::<Vec<_>>(),
@@ -215,6 +227,136 @@ fn bit_sliced_range_parity_and_fallback() {
         assert_eq!(col.resolve_filter_doc_ids(&filter).unwrap(), first);
         col.verify_invariants().unwrap();
     }
+}
+
+#[test]
+fn bit_sliced_range_uses_bsi_for_high_cardinality_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut col = Collection::open(dir.path(), config(256, true)).unwrap();
+    let docs: Vec<Document> = (0..2_500u64)
+        .map(|id| {
+            let mut attributes = Attributes::new();
+            attributes.insert("rank".into(), (id as i64 * 2 - 2_500).into());
+            Document {
+                id,
+                embedding: Some(vec![
+                    (id % 251) as f32,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]),
+                attributes,
+            }
+        })
+        .collect();
+    for chunk in docs.chunks(256) {
+        col.upsert_batch(chunk).unwrap();
+    }
+
+    // Spanning > 1,024 distinct values makes the planner prefer BSI plane reads.
+    let filter = Filter::And(vec![
+        Filter::Gte("rank".into(), (-5_000i64).into()),
+        Filter::Lt("rank".into(), 5_000i64.into()),
+    ]);
+    let mut trace = FilterPlanTrace::default();
+    let got = col
+        .resolve_filter_doc_ids_with_trace(&filter, &mut trace)
+        .unwrap();
+    let expected: Vec<u64> = (0..2_500u64).collect();
+    assert_eq!(got, expected);
+    assert!(
+        trace.bsi_segments_evaluated > 0,
+        "BSI range path never ran: {trace:?}"
+    );
+
+    // Narrow the range across distinct values and confirm parity with row semantics.
+    for (lo, hi) in [(-100i64, 900i64), (0, 4_000), (-2_500, -2_400)] {
+        let filter = Filter::And(vec![
+            Filter::Gte("rank".into(), lo.into()),
+            Filter::Lte("rank".into(), hi.into()),
+        ]);
+        let got: HashSet<u64> = col
+            .resolve_filter_doc_ids(&filter)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let expected: HashSet<u64> = (0..2_500u64)
+            .filter(|&id| {
+                let rank = id as i64 * 2 - 2_500;
+                rank >= lo && rank <= hi
+            })
+            .collect();
+        assert_eq!(got, expected, "range {lo}..={hi}");
+    }
+}
+
+#[test]
+fn negated_union_is_not_pruned_by_a_saturated_estimate() {
+    let (_dir, col) = build(50, true);
+    // `IsNotNull(rank) OR IsNotNull(qty)` has an upper-bound estimate of every live row, so
+    // the naive complement estimate is zero. Rows where both attributes are null still match.
+    let filter = Filter::Not(Box::new(Filter::Or(vec![
+        Filter::IsNotNull("rank".into()),
+        Filter::IsNotNull("qty".into()),
+    ])));
+    let expected: Vec<u64> = (0..600u64)
+        .filter(|&id| id.is_multiple_of(11) && id.is_multiple_of(13))
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(col.resolve_filter_doc_ids(&filter).unwrap(), expected);
+
+    let query = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let opts = SearchOptions::new(8, 8)
+        .with_exact_scan_threshold(0)
+        .with_max_expanded_leaves(64);
+    let hits = col.search(&query, opts, Some(&filter)).unwrap();
+    assert!(!hits.is_empty());
+    for hit in hits {
+        assert!(expected.contains(&hit.id));
+    }
+}
+
+#[test]
+fn schema_evolution_without_leaf_blocks_keeps_search_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tree = TreeConfig::new(8, DistanceMetric::L2Squared);
+    tree.min_leaf_size = 4;
+    tree.max_leaf_size = 16;
+    let base = CollectionConfig::new(tree).with_seal_rows(32);
+    {
+        let mut col = Collection::open(dir.path(), base.clone()).unwrap();
+        let docs: Vec<Document> = (0..200u64)
+            .map(|id| Document {
+                id,
+                embedding: Some(vec![(id % 31) as f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                attributes: Attributes::new(),
+            })
+            .collect();
+        col.upsert_batch(&docs).unwrap();
+    }
+
+    // Old leaves predate the colocated attribute block; a newly declared filterable attribute
+    // must be treated as null for every pre-existing row instead of failing to parse.
+    let evolved = base.with_attribute("rank", AttributeType::Int, true);
+    let col = Collection::open(dir.path(), evolved).unwrap();
+    col.verify_invariants().unwrap();
+    let matched = col
+        .resolve_filter_doc_ids(&Filter::IsNull("rank".into()))
+        .unwrap();
+    assert_eq!(matched.len(), 200);
+
+    let query = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let opts = SearchOptions::new(8, 8)
+        .with_exact_scan_threshold(0)
+        .with_max_expanded_leaves(128);
+    let hits = col
+        .search(&query, opts, Some(&Filter::IsNull("rank".into())))
+        .unwrap();
+    assert_eq!(hits.len(), 8);
 }
 
 #[test]

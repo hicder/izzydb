@@ -421,4 +421,19 @@ impl Storage {
             .get_cf(cf, crate::bsi::bsi_key(seg, attr_id, chunk, plane))
             .map_err(map_db_err)
     }
+
+    /// Visit every `cf_bsi` plane in key order.
+    pub fn visit_bsi_planes(
+        &self,
+        mut visit: impl FnMut(SegmentId, AttrId, u32, u8, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let cf = self.cf(CF_BSI)?;
+        for item in self.db.iterator_cf(cf, IteratorMode::Start) {
+            let (key, value) = item.map_err(map_db_err)?;
+            let (seg, attr_id, chunk, plane) = crate::bsi::decode_bsi_key(&key)
+                .ok_or_else(|| TreeError::CorruptedData("invalid cf_bsi key".into()))?;
+            visit(seg, attr_id, chunk, plane, &value)?;
+        }
+        Ok(())
+    }
 }
