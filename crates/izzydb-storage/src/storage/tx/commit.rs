@@ -185,29 +185,23 @@ impl<'a> TxContext<'a> {
         let mut dirty_leaf_ids: Vec<NodeId> = self.dirty_leaf.iter().copied().collect();
         dirty_leaf_ids.sort_unstable();
 
+        let mut pending: Vec<(NodeId, Option<NodeId>, usize)> = Vec::new();
+        let mut row_slots: std::collections::HashMap<RowId, Vec<(usize, usize)>> =
+            std::collections::HashMap::new();
+
         for leaf_id in dirty_leaf_ids {
             let parent = match self.leaf_nodes.get(&leaf_id).and_then(|o| o.as_ref()) {
                 Some(leaf) => {
-                    let mut builder = LeafAttrBlockBuilder::new(&specs, leaf.slot_cap);
+                    let idx = pending.len();
                     for slot in 0..leaf.slot_cap {
                         if !leaf.is_live(slot) {
                             continue;
                         }
                         let row = leaf.row_id(slot);
                         let resolved = self.resolve_row(row).unwrap_or(row);
-                        let Some(bytes) = self.get_row_bytes(resolved)? else {
-                            continue;
-                        };
-                        let view = RowView::parse(&bytes)?;
-                        builder.set_from_row_view(slot, &view)?;
+                        row_slots.entry(resolved).or_default().push((idx, slot));
                     }
-                    let block = builder.finish();
-                    let bytes = block.encode();
-                    let view = LeafAttrView::parse(&bytes)?;
-                    let summary = NodeSummary::from_leaf(&view, leaf.slot_cap as u32);
-                    batch.put_node_summary(leaf_id, &summary);
-                    leaf_attrs.insert(leaf_id, bytes);
-                    updates.insert(leaf_id, Some(summary));
+                    pending.push((leaf_id, leaf.parent_id, leaf.slot_cap));
                     leaf.parent_id
                 }
                 None => {
@@ -220,6 +214,55 @@ impl<'a> TxContext<'a> {
             while let Some(pid) = p {
                 affected_internals.insert(pid);
                 p = self.internal_node_parent(pid);
+            }
+        }
+
+        if !pending.is_empty() {
+            let mut builders: Vec<LeafAttrBlockBuilder> = pending
+                .iter()
+                .map(|&(_, _, slot_cap)| LeafAttrBlockBuilder::new(&specs, slot_cap))
+                .collect();
+
+            // Apply rows already staged in this transaction directly, then batch every remaining
+            // leaf slot's row lookup into one sorted multi-get per chunk.
+            let mut to_fetch: Vec<RowId> = Vec::new();
+            for (&row, slots) in &row_slots {
+                match self.dirty_rows.get(&row) {
+                    Some(Some(bytes)) => {
+                        let view = RowView::parse(bytes)?;
+                        for &(leaf_idx, slot) in slots {
+                            builders[leaf_idx].set_from_row_view(slot, &view)?;
+                        }
+                    }
+                    Some(None) => {}
+                    None => to_fetch.push(row),
+                }
+            }
+            to_fetch.sort_unstable();
+            to_fetch.dedup();
+            for chunk in to_fetch.chunks(4096) {
+                let slices = self.storage.multi_get_row_bytes_pinned(chunk)?;
+                for (&row, opt_slice) in chunk.iter().zip(slices.iter()) {
+                    let Some(slice) = opt_slice.as_ref() else {
+                        continue;
+                    };
+                    let view = RowView::parse(slice)?;
+                    if let Some(slots) = row_slots.get(&row) {
+                        for &(leaf_idx, slot) in slots {
+                            builders[leaf_idx].set_from_row_view(slot, &view)?;
+                        }
+                    }
+                }
+            }
+
+            for ((leaf_id, _, slot_cap), builder) in pending.into_iter().zip(builders) {
+                let block = builder.finish();
+                let bytes = block.encode();
+                let view = LeafAttrView::parse(&bytes)?;
+                let summary = NodeSummary::from_leaf(&view, slot_cap as u32);
+                batch.put_node_summary(leaf_id, &summary);
+                leaf_attrs.insert(leaf_id, bytes);
+                updates.insert(leaf_id, Some(summary));
             }
         }
 

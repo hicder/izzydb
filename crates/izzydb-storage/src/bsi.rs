@@ -104,8 +104,11 @@ pub fn decode_base(bytes: &[u8]) -> Option<(u64, u8)> {
 /// ```
 #[derive(Debug)]
 pub struct BsiChunkBuilder {
+    /// Presence bitmap for values inserted into this chunk.
     presence: Box<[u64; BSI_WORDS]>,
+    /// Raw `u64` value per local row (zero for absent rows).
     values: Vec<u64>,
+    /// Number of distinct present rows.
     count: usize,
 }
 
@@ -134,9 +137,11 @@ impl BsiChunkBuilder {
         }
         let word = local >> 6;
         let bit = 1u64 << (local & 63);
+        if self.presence[word] & bit == 0 {
+            self.count += 1;
+        }
         self.presence[word] |= bit;
         self.values[local] = value;
-        self.count += 1;
     }
 
     /// Returns `true` when no row was inserted.
@@ -150,19 +155,19 @@ impl BsiChunkBuilder {
     /// The presence bitmap and base/width record are always emitted, so a chunk with no values
     /// still marks the segment as having a BSI (`present == 0` means no matches).
     pub fn encode_planes(&self) -> Vec<(u8, Vec<u8>)> {
-        let mut base = u64::MAX;
+        let mut min = u64::MAX;
         let mut max = 0u64;
         for (local, &value) in self.values.iter().enumerate() {
             if !is_present(self.presence.as_slice(), local) {
                 continue;
             }
-            base = base.min(value);
+            min = min.min(value);
             max = max.max(value);
         }
-        let (base, span) = if base == u64::MAX {
+        let (base, span) = if self.count == 0 {
             (0, 0)
         } else {
-            (base, max - base)
+            (min, max - min)
         };
         let width = if span == 0 {
             0
@@ -194,7 +199,10 @@ impl BsiChunkBuilder {
             }
         }
         for (plane, words) in planes.iter().enumerate() {
-            out.push((plane as u8, encode_words(words)));
+            // All-zero planes decode as zero; omitting them keeps sparse chunks small.
+            if words.iter().any(|&word| word != 0) {
+                out.push((plane as u8, encode_words(words)));
+            }
         }
         out
     }
@@ -310,24 +318,31 @@ impl BsiChunk {
         lt
     }
 
-    /// Compute the rows with `value == bound` (present rows only).
-    fn eq(&self, bound: u64) -> [u64; BSI_WORDS] {
+    /// Compute the rows with `value <= bound` (present rows only).
+    ///
+    /// Evaluated in one top-down plane pass: `lt` accumulates the rows that first differ from
+    /// `bound` with a zero bound bit, while `eq` tracks the rows still equal to the bound prefix.
+    fn le(&self, bound: u64) -> [u64; BSI_WORDS] {
+        let mut le = [0u64; BSI_WORDS];
         if bound < self.base {
-            return [0u64; BSI_WORDS];
+            return le;
         }
-        let delta = bound - self.base;
-        if self.span_limit().is_some_and(|limit| delta > limit) {
-            return [0u64; BSI_WORDS];
+        let delta_bound = bound - self.base;
+        if self.span_limit().is_some_and(|limit| delta_bound > limit) {
+            return *self.present;
         }
         let mut eq = *self.present;
-        for bit in 0..self.width as usize {
+        for bit in (0..self.width as usize).rev() {
             let plane = self.planes[bit].as_deref();
-            let want = (delta >> bit) & 1;
-            for i in 0..BSI_WORDS {
-                let p = plane.map_or(0, |p| p[i]);
-                if want == 1 {
+            if ((delta_bound >> bit) & 1) == 1 {
+                for i in 0..BSI_WORDS {
+                    let p = plane.map_or(0, |p| p[i]);
+                    le[i] |= eq[i] & !p;
                     eq[i] &= p;
-                } else {
+                }
+            } else {
+                for i in 0..BSI_WORDS {
+                    let p = plane.map_or(0, |p| p[i]);
                     eq[i] &= !p;
                 }
             }
@@ -335,7 +350,10 @@ impl BsiChunk {
                 break;
             }
         }
-        eq
+        for i in 0..BSI_WORDS {
+            le[i] |= eq[i];
+        }
+        le
     }
 
     /// Rows where `value < bound`.
@@ -345,12 +363,7 @@ impl BsiChunk {
 
     /// Rows where `value <= bound`.
     pub fn less_equal(&self, bound: u64) -> [u64; BSI_WORDS] {
-        let mut lt = self.lt(bound);
-        let eq = self.eq(bound);
-        for i in 0..BSI_WORDS {
-            lt[i] |= eq[i];
-        }
-        lt
+        self.le(bound)
     }
 
     /// Rows where `value >= bound`.
@@ -365,7 +378,7 @@ impl BsiChunk {
 
     /// Rows where `value > bound`.
     pub fn greater_than(&self, bound: u64) -> [u64; BSI_WORDS] {
-        let le = self.less_equal(bound);
+        let le = self.le(bound);
         let mut out = *self.present;
         for i in 0..BSI_WORDS {
             out[i] &= !le[i];
@@ -470,5 +483,35 @@ mod tests {
         let mut bitmap = roaring::RoaringBitmap::new();
         BsiChunk::to_bitmap(&mask, 0, &mut bitmap);
         assert_eq!(bitmap.iter().collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    #[test]
+    fn bsi_max_value_is_not_mistaken_for_an_empty_chunk() {
+        // `u64::MAX` is both the internal "no values" sentinel and a valid encoded value
+        // (`Int(i64::MAX)` / `Uint(u64::MAX)`).
+        let chunk = build(&[(0, u64::MAX), (3, u64::MAX)]);
+        assert_eq!(chunk.base, u64::MAX);
+        assert_eq!(chunk.width, 0);
+
+        let mut bitmap = roaring::RoaringBitmap::new();
+        BsiChunk::to_bitmap(&chunk.less_equal(u64::MAX), 0, &mut bitmap);
+        assert_eq!(bitmap.iter().collect::<Vec<_>>(), vec![0, 3]);
+        assert!(chunk.less_than(u64::MAX).iter().all(|&w| w == 0));
+    }
+
+    #[test]
+    fn bsi_empty_chunk_encodes_zero_base() {
+        let builder = BsiChunkBuilder::new();
+        assert!(builder.is_empty());
+        let encoded = builder.encode_planes();
+        let (base, width) = decode_base(
+            &encoded
+                .iter()
+                .find(|(p, _)| *p == BSI_BASE_PLANE)
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!((base, width), (0, 0));
     }
 }

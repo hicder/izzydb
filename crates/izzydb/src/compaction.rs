@@ -307,21 +307,26 @@ where
         .cloned()
         .collect();
     let detached_gens = all_detached_gens(&coll.storage)?;
-    let bsi_specs: Vec<(AttrId, izzydb_core::schema::AttributeType)> = schema
-        .entries()
-        .iter()
-        .filter(|e| {
-            e.storage == ColumnStorage::Inline
-                && e.filterable
-                && matches!(
-                    e.attr_type,
-                    izzydb_core::schema::AttributeType::Int
-                        | izzydb_core::schema::AttributeType::Uint
-                        | izzydb_core::schema::AttributeType::Float
-                )
-        })
-        .map(|e| (e.id, e.attr_type))
-        .collect();
+    let bsi_specs: Vec<(AttrId, izzydb_core::schema::AttributeType)> = if coll.config.bit_sliced_index
+    {
+        schema
+            .entries()
+            .iter()
+            .filter(|e| {
+                e.storage == ColumnStorage::Inline
+                    && e.filterable
+                    && matches!(
+                        e.attr_type,
+                        izzydb_core::schema::AttributeType::Int
+                            | izzydb_core::schema::AttributeType::Uint
+                            | izzydb_core::schema::AttributeType::Float
+                    )
+            })
+            .map(|e| (e.id, e.attr_type))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let fts_entries: Vec<SchemaEntry> = schema.fts_entries().cloned().collect();
     let fts_analyzers: Vec<FtsAnalyzer> = fts_entries

@@ -1,7 +1,11 @@
 /// Squared Euclidean distance `sum((a[i] - b[i])^2)` using runtime-dispatched SIMD.
 #[inline]
 pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "l2_squared requires equally sized slices"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -26,7 +30,11 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
 /// Inner product `sum(a[i] * b[i])` using runtime-dispatched SIMD.
 #[inline]
 pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "dot_product requires equally sized slices"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -52,7 +60,15 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 /// without requiring 4-byte alignment on `b_bytes`.
 #[inline]
 pub fn l2_squared_bytes(a: &[f32], b_bytes: &[u8]) -> f32 {
-    debug_assert_eq!(a.len() * 4, b_bytes.len());
+    assert_eq!(
+        a.len(),
+        b_bytes.len() / 4,
+        "l2_squared_bytes requires b_bytes to hold exactly one f32 per a element"
+    );
+    assert!(
+        b_bytes.len().is_multiple_of(4),
+        "l2_squared_bytes requires a multiple-of-four byte length"
+    );
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -88,7 +104,15 @@ pub fn l2_squared_bytes(a: &[f32], b_bytes: &[u8]) -> f32 {
 /// without requiring 4-byte alignment on `b_bytes`.
 #[inline]
 pub fn dot_product_bytes(a: &[f32], b_bytes: &[u8]) -> f32 {
-    debug_assert_eq!(a.len() * 4, b_bytes.len());
+    assert_eq!(
+        a.len(),
+        b_bytes.len() / 4,
+        "dot_product_bytes requires b_bytes to hold exactly one f32 per a element"
+    );
+    assert!(
+        b_bytes.len().is_multiple_of(4),
+        "dot_product_bytes requires a multiple-of-four byte length"
+    );
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -130,7 +154,22 @@ pub fn l2_squared_batch(a: &[f32], bs: &[f32], dim: usize, out: &mut [f32]) {
         out.fill(0.0);
         return;
     }
-    debug_assert_eq!(bs.len(), out.len() * dim);
+    assert!(
+        a.len() >= dim,
+        "l2_squared_batch query length {} < dim {dim}",
+        a.len()
+    );
+    let expected = out
+        .len()
+        .checked_mul(dim)
+        .expect("l2_squared_batch output length overflow");
+    assert_eq!(
+        bs.len(),
+        expected,
+        "l2_squared_batch requires bs.len() == out.len() * dim"
+    );
+    // The SIMD kernels read exactly `dim` query elements; ignore any padded tail.
+    let a = &a[..dim];
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -168,7 +207,22 @@ pub fn dot_product_batch(a: &[f32], bs: &[f32], dim: usize, out: &mut [f32]) {
         out.fill(0.0);
         return;
     }
-    debug_assert_eq!(bs.len(), out.len() * dim);
+    assert!(
+        a.len() >= dim,
+        "dot_product_batch query length {} < dim {dim}",
+        a.len()
+    );
+    let expected = out
+        .len()
+        .checked_mul(dim)
+        .expect("dot_product_batch output length overflow");
+    assert_eq!(
+        bs.len(),
+        expected,
+        "dot_product_batch requires bs.len() == out.len() * dim"
+    );
+    // The SIMD kernels read exactly `dim` query elements; ignore any padded tail.
+    let a = &a[..dim];
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -928,6 +982,22 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn batch_functions_ignore_a_padded_query_tail() {
+        let dim = 8usize;
+        let mut a: Vec<f32> = (0..dim).map(|i| i as f32 + 1.0).collect();
+        a.extend_from_slice(&[999.0; 8]);
+        let flat: Vec<f32> = (0..3 * dim).map(|i| (i % 7) as f32 - 2.0).collect();
+        let mut l2 = vec![0.0f32; 3];
+        let mut dot = vec![0.0f32; 3];
+        l2_squared_batch(&a, &flat, dim, &mut l2);
+        dot_product_batch(&a, &flat, dim, &mut dot);
+        for (idx, chunk) in flat.chunks_exact(dim).enumerate() {
+            assert_eq!(l2[idx], l2_squared_scalar(&a[..dim], chunk));
+            assert_eq!(dot[idx], dot_product_scalar(&a[..dim], chunk));
         }
     }
 }

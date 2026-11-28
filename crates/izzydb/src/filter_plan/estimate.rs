@@ -376,10 +376,9 @@ pub(super) fn eval_plan(ctx: &mut PlanCtx<'_>, node: &CompiledNode) -> Result<(F
             }
         }
         CompiledNode::Not(child, orig) => {
+            // `estimate_node(Not)` is a *lower* bound on the complement (it subtracts an upper
+            // bound for the child), so a zero estimate must not be treated as an empty plan.
             let est = estimate_node(ctx, node)?;
-            if est == 0 {
-                return Ok((FilterPlan::Empty, 0));
-            }
             if est > ctx.materialize_limit {
                 return Ok((
                     FilterPlan::Lazy {
@@ -414,10 +413,9 @@ pub(super) fn eval_plan(ctx: &mut PlanCtx<'_>, node: &CompiledNode) -> Result<(F
         CompiledNode::And(children, orig) => {
             let mut estimated: Vec<(u64, &CompiledNode)> = Vec::with_capacity(children.len());
             for ch in children {
+                // Do not short-circuit on a zero child estimate: `Not` estimates are lower
+                // bounds, so a zero can still have matching rows.
                 let est = estimate_node(ctx, ch)?;
-                if est == 0 {
-                    return Ok((FilterPlan::Empty, 0));
-                }
                 estimated.push((est, ch));
             }
             estimated.sort_unstable_by_key(|&(est, _)| est);
@@ -492,9 +490,7 @@ pub(super) fn eval_plan(ctx: &mut PlanCtx<'_>, node: &CompiledNode) -> Result<(F
         }
         CompiledNode::Or(children, orig) => {
             let est = estimate_node(ctx, node)?;
-            if est == 0 {
-                return Ok((FilterPlan::Empty, 0));
-            }
+            // As with `And`, a zero estimate from a `Not` child is not proof of emptiness.
             if est > ctx.materialize_limit {
                 return Ok((
                     FilterPlan::Lazy {

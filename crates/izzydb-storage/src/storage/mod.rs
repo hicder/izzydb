@@ -176,6 +176,7 @@ pub struct Storage {
 /// ```
 #[derive(Debug, Default)]
 pub struct NodeSummaryCache {
+    /// Sparse `NodeId`-indexed summaries.
     entries: Vec<Option<Arc<NodeSummary>>>,
 }
 

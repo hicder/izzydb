@@ -110,7 +110,6 @@ pub(super) fn cf_tuning(cf_name: &str) -> CfTuning {
             tuning.bloom = false;
             tuning.two_level_index = true;
             tuning.block_size = LARGE_CF_BLOCK_SIZE;
-            tuning.uncompressed = true;
             tuning.data_block_hash = true;
         }
         CF_ROW_DOC_IDS => {

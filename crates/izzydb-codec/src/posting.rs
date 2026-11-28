@@ -27,6 +27,7 @@ pub const SEG_BITSET_BITS: usize = SEG_BITSET_WORDS * 64;
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct SegBitsetAccum {
+    /// Lazy 65,536-bit chunks indexed by `local / SEG_BITSET_BITS`.
     chunks: Vec<[u64; SEG_BITSET_WORDS]>,
 }
 
@@ -116,7 +117,8 @@ impl SegBitsetAccum {
                                 let start = u16::from_le_bytes([run[0], run[1]]) as u32;
                                 let len = u16::from_le_bytes([run[2], run[3]]) as u32;
                                 let abs = (base + start as usize) as u32;
-                                self.insert_range(abs, abs + len + 1);
+                                let end = abs.saturating_add(len).saturating_add(1);
+                                self.insert_range(abs, end);
                             }
                         }
                         RoaringContainer::Bitmap(payload) => {
@@ -222,7 +224,12 @@ fn mask_bits(start: usize, end: usize) -> u64 {
     if start == 0 && tail == 64 {
         !0u64
     } else {
-        (!0u64 << start) & ((1u64 << tail) - 1)
+        let hi = if tail == 64 {
+            !0u64
+        } else {
+            (1u64 << tail) - 1
+        };
+        (!0u64 << start) & hi
     }
 }
 
@@ -232,6 +239,10 @@ struct RoaringLayout<'a> {
     has_runs: bool,
     run_bits: &'a [u8],
     descriptions: &'a [u8],
+    /// Optional container offset table (absolute byte offsets from the bitmap start).
+    offsets: Option<&'a [u8]>,
+    /// Absolute offset where the container payloads begin.
+    data_start: usize,
     data: &'a [u8],
 }
 
@@ -275,19 +286,25 @@ impl<'a> RoaringLayout<'a> {
         let descriptions = &bytes[off..off + size * 4];
         off += size * 4;
         let has_offsets = !has_runs || size >= ROARING_NO_OFFSET_THRESHOLD;
-        if has_offsets {
+        let offsets = if has_offsets {
             if off + size * 4 > bytes.len() {
                 return Err(TreeError::CorruptedData(
                     "roaring container offsets truncated".into(),
                 ));
             }
+            let table = &bytes[off..off + size * 4];
             off += size * 4;
-        }
+            Some(table)
+        } else {
+            None
+        };
         Ok(Self {
             size,
             has_runs,
             run_bits,
             descriptions,
+            offsets,
+            data_start: off,
             data: &bytes[off..],
         })
     }
@@ -306,6 +323,25 @@ impl<'a> RoaringLayout<'a> {
     }
 
     fn container_offset(&self, idx: usize) -> Result<usize> {
+        if let Some(offsets) = self.offsets {
+            let start = idx * 4;
+            let abs = u32::from_le_bytes(
+                offsets[start..start + 4]
+                    .try_into()
+                    .expect("four offset bytes"),
+            ) as usize;
+            let rel = abs.checked_sub(self.data_start).ok_or_else(|| {
+                TreeError::CorruptedData("roaring container offset precedes data".into())
+            })?;
+            if rel > self.data.len() {
+                return Err(TreeError::CorruptedData(
+                    "roaring container offset out of bounds".into(),
+                ));
+            }
+            return Ok(rel);
+        }
+        // Run-container bitmaps with fewer than four containers omit the offset table; scanning
+        // at most three containers is cheap and remains bounded.
         let mut off = 0usize;
         for i in 0..idx {
             if self.is_run_container(i) {
@@ -705,6 +741,22 @@ mod tests {
                 "contains mismatch at {local}"
             );
         }
+    }
+
+    #[test]
+    fn seg_bitset_insert_range_handles_word_boundaries() {
+        let mut acc = SegBitsetAccum::new();
+        acc.insert_range(1, 64);
+        acc.insert_range(63, 65);
+        acc.insert_range(127, 192);
+        let bitmap = acc.into_roaring();
+        let expected: RoaringBitmap = (1..65)
+            .chain(127..192)
+            .collect();
+        assert_eq!(bitmap, expected);
+        assert!(!bitmap.contains(0));
+        assert!(!bitmap.contains(65));
+        assert!(bitmap.contains(64));
     }
 
     #[test]

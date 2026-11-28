@@ -25,9 +25,13 @@ use super::*;
 /// cache.get(&make_posting_key(&key, seg))
 /// ```
 pub struct AttrPostingCache {
+    /// Maximum resident bytes (`entry_bytes` sum) before FIFO eviction.
     capacity_bytes: usize,
+    /// Current resident bytes across all cached entries.
     used_bytes: usize,
+    /// Decoded postings keyed by the full `cf_attr_postings` key.
     map: HashMap<Vec<u8>, Arc<RoaringBitmap>>,
+    /// Insertion order used for FIFO eviction; never contains duplicate keys.
     order: VecDeque<Vec<u8>>,
 }
 
@@ -51,14 +55,13 @@ impl AttrPostingCache {
     }
 
     fn insert(&mut self, key: Vec<u8>, bitmap: Arc<RoaringBitmap>) {
+        // Sealed-segment posting keys are immutable, so an existing entry is already authoritative.
+        if self.map.contains_key(&key) {
+            return;
+        }
         let bytes = Self::entry_bytes(&key, &bitmap);
         if bytes > self.capacity_bytes {
             return;
-        }
-        if let Some(existing) = self.map.get(&key) {
-            self.used_bytes = self
-                .used_bytes
-                .saturating_sub(Self::entry_bytes(&key, existing));
         }
         while self.used_bytes + bytes > self.capacity_bytes {
             let Some(old) = self.order.pop_front() else {

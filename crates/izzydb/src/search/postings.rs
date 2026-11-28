@@ -6,8 +6,7 @@ use izzydb_core::filter::Filter;
 use izzydb_core::schema::{CollectionSchema, ColumnStorage, ScalarValue};
 use izzydb_storage::Storage;
 use izzydb_storage::codec::{
-    SegBitsetAccum, SegPostingView, SegmentState, encode_present_attr_key, encode_scalar_attr_key,
-    make_posting_key,
+    SegPostingView, SegmentState, encode_present_attr_key, encode_scalar_attr_key, make_posting_key,
 };
 use roaring::RoaringBitmap;
 
@@ -18,9 +17,17 @@ use crate::simd::LeafCandidate;
 ///
 /// Sealed-segment postings come from the bounded [`Storage`] posting cache when possible;
 /// open-segment postings are decoded once and held in a dense `Vec` indexed by segment.
+///
+/// ```text
+/// let mut membership = PostingMembership::for_filter(&schema, &Filter::Eq("tenant".into(), 7.into()))?.unwrap();
+/// membership.retain_matches(&storage, &mut candidates)?;
+/// ```
 pub(super) struct PostingMembership {
+    /// Encoded `cf_attr_postings` attribute key shared by every segment lookup.
     key: Vec<u8>,
+    /// Whether membership is inverted (matches rows absent from the posting).
     negated: bool,
+    /// Cached decoded posting per segment.
     by_segment: Vec<Option<Arc<RoaringBitmap>>>,
 }
 
@@ -75,7 +82,9 @@ impl PostingMembership {
         missing.dedup();
 
         if !missing.is_empty() {
-            self.by_segment.resize(max_seg + 1, None);
+            if self.by_segment.len() < max_seg + 1 {
+                self.by_segment.resize(max_seg + 1, None);
+            }
             let snap = storage.segment_snapshot();
 
             // Serve immutable sealed-segment postings from the bounded cache.
@@ -95,9 +104,9 @@ impl PostingMembership {
                 let bitmap = match slice {
                     Some(bytes) => {
                         let view = SegPostingView::parse(&bytes)?;
-                        let mut acc = SegBitsetAccum::new();
-                        view.or_into_accum(&mut acc)?;
-                        Arc::new(acc.into_roaring())
+                        let mut bitmap = RoaringBitmap::new();
+                        view.or_into(&mut bitmap)?;
+                        Arc::new(bitmap)
                     }
                     None => Arc::new(RoaringBitmap::new()),
                 };

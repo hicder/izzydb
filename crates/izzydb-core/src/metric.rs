@@ -92,7 +92,21 @@ pub fn search_distances_batch(
     dim: usize,
     out: &mut Vec<f32>,
 ) {
-    let count = flat.len().checked_div(dim).unwrap_or(0);
+    if dim == 0 {
+        out.clear();
+        return;
+    }
+    assert_eq!(
+        flat.len() % dim,
+        0,
+        "search_distances_batch requires flat.len() to be a multiple of dim"
+    );
+    assert!(
+        a.len() >= dim,
+        "search_distances_batch query length {} < dim {dim}",
+        a.len()
+    );
+    let count = flat.len() / dim;
     out.clear();
     out.resize(count, 0.0);
     if count == 0 {

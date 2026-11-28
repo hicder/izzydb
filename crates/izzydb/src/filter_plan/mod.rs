@@ -45,14 +45,25 @@ pub enum FilteredSearchRegime {
 /// Diagnostic trace emitted by [`plan_filter_with_trace`] and [`crate::Collection::search_with_trace`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterPlanTrace {
+    /// Planner cardinality estimate for the whole filter.
     pub estimated_cardinality: u64,
+    /// Materialization limit used to choose between exact and lazy plans.
     pub materialize_limit: u64,
+    /// Number of rows in the chosen materialized plan or lazy seed.
     pub materialized_rows: Option<u64>,
+    /// Whether the chosen plan evaluates a residual predicate lazily.
     pub is_lazy: bool,
+    /// Whether the lazy plan has a materialized seed row set.
     pub has_seed: bool,
+    /// Number of range zone-map checks performed.
     pub range_zones_checked: usize,
+    /// Number of range checks pruned by zone maps.
     pub range_segments_pruned: usize,
+    /// Number of segments still visited after zone-map pruning.
     pub range_segments_visited: usize,
+    /// Number of segments evaluated through the bit-sliced index.
+    pub bsi_segments_evaluated: usize,
+    /// Search regime finally selected.
     pub regime: Option<FilteredSearchRegime>,
 }
 
@@ -110,6 +121,7 @@ pub(crate) fn plan_filter_with_trace(
     trace.range_zones_checked = 0;
     trace.range_segments_pruned = 0;
     trace.range_segments_visited = 0;
+    trace.bsi_segments_evaluated = 0;
     let snap = storage.segment_snapshot();
     let live_rows = total_live_rows(&snap);
     let materialize_limit = default_materialize_limit(live_rows);
@@ -238,7 +250,18 @@ pub(crate) fn materialize_filter(
     fts: &FtsIndex,
 ) -> Result<RowSet> {
     let mut trace = FilterPlanTrace::default();
-    let plan = plan_filter_with_trace(storage, schema, filter, fts, &mut trace)?;
+    materialize_filter_with_trace(storage, schema, filter, fts, &mut trace)
+}
+
+/// Fully materialize `filter` while recording planner diagnostics into `trace`.
+pub(crate) fn materialize_filter_with_trace(
+    storage: &Storage,
+    schema: &CollectionSchema,
+    filter: &Filter,
+    fts: &FtsIndex,
+    trace: &mut FilterPlanTrace,
+) -> Result<RowSet> {
+    let plan = plan_filter_with_trace(storage, schema, filter, fts, trace)?;
     materialize_plan(storage, schema, fts, plan)
 }
 

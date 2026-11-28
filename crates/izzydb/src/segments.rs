@@ -167,9 +167,9 @@ impl SegmentStore {
         tx.manifest_mut().open_segment = None;
         if !self.defer_column_build {
             crate::columns::build_segment_columns_in_tx(tx, schema, seg)?;
-        }
-        if self.bit_sliced_index {
-            crate::bsi::build_segment_bsi_in_tx(tx, schema, seg)?;
+            if self.bit_sliced_index {
+                crate::bsi::build_segment_bsi_in_tx(tx, schema, seg)?;
+            }
         }
         for hook in hooks {
             hook.on_seal(tx, seg)?;

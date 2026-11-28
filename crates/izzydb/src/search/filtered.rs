@@ -89,27 +89,43 @@ pub fn search_filtered_with_trace(
     let specs = storage.leaf_attr_specs();
     if let Some(leaf_filter) = LeafAttrFilter::new(schema, specs, filter) {
         let est = filter_plan::estimate_filter_with_trace(storage, schema, filter, fts_index, trace)?;
-        if est == 0 {
-            trace.regime = Some(FilteredSearchRegime::Empty);
-            return Ok(Vec::new());
-        }
-        if (est as usize) <= opts.exact_scan_threshold
-            && let FilterPlan::Materialized(rowset) =
-                filter_plan::plan_filter_with_trace(storage, schema, filter, fts_index, trace)?
-        {
-            if rowset.is_empty() {
-                trace.regime = Some(FilteredSearchRegime::Empty);
-                return Ok(Vec::new());
+        if (est as usize) <= opts.exact_scan_threshold {
+            match filter_plan::plan_filter_with_trace(storage, schema, filter, fts_index, trace)? {
+                FilterPlan::Empty => {
+                    trace.regime = Some(FilteredSearchRegime::Empty);
+                    return Ok(Vec::new());
+                }
+                FilterPlan::Materialized(rowset) => {
+                    if rowset.is_empty() {
+                        trace.regime = Some(FilteredSearchRegime::Empty);
+                        return Ok(Vec::new());
+                    }
+                    if rowset.len() as usize <= opts.exact_scan_threshold {
+                        trace.regime = Some(FilteredSearchRegime::ExactScan);
+                        return search_exact_rowset(
+                            storage,
+                            &q,
+                            &rowset,
+                            opts.k,
+                            config.dim,
+                            config.metric,
+                        );
+                    }
+                }
+                FilterPlan::All => {
+                    trace.regime = Some(FilteredSearchRegime::Unfiltered);
+                    return search(
+                        storage,
+                        internal_cache,
+                        meta,
+                        quantizer,
+                        query,
+                        opts,
+                        config,
+                    );
+                }
+                FilterPlan::Lazy { .. } => {}
             }
-            trace.regime = Some(FilteredSearchRegime::ExactScan);
-            return search_exact_rowset(
-                storage,
-                &q,
-                &rowset,
-                opts.k,
-                config.dim,
-                config.metric,
-            );
         }
         let s = (est as f64 / meta.num_vectors.max(1) as f64).clamp(1e-4, 1.0);
         if s <= 0.5 {
@@ -427,7 +443,11 @@ pub(super) fn search_masked_traversal(
                 continue;
             }
             if let Some(filter) = leaf_filter {
-                let attr_view = LeafAttrView::parse(view.attr_bytes)?;
+                let attr_view = if view.attr_bytes.is_empty() {
+                    LeafAttrView::empty(view.slot_cap)
+                } else {
+                    LeafAttrView::parse(view.attr_bytes)?
+                };
                 if !and_leaf_attr_mask(&attr_view, filter, &mut mask_buf) {
                     continue;
                 }
@@ -594,7 +614,11 @@ pub(super) fn search_post_filter(
                     continue;
                 }
                 if let Some(filter) = leaf_filter {
-                    let attr_view = LeafAttrView::parse(view.attr_bytes)?;
+                    let attr_view = if view.attr_bytes.is_empty() {
+                        LeafAttrView::empty(view.slot_cap)
+                    } else {
+                        LeafAttrView::parse(view.attr_bytes)?
+                    };
                     if !and_leaf_attr_mask(&attr_view, filter, &mut mask_buf) {
                         continue;
                     }
@@ -744,14 +768,23 @@ fn verify_chunk(
 ///
 /// The initial pass performs level-by-level beam descent while retaining unexpanded sibling
 /// internal nodes. Fallback expansion then pops the best remaining internal node only when the
-/// leaf frontier lacks candidates or the internal node is closer than the worst queued leaf.
+/// leaf frontier lacks candidates or the internal node is closer than the best queued leaf.
+///
+/// ```text
+/// let mut traversal = StagedTraversal::new(meta.root_id, meta.root_level, 8, 128);
+/// traversal.seed_leaves(&summaries, &internal_cache, q, dim, metric, pruner)?;
+/// traversal.take_leaves(8, 128, &mut out, &summaries, &internal_cache, q, dim, metric, pruner)?;
+/// ```
 pub(super) struct StagedTraversal {
     /// Unexpanded internal nodes, bucketed by tree level (`0` is unused).
     internal_by_level: Vec<BinaryHeap<HeapEntry>>,
     /// Bounded frontier of leaf centroids.
     leaf_queue: BoundedLeafQueue,
+    /// Number of internal nodes expanded per level during the initial beam descent.
     beam_width: usize,
+    /// Root node id.
     root_id: NodeId,
+    /// Root level (`0` when the root is a leaf).
     root_level: u8,
     /// Scratch distance buffer reused across internal-node expansions.
     dists: Vec<f32>,
@@ -837,25 +870,30 @@ impl StagedTraversal {
         self.leaf_queue.is_empty() && self.best_internal_dist().is_none()
     }
 
-    /// Best (smallest) centroid distance among the closest-to-leaf internal level that still has
-    /// candidates. Preferring the lowest level keeps fallback expansion productive: expanding a
-    /// level-1 node yields leaves, while expanding a high-level node only yields more internals.
+    /// Best (smallest) centroid distance among all retained internal nodes.
+    ///
+    /// Comparing across levels keeps fallback expansion best-first: a closer higher-level node
+    /// is expanded before a more distant node that happens to sit closer to the leaves.
     fn best_internal_dist(&self) -> Option<f32> {
-        for heap in self.internal_by_level.iter().skip(1) {
-            if let Some(entry) = heap.peek() {
-                return Some(entry.dist);
-            }
-        }
-        None
+        self.internal_by_level
+            .iter()
+            .skip(1)
+            .filter_map(|heap| heap.peek().map(|entry| entry.dist))
+            .min_by(f32::total_cmp)
     }
 
     fn pop_best_internal(&mut self) -> Option<HeapEntry> {
-        for heap in self.internal_by_level.iter_mut().skip(1) {
-            if let Some(entry) = heap.pop() {
-                return Some(entry);
+        let mut best_idx: Option<usize> = None;
+        let mut best_dist = f32::INFINITY;
+        for (idx, heap) in self.internal_by_level.iter().enumerate().skip(1) {
+            if let Some(entry) = heap.peek()
+                && (best_idx.is_none() || entry.dist.total_cmp(&best_dist).is_lt())
+            {
+                best_idx = Some(idx);
+                best_dist = entry.dist;
             }
         }
-        None
+        self.internal_by_level[best_idx?].pop()
     }
 
     /// Expand one retained internal node, pushing children into the leaf frontier or their

@@ -376,32 +376,66 @@ impl RowSet {
     }
 }
 
-/// Dense segment-indexed lookup over a [`RowSet`] for repeated [`RowId`] probes.
+/// Dense segment-offset lookup over a [`RowSet`] for repeated [`RowId`] probes.
 ///
-/// Avoids the 153-way binary search in [`RowSet::contains`] during leaf-slot masking.
+/// Avoids the 153-way binary search in [`RowSet::contains`] during leaf-slot masking. Active
+/// segment ids are usually contiguous, so a dense offset vector keeps lookups branch-free; when
+/// the id span is sparse (for example after many compactions), it falls back to binary search.
 ///
 /// ```text
 /// let lookup = FastRowSetLookup::new(&rowset);
 /// assert!(lookup.contains(RowId::new(7, 42)) == rowset.contains(RowId::new(7, 42)));
 /// ```
 pub struct FastRowSetLookup<'a> {
-    by_seg: Vec<Option<&'a RoaringBitmap>>,
+    /// First segment id covered by `by_offset` (dense mode only).
+    base_seg: SegmentId,
+    /// Matching locals indexed by `seg - base_seg` (dense mode only).
+    by_offset: Vec<Option<&'a RoaringBitmap>>,
+    /// Sorted segment list used for sparse lookups.
+    sparse: Option<&'a [(SegmentId, RoaringBitmap)]>,
 }
 
 impl<'a> FastRowSetLookup<'a> {
     pub fn new(rowset: &'a RowSet) -> Self {
-        let max_seg = rowset.segments().last().map_or(0, |(seg, _)| *seg as usize);
-        let mut by_seg = vec![None; max_seg + 1];
-        for (seg, bm) in rowset.segments() {
-            by_seg[*seg as usize] = Some(bm);
+        let segs = rowset.segments();
+        let Some(&(base_seg, _)) = segs.first() else {
+            return Self {
+                base_seg: 0,
+                by_offset: Vec::new(),
+                sparse: None,
+            };
+        };
+        let max_seg = segs.last().map_or(base_seg, |(seg, _)| *seg);
+        let span = (max_seg - base_seg) as usize + 1;
+        if span <= segs.len().saturating_mul(8).max(64) {
+            let mut by_offset = vec![None; span];
+            for (seg, bm) in segs {
+                by_offset[(seg - base_seg) as usize] = Some(bm);
+            }
+            Self {
+                base_seg,
+                by_offset,
+                sparse: None,
+            }
+        } else {
+            Self {
+                base_seg,
+                by_offset: Vec::new(),
+                sparse: Some(segs),
+            }
         }
-        Self { by_seg }
     }
 
     #[inline]
     pub fn contains(&self, row: RowId) -> bool {
-        self.by_seg
-            .get(row.seg() as usize)
+        let seg = row.seg();
+        if let Some(segs) = self.sparse {
+            return segs
+                .binary_search_by_key(&seg, |(s, _)| *s)
+                .is_ok_and(|idx| segs[idx].1.contains(row.local()));
+        }
+        seg.checked_sub(self.base_seg)
+            .and_then(|off| self.by_offset.get(off as usize))
             .and_then(|entry| *entry)
             .is_some_and(|bm| bm.contains(row.local()))
     }
@@ -572,6 +606,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fast_row_set_lookup_dense_and_sparse_modes() {
+        let dense = RowSet::from_sorted_segs(vec![
+            (3, RoaringBitmap::from_iter([1u32, 5])),
+            (5, RoaringBitmap::from_iter([2u32])),
+        ]);
+        let lookup = FastRowSetLookup::new(&dense);
+        assert!(lookup.contains(RowId::new(3, 1)));
+        assert!(lookup.contains(RowId::new(3, 5)));
+        assert!(!lookup.contains(RowId::new(3, 2)));
+        assert!(lookup.contains(RowId::new(5, 2)));
+        assert!(!lookup.contains(RowId::new(4, 1)));
+
+        // A huge id gap must not allocate a dense vector spanning it.
+        let sparse = RowSet::from_sorted_segs(vec![
+            (1_000_000, RoaringBitmap::from_iter([7u32])),
+            (2_000_000, RoaringBitmap::from_iter([9u32])),
+        ]);
+        let lookup = FastRowSetLookup::new(&sparse);
+        assert!(lookup.contains(RowId::new(1_000_000, 7)));
+        assert!(lookup.contains(RowId::new(2_000_000, 9)));
+        assert!(!lookup.contains(RowId::new(1_500_000, 7)));
+        assert!(!lookup.contains(RowId::new(2_000_000, 7)));
     }
 
     #[test]
