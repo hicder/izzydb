@@ -28,7 +28,8 @@ Wider beams look at more clusters (higher recall, more latency). Reranking fixes
 | `SearchOptions::new(k, beam_width)` | `k`, `beam_width` | — | Number of results; clusters kept per tree level. |
 | `.with_rerank(n)` | `rerank_candidates` | `None` (no rerank) | Take the best `n` candidates by quantized score and re-score them exactly. Reported distances are then computed from the full-precision vectors. |
 | `.with_exact_scan_threshold(t)` | `exact_scan_threshold` | 4,096 | If an exact materialized filter produces ≤ `t` matching vector rows, skip ANN traversal and compute exact distances directly. |
-| `.with_max_expanded_leaves(m)` | `max_expanded_leaves` | `beam_width * 16` | Upper bound on leaves probed when a **filter** forces the search to keep expanding to find enough matches. |
+| `.with_max_expanded_leaves(m)` | `max_expanded_leaves` | `ceil(beam_width / selectivity × 1.5)`, clamped to `[beam_width, leaf count]` | Upper bound on leaves probed when a **filter** forces the search to keep expanding to find enough matches. |
+| `.with_descent_gap_scale(s)` | `descent_gap_scale` | `0.5` | Filtered traversal only. Internal-node centroids look closer than the leaves beneath them, so their distance is raised by `s ×` the gap observed during the query before comparing with leaves. `0.0` expands the most tree nodes (slowest); `1.0` expands the fewest (fastest, slightly lower recall on broad filters). |
 
 ### Choosing values
 
@@ -55,6 +56,8 @@ The planner chooses the cheapest strategy automatically:
 - **Broad or unselective filters** (`PostFilter`) avoid upfront materialization, checking broad inline equality predicates via cached per-segment posting bitmaps and verifying general scalar filters in distance-ordered chunks from sealed `cf_columns` blocks or row storage, stopping once enough candidates pass inside the top-`k`/rerank distance cutoff.
 
 When a filter is very selective above `exact_scan_threshold` and matches are scattered across many clusters, the search keeps expanding to further leaves until it finds `k` matches or reaches `max_expanded_leaves`; raise that cap if highly selective filters return fewer than `k` hits that you know exist.
+
+`descent_gap_scale` trades filtered latency for recall. On the 10M-row `filtered_bench` dataset, `0.5` matches the recall of raw-distance traversal (`0.0`) while running 18–33% faster; `1.0` is another 5–15% faster at up to ~1 point lower recall@10 for broad filters.
 
 See [Filtering](05-filtering.md) for the full predicate language.
 

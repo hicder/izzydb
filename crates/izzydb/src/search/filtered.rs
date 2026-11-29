@@ -389,8 +389,13 @@ pub(super) fn search_masked_traversal(
     let mut batch_leaves: Vec<NodeId> = Vec::new();
     let mut mask_buf: Vec<u64> = Vec::new();
     let mut any_forwarded = false;
-    let mut traversal =
-        StagedTraversal::new(meta.root_id, meta.root_level, opts.beam_width, max_expanded);
+    let mut traversal = StagedTraversal::new(
+        meta.root_id,
+        meta.root_level,
+        opts.beam_width,
+        max_expanded,
+        opts.descent_gap_scale,
+    );
     traversal.seed_leaves(
         &summary_guard,
         internal_cache,
@@ -548,8 +553,13 @@ pub(super) fn search_post_filter(
     } else {
         None
     };
-    let mut traversal =
-        StagedTraversal::new(meta.root_id, meta.root_level, opts.beam_width, max_expanded);
+    let mut traversal = StagedTraversal::new(
+        meta.root_id,
+        meta.root_level,
+        opts.beam_width,
+        max_expanded,
+        opts.descent_gap_scale,
+    );
     traversal.seed_leaves(
         &summary_guard,
         internal_cache,
@@ -768,10 +778,15 @@ fn verify_chunk(
 ///
 /// The initial pass performs level-by-level beam descent while retaining unexpanded sibling
 /// internal nodes. Fallback expansion then pops the best remaining internal node only when the
-/// leaf frontier lacks candidates or the internal node is closer than the best queued leaf.
+/// leaf frontier lacks candidates or the internal node's *predicted leaf distance* beats the
+/// best queued leaf.
+///
+/// The prediction adds [`DescentGaps`] to the raw centroid distance. A parent centroid is an
+/// average of its children, so it usually sits closer to the query than any of them; comparing
+/// raw distances would expand nearly every reachable internal node before popping a leaf.
 ///
 /// ```text
-/// let mut traversal = StagedTraversal::new(meta.root_id, meta.root_level, 8, 128);
+/// let mut traversal = StagedTraversal::new(meta.root_id, meta.root_level, 8, 128, 0.5);
 /// traversal.seed_leaves(&summaries, &internal_cache, q, dim, metric, pruner)?;
 /// traversal.take_leaves(8, 128, &mut out, &summaries, &internal_cache, q, dim, metric, pruner)?;
 /// ```
@@ -788,6 +803,8 @@ pub(super) struct StagedTraversal {
     root_level: u8,
     /// Scratch distance buffer reused across internal-node expansions.
     dists: Vec<f32>,
+    /// Per-query parent-to-child distance gaps used to rank internal nodes against leaves.
+    gaps: DescentGaps,
 }
 
 impl StagedTraversal {
@@ -796,6 +813,7 @@ impl StagedTraversal {
         root_level: u8,
         beam_width: usize,
         max_expanded: usize,
+        gap_scale: f32,
     ) -> Self {
         Self {
             internal_by_level: (0..=root_level as usize)
@@ -806,6 +824,7 @@ impl StagedTraversal {
             root_id,
             root_level,
             dists: Vec::new(),
+            gaps: DescentGaps::new(root_level, gap_scale),
         }
     }
 
@@ -831,9 +850,13 @@ impl StagedTraversal {
 
         let mut frontier: Vec<(NodeId, f32)> = vec![(self.root_id, 0.0)];
         for child_level in (0..self.root_level).rev() {
-            for &(node_id, _) in &frontier {
+            for &(node_id, parent_dist) in &frontier {
                 let node = internal_node(internal_cache, node_id)?;
                 search_distances_batch(metric, q, &node.child_centroids, dim, &mut self.dists);
+                // The root has no real distance (it is seeded with 0.0), so it carries no gap.
+                if node_id != self.root_id {
+                    self.gaps.record(child_level, parent_dist, &self.dists);
+                }
                 for (&child_id, &dist) in node.child_ids.iter().zip(self.dists.iter()) {
                     if pruned_child(summaries, pruner, child_id) {
                         continue;
@@ -870,30 +893,31 @@ impl StagedTraversal {
         self.leaf_queue.is_empty() && self.best_internal_dist().is_none()
     }
 
-    /// Best (smallest) centroid distance among all retained internal nodes.
+    /// Best (smallest) predicted leaf distance among all retained internal nodes.
     ///
-    /// Comparing across levels keeps fallback expansion best-first: a closer higher-level node
-    /// is expanded before a more distant node that happens to sit closer to the leaves.
+    /// Each level's heap top is shifted by that level's [`DescentGaps::offset`], so internal
+    /// nodes at different levels and queued leaves are compared on the same scale.
     fn best_internal_dist(&self) -> Option<f32> {
-        self.internal_by_level
-            .iter()
-            .skip(1)
-            .filter_map(|heap| heap.peek().map(|entry| entry.dist))
-            .min_by(f32::total_cmp)
+        self.best_internal().map(|(_, dist)| dist)
+    }
+
+    /// Level index and predicted leaf distance of the best retained internal node.
+    fn best_internal(&self) -> Option<(usize, f32)> {
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, heap) in self.internal_by_level.iter().enumerate().skip(1) {
+            if let Some(entry) = heap.peek() {
+                let predicted = entry.dist + self.gaps.offset(idx);
+                if best.is_none_or(|(_, d)| predicted.total_cmp(&d).is_lt()) {
+                    best = Some((idx, predicted));
+                }
+            }
+        }
+        best
     }
 
     fn pop_best_internal(&mut self) -> Option<HeapEntry> {
-        let mut best_idx: Option<usize> = None;
-        let mut best_dist = f32::INFINITY;
-        for (idx, heap) in self.internal_by_level.iter().enumerate().skip(1) {
-            if let Some(entry) = heap.peek()
-                && (best_idx.is_none() || entry.dist.total_cmp(&best_dist).is_lt())
-            {
-                best_idx = Some(idx);
-                best_dist = entry.dist;
-            }
-        }
-        self.internal_by_level[best_idx?].pop()
+        let (idx, _) = self.best_internal()?;
+        self.internal_by_level[idx].pop()
     }
 
     /// Expand one retained internal node, pushing children into the leaf frontier or their
@@ -915,6 +939,7 @@ impl StagedTraversal {
         let child_level = item.level - 1;
         let node = internal_node(internal_cache, item.node_id)?;
         search_distances_batch(metric, q, &node.child_centroids, dim, &mut self.dists);
+        self.gaps.record(child_level, item.dist, &self.dists);
         for (&child_id, &dist) in node.child_ids.iter().zip(self.dists.iter()) {
             if pruned_child(summaries, pruner, child_id) {
                 continue;
@@ -969,6 +994,80 @@ impl StagedTraversal {
             }
         }
         Ok(())
+    }
+}
+
+/// Per-query running estimate of how much farther the closest child centroid is than its
+/// parent centroid, tracked separately for each child level and scaled by
+/// `SearchOptions::descent_gap_scale`.
+///
+/// It is used by [`StagedTraversal`] to turn an internal node's raw centroid distance into a
+/// predicted distance of its best descendant leaf, so the fallback loop does not expand an
+/// internal node just because averaged centroids look close. Gaps start at `0.0`, which keeps
+/// the old raw-distance behavior until the first expansion at that level is observed, and
+/// negative averages are clamped to `0.0` so the estimate never makes a node look closer.
+///
+/// ```text
+/// expand node at level 1 (dist 43.0), children at level 0: min child dist 85.0
+///   -> gap[0] = 42.0
+/// level-1 node with dist 44.0 now predicts 44.0 + scale × gap[0]   (scale 1.0 -> 86.0)
+/// level-2 node with dist 40.0 predicts 40.0 + scale × (gap[1] + gap[0])
+/// ```
+#[derive(Debug, Clone)]
+struct DescentGaps {
+    /// Sum of `min(child dists) - parent dist`, indexed by child level.
+    sum: Vec<f64>,
+    /// Number of expansions folded into `sum`, indexed by child level.
+    count: Vec<u32>,
+    /// Multiplier applied to the summed gaps (`SearchOptions::descent_gap_scale`).
+    scale: f32,
+}
+
+impl DescentGaps {
+    fn new(root_level: u8, scale: f32) -> Self {
+        let levels = root_level as usize;
+        Self {
+            sum: vec![0.0; levels],
+            count: vec![0; levels],
+            scale: if scale.is_finite() {
+                scale.max(0.0)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// Fold one expansion of a parent at `child_level + 1` into the estimate.
+    #[inline]
+    fn record(&mut self, child_level: u8, parent_dist: f32, child_dists: &[f32]) {
+        let level = child_level as usize;
+        if level >= self.sum.len() || !parent_dist.is_finite() {
+            return;
+        }
+        let min_child = child_dists.iter().copied().fold(f32::INFINITY, f32::min);
+        if min_child.is_finite() {
+            self.sum[level] += f64::from(min_child - parent_dist);
+            self.count[level] += 1;
+        }
+    }
+
+    /// Mean non-negative gap for children at `child_level`.
+    #[inline]
+    fn gap(&self, child_level: usize) -> f32 {
+        match self.count[child_level] {
+            0 => 0.0,
+            n => (self.sum[child_level] / f64::from(n)).max(0.0) as f32,
+        }
+    }
+
+    /// Scaled offset added to the centroid distance of an internal node at `level` to predict
+    /// the distance of its closest descendant leaf.
+    #[inline]
+    fn offset(&self, level: usize) -> f32 {
+        (0..level.min(self.sum.len()))
+            .map(|l| self.gap(l))
+            .sum::<f32>()
+            * self.scale
     }
 }
 
@@ -1136,4 +1235,53 @@ pub(super) fn resolve_and_dedup_forwarded(
             .then_with(|| a.dist.total_cmp(&b.dist))
     });
     candidates.dedup_by_key(|c| c.doc_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DescentGaps;
+
+    #[test]
+    fn descent_gaps_start_at_zero() {
+        let gaps = DescentGaps::new(3, 1.0);
+        assert_eq!(gaps.offset(1), 0.0);
+        assert_eq!(gaps.offset(3), 0.0);
+    }
+
+    #[test]
+    fn descent_gaps_average_and_accumulate_across_levels() {
+        let mut gaps = DescentGaps::new(3, 1.0);
+        gaps.record(0, 40.0, &[90.0, 80.0, 85.0]); // gap 40
+        gaps.record(0, 50.0, &[70.0, 75.0]); // gap 20
+        gaps.record(1, 30.0, &[35.0, 50.0]); // gap 5
+        assert_eq!(gaps.offset(1), 30.0);
+        assert_eq!(gaps.offset(2), 35.0);
+        assert_eq!(gaps.offset(3), 35.0);
+    }
+
+    #[test]
+    fn descent_gaps_clamp_negative_and_ignore_invalid() {
+        let mut gaps = DescentGaps::new(2, 1.0);
+        gaps.record(0, 10.0, &[4.0, 6.0]); // gap -6 -> clamped
+        gaps.record(0, 10.0, &[]);
+        gaps.record(0, f32::INFINITY, &[1.0]);
+        gaps.record(5, 1.0, &[9.0]);
+        assert_eq!(gaps.offset(1), 0.0);
+        assert_eq!(gaps.offset(2), 0.0);
+    }
+
+    #[test]
+    fn descent_gaps_scale_offsets() {
+        let mut half = DescentGaps::new(2, 0.5);
+        half.record(0, 40.0, &[80.0]);
+        assert_eq!(half.offset(1), 20.0);
+
+        let mut off = DescentGaps::new(2, f32::NAN);
+        off.record(0, 40.0, &[80.0]);
+        assert_eq!(off.offset(1), 0.0);
+
+        let mut neg = DescentGaps::new(2, -1.0);
+        neg.record(0, 40.0, &[80.0]);
+        assert_eq!(neg.offset(1), 0.0);
+    }
 }
