@@ -7,6 +7,10 @@ RocksDB point lookups, and per-leaf scalar work (query re-quantization, predicat
 leaf priority queue). Phase 1 (traversal ordering) is landed; phases 2–7 are proposed and include
 on-disk format changes.
 
+**Storage constraint:** all data stays in RocksDB. Phases may change value encodings, key layouts,
+or add column families, but must not introduce files outside RocksDB (no side-car `mmap` files),
+so WAL, snapshots, checkpoints, and compaction keep covering everything.
+
 ## Baseline
 
 AMD Ryzen 9 7950X (AVX-512), 10M rows × 128d from `target/bench-data/filtered_10m.parquet`,
@@ -77,45 +81,92 @@ expanded before leaves were popped.
 the top `ceil(leaves_needed / fanout × α)` level-1 nodes up front and stop interleaving, and compare
 recall/latency curves against `descent_gap_scale`.
 
-## Phase 2 — Compact routing centroids (format change)
+## Phase 2 — RaBitQ routing centroids (format change)
 
 **Goal:** shrink the memory traffic of the remaining centroid scans (still ~20–30% after Phase 1).
+`PackedInternalNode::child_centroids` is raw `f32` and scored exactly by `search_distances_batch`;
+RaBitQ is currently used only for leaf vectors. All ~110k leaf centroids are ~56 MB as `f32` at
+128d, more than one CCD's 32 MB L3, so the scan streams from DRAM.
 
-- Store `PackedInternalNode::child_centroids` as per-node SQ8 (`i8` + per-dimension or per-node
-  scale/offset) or `f16`. SQ8 makes all leaf centroids ~14 MB (fits in one CCD's L3); `f16` ~28 MB.
-- Add an AVX-512 `l2_squared_batch_i8` / `_f16` kernel (VNNI `vpdpbusd` for i8; `vcvtph2ps` for f16).
-- Score all children with the compact kernel; re-score only the top `~2 × beam` per expansion with
-  exact `f32` when the margin to the frontier is small (keep `f32` copies on disk, load compact
-  copies into `internal_cache`). Minimal variant: keep the format and quantize when loading
-  `internal_cache`.
-- Bump `INTERNAL_FORMAT_VERSION`; rebuild on open or require re-import.
+**Prior art.** Compressed routing with an exact correction step is the common design:
 
-**Gate:** ≥ 1.5× faster centroid time with recall@10 within 0.002 on every `filtered_bench` case.
+- [pg_vectorsearch](https://github.com/timescale/pg_vectorsearch) defaults to RaBitQ (fastscan
+  layout) routing centroids encoded against the global mean, with the query rotated once and reused
+  at every level. `prism.probe_expand = 2.0` routes 2× extra leaf candidates and re-ranks probe
+  order by exact centroid distance ("gains saturate at 2.0"). Widening the beam by the RaBitQ error
+  bound (`centroid_error_scale`) is off by default: much slower for negligible recall. Inner product
+  keeps exact centroids because the RaBitQ estimate cannot recover its ordering.
+- VectorChord scores children with RaBitQ, orders them by lower bound (`estimate − ε × err`), and
+  computes exact distances lazily as candidates are popped.
+- turbopuffer stores upper-level centroids as 1-bit RaBitQ so they stay in L3.
 
-## Phase 3 — Flat per-segment vector files for rerank (format change)
+**Change.**
 
-**Goal:** remove RocksDB point-lookup overhead from rerank (51% of unfiltered, ~20% filtered;
-~0.6 µs per vector in index seek, key comparisons, varint decoding).
+- Store a RaBitQ code per child in `PackedInternalNode` (code words, popcount, norm and scale
+  factors, padded to the 8-wide tile layout used by `PackedLeafNode`) next to the existing `f32`
+  `child_centroids`. Encode against the global mean (one query rotation per search, reused at every
+  level) rather than the parent centroid; compare both if recall is marginal.
+- At 128d a code is ~16 B + factors vs 512 B `f32`: all leaf centroids drop to ~3–4 MB and stay
+  L3-resident. Only the codes need to live in `internal_cache`'s hot path; `f32` copies are read
+  for re-scoring.
+- Per expansion, score all children with the existing AVX-512 RaBitQ kernel, then re-score the top
+  `probe_expand × beam` (start at 2×) with exact `f32` before they enter the frontier, so
+  `DescentGaps` and the leaf/internal ordering still see exact distances.
+- `DotProduct` keeps exact `f32` routing (same reason as pg_vectorsearch); `L2Squared` and `Cosine`
+  use RaBitQ.
+- Bump `INTERNAL_FORMAT_VERSION`; rebuild codes on open or require re-import. Structural
+  maintenance (split/merge, LIRE centroid updates) must re-encode the affected child codes.
+- Fallback if the gate is missed: SQ8 (`i8` + per-node scale/offset, VNNI `vpdpbusd`, ~14 MB) or
+  `f16` (`vcvtph2ps`, ~28 MB) with the same exact re-score. A no-format-change experiment is to
+  quantize while loading `internal_cache`.
 
-- Sealed segments are immutable and `RowId`s are dense and cluster-ordered, so write
-  `seg_<id>.vec` (header + `local_count × dim × f32`, 64-byte aligned) at seal, compaction, and
-  bulk import, and `mmap` it on open. Lookup: `base + local × dim × 4`.
-- Keep `cf_vectors` for the open segment and as the source of truth until the file is fsynced and
-  recorded in the manifest; compaction targets write new files, and dropped segments delete them.
-- Optional: `f16` rerank vectors (halves the bytes, exact `f32` only for the final top-k), or
-  4-bit extended RaBitQ codes in leaves so rerank can shrink from 200 to ~50 candidates.
+**Gate:** ≥ 1.5× faster centroid time with recall@10 within 0.002 on every `filtered_bench` case;
+measure recall vs `probe_expand` ∈ {1, 1.5, 2, 3}.
 
-**Gate:** unfiltered avg latency −30% or better; `verify_invariants` checks file/`cf_vectors` parity.
+## Phase 3 — Chunked vector blobs for rerank (format change, RocksDB)
+
+**Goal:** remove per-vector RocksDB point-lookup overhead from rerank (51% of unfiltered, ~20%
+filtered; ~0.6 µs per vector in index seek, key comparisons, varint decoding).
+`multi_get_vectors_pinned` currently issues one `cf_vectors` key per candidate.
+
+- Sealed segments are immutable and `RowId`s are dense and cluster-ordered, so store their vectors
+  in a new column family keyed by `(segment, local / N)`, each value holding `N` contiguous
+  `f32` vectors (`N` = 64–256, tune for block size and cache hit rate). Write chunks at seal,
+  compaction, and bulk import (bulk import emits them as SST parts like `cf_vectors` today).
+- Rerank groups sorted candidates by chunk, does one pinned `multi_get` per distinct chunk, and
+  slices `local % N × dim × 4` out of the pinned value. Cluster-ordered rows mean the top 200
+  candidates fall into far fewer chunks than rows.
+- Keep per-row `cf_vectors` for the open segment. Sealed segments drop their per-row keys once
+  the chunk CF is written in the same write batch/ingest, so there is a single source of truth per
+  segment. Dropped segments delete their chunk range (`delete_range` on the segment prefix).
+- Deleted rows stay in their chunk until compaction rewrites the segment; rerank only sees live
+  candidates from leaves, so no tombstone check is needed on the hot path.
+- Optional: `f16` chunks (halves the bytes, exact `f32` only for the final top-k), or 4-bit extended
+  RaBitQ codes in leaves so rerank can shrink from 200 to ~50 candidates.
+- Alternative considered: colocating rerank vectors in the leaf value. Leaves are already fetched,
+  but every leaf probe would read ~4× more bytes, including probes whose candidates never reach
+  rerank.
+
+**Gate:** unfiltered avg latency −30% or better; `verify_invariants` checks every live sealed row
+resolves to exactly one vector (chunk or `cf_vectors`) matching the row.
 
 ## Phase 4 — Brute-force path for highly selective filters (depends on Phase 3)
 
 **Goal:** fix `1% Eq` (3.4 ms at 0.55 recall after Phase 1).
 
-- Add per-segment flat RaBitQ code files keyed by `RowId` (same layout and lifecycle as Phase 3).
+- Add a chunked RaBitQ code column family keyed by `(segment, local / N)`, same lifecycle as
+  Phase 3, encoded against the global mean so one query quantization scores every code (leaf codes
+  are relative to their leaf centroid and cannot be reused directly).
+- Selective filters are spread across the collection (e.g. `mod100 = 7`), so random access must be
+  per row, not per chunk: at 1% selectivity and `N` = 256 every chunk holds ~2.5 matches, so
+  chunk reads approach a full scan, and 100k per-row point lookups cost ~60 ms. Instead, load each
+  sealed segment's code chunks into an in-memory, `RowId`-indexed array (a cache of RocksDB data,
+  not a side-car file): ~10M × ~24 B (code + factors) ≈ 240 MB at 10M rows. Gate it behind a
+  memory budget; when it is not resident, the planner falls back to `MaskedTraversal`.
 - New regime between `ExactScan` and `MaskedTraversal`: for materialized sets up to a configurable
-  row count (start at ~2–3% of the collection), iterate the posting `RowSet`, score codes with the
-  existing AVX-512 RaBitQ kernel against a single query quantization, then rerank from Phase 3 files.
-- 100k rows × 16 B codes ≈ 1.6 MB scanned, cheaper than probing ~300 leaves, with near-exact recall.
+  row count (start at ~2–3% of the collection), iterate the posting `RowSet`, score codes from the
+  resident array with the existing AVX-512 RaBitQ kernel, then rerank from Phase 3 chunks.
+- 100k rows × ~24 B ≈ 2.4 MB touched, cheaper than probing ~300 leaves, with near-exact recall.
 
 **Gate:** `1% Eq` recall@10 ≥ 0.95 at ≤ 1 ms; planner crossover measured at 0.5%, 1%, 2%, 5%.
 
