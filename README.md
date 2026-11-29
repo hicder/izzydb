@@ -283,6 +283,7 @@ You can also split SST generation and ingestion across machines with `build_ssts
 ### Architecture & Performance
 
 - [Key & Binary Encoding](docs/architecture/key-encoding.md) — v3 RocksDB column families, `RowId` / segment keys, `RowView` v3, `ColumnBlock`, `SegPosting`, `FtsChunk` v4, and RaBitQ leaf layouts.
+- [Search Traversal & Rerank Performance](docs/perf/2026-11-29-search-traversal-and-rerank.md) — `cf_vector_chunks`, v3 RaBitQ internal routing, 4-bit `RabitqScan`, flat frontier queue, AVX-512 query packing, and vectorized leaf filters on `filtered_10m`.
 - [Filtered Search Optimization Performance](docs/perf/2026-11-28-filtered-search-optimization.md) — combined RocksDB/postings/traversal/cluster-order changes, leaf-colocated scalar filters, opt-in BSI, and `filtered_10m` latency/recall results.
 - [Segments, Compaction & Vacuum](docs/architecture/segments-and-compaction.md) — append-only segment states, CoW updates, rank-based `RowId` forwarding, `vacuum_ann`, and compaction filters.
 - [Detached Columns](docs/architecture/detached-columns.md) — out-of-row generational columnar storage, lock-free `detached_ingest`, atomic `< 20 ms` publish, and `0x14` overwritten sets.
