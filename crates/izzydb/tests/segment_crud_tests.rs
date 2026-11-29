@@ -377,3 +377,102 @@ fn test_crash_safety_smoke_drop_between_batches() {
     assert_eq!(snap.get(1).unwrap().meta.state, SegmentState::Open);
     assert_eq!(snap.get(1).unwrap().meta.row_count, 1);
 }
+
+#[test]
+fn test_vector_chunks_single_source_of_truth_mixed_open_sealed_and_vectorless() {
+    use izzydb_storage::{CF_VECTOR_CHUNKS, CF_VECTORS};
+
+    let dir = TempDir::new().unwrap();
+    // seal_rows = 70 (> VECTOR_CHUNK_SIZE = 64) to exercise both full (64) and partial (6) chunks.
+    let cfg = small_collection_config(4, DistanceMetric::L2Squared, 70);
+    let mut col = Collection::open(dir.path(), cfg.clone()).unwrap();
+
+    // Insert 150 docs in one batch (creates 2 sealed segments of 70 + 1 open segment of 10),
+    // with every 7th document vectorless.
+    let docs: Vec<Document> = (0..150u64)
+        .map(|i| {
+            let mut attrs = Attributes::new();
+            attrs.insert("category".into(), if i % 2 == 0 { "even" } else { "odd" }.into());
+            Document {
+                id: i,
+                embedding: if i % 7 == 0 {
+                    None
+                } else {
+                    Some(vec![i as f32, 1.0, 2.0, 3.0])
+                },
+                attributes: attrs,
+            }
+        })
+        .collect();
+    col.upsert_batch(&docs).unwrap();
+    col.verify_invariants().unwrap();
+
+    // Sealed segments (0, 1) must live solely in cf_vector_chunks; open segment (2) solely in cf_vectors.
+    for sealed_seg in [0u32, 1u32] {
+        assert_eq!(
+            col.storage()
+                .count_keys_in_cf(Some(CF_VECTORS), |k| k.len() >= 4
+                    && u32::from_be_bytes(k[0..4].try_into().unwrap()) == sealed_seg)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            col.storage()
+                .count_keys_in_cf(Some(CF_VECTOR_CHUNKS), |k| k.len() >= 4
+                    && u32::from_be_bytes(k[0..4].try_into().unwrap()) == sealed_seg)
+                .unwrap(),
+            2
+        );
+    }
+    assert_eq!(
+        col.storage()
+            .count_keys_in_cf(Some(CF_VECTOR_CHUNKS), |k| k.len() >= 4
+                && u32::from_be_bytes(k[0..4].try_into().unwrap()) == 2)
+            .unwrap(),
+        0
+    );
+    assert!(
+        col.storage()
+            .count_keys_in_cf(Some(CF_VECTORS), |k| k.len() >= 4
+                && u32::from_be_bytes(k[0..4].try_into().unwrap()) == 2)
+            .unwrap()
+            > 0
+    );
+
+    // Point reads and batch reads across sealed + open + vectorless rows.
+    let fetched = col.get_batch(&[0, 1, 70, 71, 140, 145]).unwrap();
+    assert_eq!(fetched[0].as_ref().unwrap().embedding, None);
+    assert_eq!(
+        fetched[1].as_ref().unwrap().embedding,
+        Some(vec![1.0, 1.0, 2.0, 3.0])
+    );
+    assert_eq!(fetched[2].as_ref().unwrap().embedding, None);
+    assert_eq!(
+        fetched[3].as_ref().unwrap().embedding,
+        Some(vec![71.0, 1.0, 2.0, 3.0])
+    );
+    assert_eq!(fetched[4].as_ref().unwrap().embedding, None);
+    assert_eq!(
+        fetched[5].as_ref().unwrap().embedding,
+        Some(vec![145.0, 1.0, 2.0, 3.0])
+    );
+
+    // Reranked unfiltered + ExactScan filtered search spanning sealed and open rows.
+    let hits = col
+        .search(
+            &[145.0, 1.0, 2.0, 3.0],
+            SearchOptions::new(5, 8).with_rerank(200),
+            None,
+        )
+        .unwrap();
+    assert_eq!(hits[0].id, 145);
+
+    let exact_hits = col
+        .search(
+            &[71.0, 1.0, 2.0, 3.0],
+            SearchOptions::new(5, 8).with_exact_scan_threshold(200),
+            Some(&Filter::Eq("category".into(), "odd".into())),
+        )
+        .unwrap();
+    assert_eq!(exact_hits[0].id, 71);
+}

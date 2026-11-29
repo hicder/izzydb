@@ -14,6 +14,7 @@ izzydb-core.workspace = true
 izzydb-fts.workspace = true
 izzydb-rabitq.workspace = true
 izzydb-storage.workspace = true
+rayon = "1.11"
 roaring.workspace = true
 
 [dev-dependencies]

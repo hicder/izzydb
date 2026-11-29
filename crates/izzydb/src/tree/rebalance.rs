@@ -179,6 +179,7 @@ pub(super) fn rebalance_underflowing_leaf(
         let mut parent = tx.get_internal_node(parent_id)?;
         parent.remove_child(node_id, dim);
         parent.upsert_child(sib_id, sib_sub, &sib_c, dim);
+        refresh_internal_child_codes(tx, &mut parent, config, quantizer);
         tx.put_internal_node(parent_id, parent);
 
         refresh_parent_after_removal(tx, parent_id, config, quantizer)?;
@@ -232,7 +233,7 @@ pub(super) fn rebalance_underflowing_leaf(
         tx.put_leaf_node(node_id, left_leaf);
         tx.put_leaf_node(sib_id, sib_leaf);
 
-        update_parent_pair(tx, parent_id, left_summary, sib_summary, config)
+        update_parent_pair(tx, parent_id, left_summary, sib_summary, config, quantizer)
     }
 }
 
@@ -260,6 +261,7 @@ pub(super) fn rebalance_underflowing_internal(
             set_child_parent(tx, child_id, Some(sib_id))?;
         }
         sib_node.recompute_stats(dim, config.metric);
+        refresh_internal_child_codes(tx, &mut sib_node, config, quantizer);
 
         let sib_sub = sib_node.subtree_count;
         let sib_c = sib_node.centroid.clone();
@@ -269,6 +271,7 @@ pub(super) fn rebalance_underflowing_internal(
         let mut parent = tx.get_internal_node(parent_id)?;
         parent.remove_child(node_id, dim);
         parent.upsert_child(sib_id, sib_sub, &sib_c, dim);
+        refresh_internal_child_codes(tx, &mut parent, config, quantizer);
         tx.put_internal_node(parent_id, parent);
 
         refresh_parent_after_removal(tx, parent_id, config, quantizer)
@@ -337,6 +340,8 @@ pub(super) fn rebalance_underflowing_internal(
         };
         refill(node_id, &mut left_node, &split.part1, split.centroid1, true)?;
         refill(sib_id, &mut sib_node, &split.part2, split.centroid2, false)?;
+        refresh_internal_child_codes(tx, &mut left_node, config, quantizer);
+        refresh_internal_child_codes(tx, &mut sib_node, config, quantizer);
 
         let left_c = left_node.centroid.clone();
         let sib_c = sib_node.centroid.clone();
@@ -353,7 +358,7 @@ pub(super) fn rebalance_underflowing_internal(
         tx.put_internal_node(node_id, left_node);
         tx.put_internal_node(sib_id, sib_node);
 
-        update_parent_pair(tx, parent_id, left_summary, sib_summary, config)
+        update_parent_pair(tx, parent_id, left_summary, sib_summary, config, quantizer)
     }
 }
 
@@ -363,12 +368,14 @@ pub(super) fn update_parent_pair(
     left: ChildSummary<'_>,
     right: ChildSummary<'_>,
     config: &TreeConfig,
+    quantizer: &RabitqQuantizer,
 ) -> Result<()> {
     let mut parent = tx.get_internal_node(parent_id)?;
     let old_parent_centroid = parent.centroid.clone();
     parent.upsert_child(left.id, left.subtree_count, left.centroid, config.dim);
     parent.upsert_child(right.id, right.subtree_count, right.centroid, config.dim);
     parent.recompute_stats(config.dim, config.metric);
+    refresh_internal_child_codes(tx, &mut parent, config, quantizer);
 
     let gp_id_opt = parent.parent_id;
     let parent_sub = parent.subtree_count;
@@ -384,6 +391,7 @@ pub(super) fn update_parent_pair(
             &old_parent_centroid,
             &new_parent_centroid,
             config,
+            quantizer,
         )?;
     }
     Ok(())
@@ -398,6 +406,7 @@ pub(super) fn refresh_parent_after_removal(
     let mut parent = tx.get_internal_node(parent_id)?;
     let old_parent_centroid = parent.centroid.clone();
     parent.recompute_stats(config.dim, config.metric);
+    refresh_internal_child_codes(tx, &mut parent, config, quantizer);
     let fanout = parent.entry_count();
     let gp_id_opt = parent.parent_id;
     let parent_sub = parent.subtree_count;
@@ -420,6 +429,7 @@ pub(super) fn refresh_parent_after_removal(
             &old_parent_centroid,
             &new_parent_centroid,
             config,
+            quantizer,
         )?;
     }
     Ok(())

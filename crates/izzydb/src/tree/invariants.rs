@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use izzydb_core::config::{NodeId, RowId, TreeConfig};
+use izzydb_core::config::{DistanceMetric, NodeId, RowId, TreeConfig};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_storage::node::{AnnMeta, PackedInternalNode, PackedLeafNode};
 use izzydb_storage::Storage;
@@ -52,6 +52,18 @@ pub fn verify_tree_invariants(
     if &disk_internals != internal_cache {
         return Err(TreeError::InvariantViolation(
             "in-memory internal_cache differs from cf_internal_nodes on disk".into(),
+        ));
+    }
+    let disk_routing_ref = storage.get_routing_ref()?;
+    let mem_routing_ref = storage.routing_ref();
+    if disk_routing_ref.as_deref() != mem_routing_ref.as_deref().map(Vec::as_slice) {
+        return Err(TreeError::InvariantViolation(
+            "in-memory routing_ref differs from disk".into(),
+        ));
+    }
+    if config.metric != DistanceMetric::DotProduct && !disk_internals.is_empty() && disk_routing_ref.is_none() {
+        return Err(TreeError::InvariantViolation(
+            "missing \\x01routing_ref for tree with internal nodes".into(),
         ));
     }
 
@@ -213,6 +225,34 @@ pub fn verify_tree_invariants(
                     "internal node {node_id} subtree_count {} != child sum {sub_sum}",
                     node.subtree_count
                 )));
+            }
+            if config.metric == DistanceMetric::DotProduct {
+                if node.has_rabitq_codes() {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "DotProduct internal node {node_id} unexpectedly stores RaBitQ codes"
+                    )));
+                }
+            } else {
+                let padded_n = count.next_multiple_of(8);
+                let words = storage.rabitq_words();
+                if node.child_codes.len() != padded_n * words
+                    || node.child_code_popcounts.len() != padded_n
+                    || node.child_res_norm_sqs.len() != padded_n
+                    || node.child_scales.len() != padded_n
+                {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "internal node {node_id} has malformed RaBitQ child code buffers"
+                    )));
+                }
+                for slot in 0..count {
+                    let rn = node.child_res_norm_sqs[slot];
+                    let sc = node.child_scales[slot];
+                    if !rn.is_finite() || rn < 0.0 || !sc.is_finite() || sc < 0.0 || (rn > 0.0 && sc <= 0.0) {
+                        return Err(TreeError::InvariantViolation(format!(
+                            "internal node {node_id} child {slot} has invalid RaBitQ factors"
+                        )));
+                    }
+                }
             }
             for &cid in &node.child_ids {
                 stack.push((cid, expected_level - 1, Some(node_id)));

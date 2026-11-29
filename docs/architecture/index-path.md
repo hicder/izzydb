@@ -17,7 +17,7 @@ Implementation sources:
 
 `Collection` owns `Arc<Storage>` and executes every mutation inside a single `TxContext` committed as one atomic `rocksdb::WriteBatch`:
 
-1. **`SegmentStore`:** Appends new rows to `Manifest.open_segment` (`RowId = (seg, local)`), writes `cf_rows` (`RowView` v3), `cf_id_map[doc_id] = row_id`, `cf_row_doc_ids`, and optional `cf_vectors[row_id]`. Seals segments at `SegmentConfig.seal_rows` (building `cf_columns` and, when `bit_sliced_index` is enabled, `cf_bsi` planes unless `defer_column_build = true`).
+1. **`SegmentStore`:** Appends new rows to `Manifest.open_segment` (`RowId = (seg, local)`), writes `cf_rows` (`RowView` v3), `cf_id_map[doc_id] = row_id`, `cf_row_doc_ids`, and optional `cf_vectors[row_id]`. Seals segments at `SegmentConfig.seal_rows` (building `cf_columns`, migrating vectors from `cf_vectors` into 64-row `cf_vector_chunks`, building 256-row 4-bit `cf_rabitq_codes`, and when `bit_sliced_index` is enabled `cf_bsi` planes unless `defer_column_build = true`).
 2. **`AttributeIndex`** (`RowIndexHook`): Inserts segment-scoped `SegPosting` entries (`cf_attr_postings`), updates live `default[0x06]` counts, and widens `default[0x12]` per-segment zone maps. On delete/replace, decrements `0x06` only (`cf_attr_postings` and zones are never shrunk in place).
 3. **`FtsIndex`** (`RowIndexHook`): Analyzes FTS-enabled attributes directly into `(seg, chunk)`-keyed `cf_fts_skips` (`FtsChunk` v4), `cf_fts_terms` (inline rare terms), `cf_fts_positions`, and `default[0x05]` doc lens. On delete/replace, decrements `TermRecord.doc_freq` and `FtsMeta` stats without touching sealed chunks.
 4. **`AnnIndex` (`ClusteringTree`, when `has_vectors`):** Inserts new `(RowId, quantized_code)` entries into `cf_leaf_entries` and updates internal nodes (`default[0x02]`). Stale entries left behind by deleted/replaced rows increment `AnnMeta.stale_rows` and are cleaned up opportunistically on leaf split/re-encode or incrementally via `vacuum_ann`.
@@ -37,7 +37,7 @@ Implementation sources:
 
 ### `patch(id, patch)` / `patch_batch`
 1. Looks up existing `old_row` via `cf_id_map` (`DocumentNotFound` if missing).
-2. Reads `old_row`'s `RowView` (and old vector from `cf_vectors` when `patch.embedding` is `None` and `has_vectors`).
+2. Reads `old_row`'s `RowView` (and old vector from `cf_vector_chunks` for sealed segments or `cf_vectors` for open segments when `patch.embedding` is `None` and `has_vectors`).
 3. Merges `patch.attributes` onto old `Inline` attributes, allocates `new_row`, and tombstones `old_row` as above (`carry_over = true`, preserving unmodified detached columns on `new_row`).
 4. **FTS diffing:** if FTS attributes are unchanged, raw FTS token analysis can still follow standard segment row hooks cleanly while inline/vector state moves atomically in `TxContext`.
 5. `patch_batch` validates and applies all patches inside one `TxContext`; `update_by_filter` resolves matching `DocId`s first and applies patches in bounded atomic chunks (`512` docs/commit).

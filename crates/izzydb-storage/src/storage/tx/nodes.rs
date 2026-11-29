@@ -58,6 +58,19 @@ impl <'a> TxContext<'a> {
         self.dirty_internal.insert(node_id);
     }
 
+    /// Return the active global routing reference centroid (`dirty_routing_ref` or cached on `Storage`).
+    pub fn routing_ref(&self) -> Option<Vec<f32>> {
+        if let Some(ref v) = self.dirty_routing_ref {
+            return Some(v.clone());
+        }
+        self.storage.routing_ref().map(|arc| (*arc).clone())
+    }
+
+    /// Stage a new global routing reference centroid in this transaction.
+    pub fn set_routing_ref(&mut self, ref_vec: Vec<f32>) {
+        self.dirty_routing_ref = Some(ref_vec);
+    }
+
     pub fn try_get_leaf_node(&mut self, leaf_id: NodeId) -> Result<Option<PackedLeafNode>> {
         if let Some(opt) = self.leaf_nodes.get(&leaf_id) {
             return Ok(opt.clone());

@@ -47,6 +47,48 @@ pub fn decode_doc_id_block_key(bytes: &[u8]) -> Result<(SegmentId, u32)> {
     ))
 }
 
+/// Build a `cf_vector_chunks` key: `seg (u32 BE) || chunk_idx (u32 BE)`.
+#[inline]
+pub fn vector_chunk_key(seg: SegmentId, chunk: u32) -> [u8; 8] {
+    doc_id_block_key(seg, chunk)
+}
+
+/// Decode a `cf_vector_chunks` key into `(SegmentId, chunk_idx)`.
+#[inline]
+pub fn decode_vector_chunk_key(bytes: &[u8]) -> Result<(SegmentId, u32)> {
+    if bytes.len() != 8 {
+        return Err(TreeError::CorruptedData(format!(
+            "vector_chunk_key expected 8 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok((
+        u32::from_be_bytes(bytes[0..4].try_into().unwrap()),
+        u32::from_be_bytes(bytes[4..8].try_into().unwrap()),
+    ))
+}
+
+/// Build a `cf_rabitq_codes` key: `seg (u32 BE) || chunk_idx (u32 BE)`.
+#[inline]
+pub fn rabitq_chunk_key(seg: SegmentId, chunk: u32) -> [u8; 8] {
+    doc_id_block_key(seg, chunk)
+}
+
+/// Decode a `cf_rabitq_codes` key into `(SegmentId, chunk_idx)`.
+#[inline]
+pub fn decode_rabitq_chunk_key(bytes: &[u8]) -> Result<(SegmentId, u32)> {
+    if bytes.len() != 8 {
+        return Err(TreeError::CorruptedData(format!(
+            "rabitq_chunk_key expected 8 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok((
+        u32::from_be_bytes(bytes[0..4].try_into().unwrap()),
+        u32::from_be_bytes(bytes[4..8].try_into().unwrap()),
+    ))
+}
+
 /// 3-byte prefix (`attr_id BE || type_tag`) for `cf_attr_postings` and `default[0x06]`.
 #[inline]
 pub fn encode_attr_prefix(attr_id: AttrId, type_tag: u8) -> [u8; 3] {

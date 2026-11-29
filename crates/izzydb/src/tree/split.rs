@@ -2,7 +2,7 @@
 
 
 
-use izzydb_core::config::{NodeId, RowId, TreeConfig};
+use izzydb_core::config::{DistanceMetric, NodeId, RowId, TreeConfig};
 use izzydb_core::error::Result;
 use izzydb_core::kmeans::balanced_two_means;
 use izzydb_core::metric::{
@@ -16,7 +16,45 @@ use izzydb_storage::TxContext;
 
 use super::*;
 
+/// Recompute all RaBitQ routing codes on `node` when enabled for `config.metric`.
+#[inline]
+pub(crate) fn refresh_internal_child_codes(
+    tx: &TxContext<'_>,
+    node: &mut PackedInternalNode,
+    config: &TreeConfig,
+    quantizer: &RabitqQuantizer,
+) {
+    if config.metric == DistanceMetric::DotProduct {
+        node.clear_child_codes();
+        return;
+    }
+    if let Some(routing_ref) = tx.routing_ref() {
+        node.rebuild_child_codes(quantizer, &routing_ref, config.dim);
+    }
+}
+
+/// Update the RaBitQ routing code for `child_id` in `node` when enabled for `config.metric`.
+#[inline]
+pub(crate) fn refresh_internal_child_code_for(
+    tx: &TxContext<'_>,
+    node: &mut PackedInternalNode,
+    child_id: NodeId,
+    config: &TreeConfig,
+    quantizer: &RabitqQuantizer,
+) {
+    if config.metric == DistanceMetric::DotProduct {
+        node.clear_child_codes();
+        return;
+    }
+    if let Some(routing_ref) = tx.routing_ref()
+        && let Ok(idx) = node.child_ids.binary_search(&child_id)
+    {
+        node.encode_child_at(idx, quantizer, &routing_ref, config.dim);
+    }
+}
+
 /// Propagate centroid and `subtree_count` changes upward while centroid drift exceeds `centroid_drift_eps`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn propagate_centroid_upward(
     tx: &mut TxContext<'_>,
     start_node_id: NodeId,
@@ -25,6 +63,7 @@ pub(crate) fn propagate_centroid_upward(
     old_start_centroid: &[f32],
     new_start_centroid: &[f32],
     config: &TreeConfig,
+    quantizer: &RabitqQuantizer,
 ) -> Result<()> {
     if cluster_distance(config.metric, old_start_centroid, new_start_centroid)
         <= config.centroid_drift_eps
@@ -42,6 +81,7 @@ pub(crate) fn propagate_centroid_upward(
         let old_parent_centroid = parent.centroid.clone();
         parent.upsert_child(child_id, child_sub, &child_centroid, config.dim);
         parent.recompute_stats(config.dim, config.metric);
+        refresh_internal_child_code_for(tx, &mut parent, child_id, config, quantizer);
 
         let next_parent = parent.parent_id;
         let next_sub = parent.subtree_count;
@@ -151,7 +191,15 @@ pub(super) fn split_leaf(
             right_leaf.parent_id = Some(new_root_id);
             tx.put_leaf_node(left_id, left_leaf);
             tx.put_leaf_node(right_id, right_leaf);
-            create_new_root(tx, new_root_id, 1, left_summary, right_summary, config)?;
+            create_new_root(
+                tx,
+                new_root_id,
+                1,
+                left_summary,
+                right_summary,
+                config,
+                quantizer,
+            )?;
         }
         Some(pid) => {
             tx.put_leaf_node(left_id, left_leaf);
@@ -204,6 +252,10 @@ pub(super) fn split_internal(
             child_ids: Vec::with_capacity(indices.len()),
             child_subtree_counts: Vec::with_capacity(indices.len()),
             child_centroids: Vec::with_capacity(indices.len() * dim),
+            child_codes: Vec::new(),
+            child_code_popcounts: Vec::new(),
+            child_res_norm_sqs: Vec::new(),
+            child_scales: Vec::new(),
         };
         for &idx in indices {
             let sub = node.child_subtree_counts[idx];
@@ -218,6 +270,8 @@ pub(super) fn split_internal(
 
     let mut left_node = build_half(&split.part1, split.centroid1);
     let mut right_node = build_half(&split.part2, split.centroid2);
+    refresh_internal_child_codes(tx, &mut left_node, config, quantizer);
+    refresh_internal_child_codes(tx, &mut right_node, config, quantizer);
     for &child_id in &right_node.child_ids {
         set_child_parent(tx, child_id, Some(right_id))?;
     }
@@ -249,6 +303,7 @@ pub(super) fn split_internal(
                 left_summary,
                 right_summary,
                 config,
+                quantizer,
             )?;
         }
         Some(pid) => {
@@ -272,6 +327,7 @@ pub(super) fn create_new_root(
     left: ChildSummary<'_>,
     right: ChildSummary<'_>,
     config: &TreeConfig,
+    quantizer: &RabitqQuantizer,
 ) -> Result<()> {
     let root_centroid = compute_weighted_centroid(
         &[
@@ -289,9 +345,17 @@ pub(super) fn create_new_root(
         child_ids: Vec::with_capacity(2),
         child_subtree_counts: Vec::with_capacity(2),
         child_centroids: Vec::with_capacity(2 * config.dim),
+        child_codes: Vec::new(),
+        child_code_popcounts: Vec::new(),
+        child_res_norm_sqs: Vec::new(),
+        child_scales: Vec::new(),
     };
     root_node.upsert_child(left.id, left.subtree_count, left.centroid, config.dim);
     root_node.upsert_child(right.id, right.subtree_count, right.centroid, config.dim);
+    if config.metric != DistanceMetric::DotProduct && tx.routing_ref().is_none() {
+        tx.set_routing_ref(root_node.centroid.clone());
+    }
+    refresh_internal_child_codes(tx, &mut root_node, config, quantizer);
     tx.put_internal_node(new_root_id, root_node);
     let meta = tx.ann_meta_mut()?;
     meta.root_id = new_root_id;
@@ -312,6 +376,7 @@ pub(super) fn attach_to_parent(
     parent.upsert_child(left.id, left.subtree_count, left.centroid, config.dim);
     parent.upsert_child(right.id, right.subtree_count, right.centroid, config.dim);
     parent.recompute_stats(config.dim, config.metric);
+    refresh_internal_child_codes(tx, &mut parent, config, quantizer);
     let fanout = parent.entry_count();
     let parent_pid = parent.parent_id;
     let parent_sub = parent.subtree_count;
@@ -329,6 +394,7 @@ pub(super) fn attach_to_parent(
             &old_parent_centroid,
             &new_parent_centroid,
             config,
+            quantizer,
         )?;
     }
     Ok(())

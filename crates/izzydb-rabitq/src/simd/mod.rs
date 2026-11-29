@@ -6,11 +6,12 @@ mod scalar;
 #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
 mod x86;
 
+use crate::quantizer::QuantizedQueryMeta;
 use izzydb_core::config::{DistanceMetric, DocId};
 
-pub(super) const METRIC_L2: u8 = DistanceMetric::L2Squared as u8;
-pub(super) const METRIC_COSINE: u8 = DistanceMetric::Cosine as u8;
-pub(super) const METRIC_DOT: u8 = DistanceMetric::DotProduct as u8;
+pub const METRIC_L2: u8 = DistanceMetric::L2Squared as u8;
+pub const METRIC_COSINE: u8 = DistanceMetric::Cosine as u8;
+pub const METRIC_DOT: u8 = DistanceMetric::DotProduct as u8;
 
 /// Candidate scored during Stage 1 RaBitQ leaf scanning.
 #[derive(Debug, Clone, Copy)]
@@ -152,6 +153,255 @@ fn dispatch_score_leaf<const MASKED: bool>(
             scalar::score_leaf_scalar::<METRIC_DOT, MASKED>(params, allowed_slots, out)
         }
     }
+}
+
+/// Score a single contiguous packed RaBitQ slot record
+/// `[res_norm_sq: f32 LE][scale: f32 LE][popcnt: u32 LE][code: u64 LE * words]`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn score_packed_slot_code<const METRIC: u8>(
+    slot_bytes: &[u8],
+    words: usize,
+    q0: &[u64],
+    q1: &[u64],
+    q2: &[u64],
+    q3: &[u64],
+    vl: f32,
+    delta: f32,
+    sum_q: f32,
+    inv_sqrt_padded_dim: f32,
+    q_res_norm_sq: f32,
+    zero_res_dist: f32,
+) -> f32 {
+    debug_assert_eq!(slot_bytes.len(), 12 + words * 8);
+    let res_norm_sq = f32::from_le_bytes(slot_bytes[0..4].try_into().unwrap());
+    if res_norm_sq == 0.0 && METRIC != METRIC_DOT {
+        return zero_res_dist;
+    }
+    let scale = f32::from_le_bytes(slot_bytes[4..8].try_into().unwrap());
+    if scale == 0.0 {
+        return zero_res_dist;
+    }
+    let p_x = u32::from_le_bytes(slot_bytes[8..12].try_into().unwrap());
+    let mut p0 = 0u32;
+    let mut p1 = 0u32;
+    let mut p2 = 0u32;
+    let mut p3 = 0u32;
+    let code_bytes = &slot_bytes[12..];
+    for w in 0..words {
+        let off = w * 8;
+        let x = u64::from_le_bytes(code_bytes[off..off + 8].try_into().unwrap());
+        p0 += (x & q0[w]).count_ones();
+        p1 += (x & q1[w]).count_ones();
+        p2 += (x & q2[w]).count_ones();
+        p3 += (x & q3[w]).count_ones();
+    }
+    scalar::finish_rabitq_dist::<METRIC>(
+        p_x,
+        p0,
+        p1,
+        p2,
+        p3,
+        res_norm_sq,
+        scale,
+        vl,
+        delta,
+        sum_q,
+        inv_sqrt_padded_dim,
+        q_res_norm_sq,
+        zero_res_dist,
+    )
+}
+
+/// Score one packed 4-bit rotated slot record
+/// `[res_norm_sq: f32 LE][vl: f32 LE][delta: f32 LE][nibbles: padded_dim / 2 B]`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn score_packed_4bit_slot<const METRIC: u8>(
+    slot_bytes: &[u8],
+    q_even: &[i8],
+    q_odd: &[i8],
+    delta_q: f32,
+    sum_rot_q: f32,
+    q_res_norm_sq: f32,
+    zero_res_dist: f32,
+) -> f32 {
+    debug_assert_eq!(slot_bytes.len(), 12 + q_even.len());
+    debug_assert_eq!(q_even.len(), q_odd.len());
+    let res_norm_sq = f32::from_le_bytes(slot_bytes[0..4].try_into().unwrap());
+    if res_norm_sq.is_nan() {
+        return f32::NAN;
+    }
+    let vl = f32::from_le_bytes(slot_bytes[4..8].try_into().unwrap());
+    let delta_v = f32::from_le_bytes(slot_bytes[8..12].try_into().unwrap());
+    if (res_norm_sq == 0.0 && METRIC != METRIC_DOT) || delta_v == 0.0 {
+        return zero_res_dist;
+    }
+    let nibbles = &slot_bytes[12..];
+    let mut ip_i32 = 0i32;
+    for ((&b, &qe), &qo) in nibbles.iter().zip(q_even.iter()).zip(q_odd.iter()) {
+        ip_i32 += ((b & 0x0F) as i32) * (qe as i32) + (((b >> 4) & 0x0F) as i32) * (qo as i32);
+    }
+    let est_r_dot_q = vl * sum_rot_q + (delta_v * delta_q) * (ip_i32 as f32);
+    match METRIC {
+        METRIC_L2 => (res_norm_sq + q_res_norm_sq - 2.0 * est_r_dot_q).max(0.0),
+        METRIC_COSINE => (0.5 * (res_norm_sq + q_res_norm_sq - 2.0 * est_r_dot_q)).max(0.0),
+        _ => zero_res_dist - est_r_dot_q,
+    }
+}
+
+/// Score a batch of `locals` inside a contiguous segment slab `slab` (`row_count * stride` bytes),
+/// using AVX-512 VNNI + software prefetch when available.
+#[allow(clippy::too_many_arguments)]
+pub fn score_packed_4bit_batch(
+    slab: &[u8],
+    locals: &[u32],
+    stride: usize,
+    q_even: &[i8],
+    q_odd: &[i8],
+    delta_q: f32,
+    sum_rot_q: f32,
+    q_res_norm_sq: f32,
+    zero_res_dist: f32,
+    metric: DistanceMetric,
+    out_dists: &mut [f32],
+) {
+    debug_assert_eq!(locals.len(), out_dists.len());
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512bw") {
+            unsafe {
+                match metric {
+                    DistanceMetric::L2Squared => x86::score_4bit_batch_avx512vnni::<METRIC_L2>(
+                        slab,
+                        locals,
+                        stride,
+                        q_even,
+                        q_odd,
+                        delta_q,
+                        sum_rot_q,
+                        q_res_norm_sq,
+                        zero_res_dist,
+                        out_dists,
+                    ),
+                    DistanceMetric::Cosine => x86::score_4bit_batch_avx512vnni::<METRIC_COSINE>(
+                        slab,
+                        locals,
+                        stride,
+                        q_even,
+                        q_odd,
+                        delta_q,
+                        sum_rot_q,
+                        q_res_norm_sq,
+                        zero_res_dist,
+                        out_dists,
+                    ),
+                    DistanceMetric::DotProduct => x86::score_4bit_batch_avx512vnni::<METRIC_DOT>(
+                        slab,
+                        locals,
+                        stride,
+                        q_even,
+                        q_odd,
+                        delta_q,
+                        sum_rot_q,
+                        q_res_norm_sq,
+                        zero_res_dist,
+                        out_dists,
+                    ),
+                }
+            }
+            return;
+        }
+    }
+    match metric {
+        DistanceMetric::L2Squared => {
+            for (i, &local) in locals.iter().enumerate() {
+                let off = (local as usize) * stride;
+                out_dists[i] = score_packed_4bit_slot::<METRIC_L2>(
+                    &slab[off..off + stride],
+                    q_even,
+                    q_odd,
+                    delta_q,
+                    sum_rot_q,
+                    q_res_norm_sq,
+                    zero_res_dist,
+                );
+            }
+        }
+        DistanceMetric::Cosine => {
+            for (i, &local) in locals.iter().enumerate() {
+                let off = (local as usize) * stride;
+                out_dists[i] = score_packed_4bit_slot::<METRIC_COSINE>(
+                    &slab[off..off + stride],
+                    q_even,
+                    q_odd,
+                    delta_q,
+                    sum_rot_q,
+                    q_res_norm_sq,
+                    zero_res_dist,
+                );
+            }
+        }
+        DistanceMetric::DotProduct => {
+            for (i, &local) in locals.iter().enumerate() {
+                let off = (local as usize) * stride;
+                out_dists[i] = score_packed_4bit_slot::<METRIC_DOT>(
+                    &slab[off..off + stride],
+                    q_even,
+                    q_odd,
+                    delta_q,
+                    sum_rot_q,
+                    q_res_norm_sq,
+                    zero_res_dist,
+                );
+            }
+        }
+    }
+}
+
+/// Dispatch helper: vectorizes `pack_query_bits_into` via AVX-512F when supported (`num_words >= 1`).
+/// Returns `Some(meta)` when handled by SIMD, or `None` to run the scalar fallback.
+#[inline]
+pub(crate) fn try_pack_query_bits_simd(
+    rot_q: &[f32],
+    planes: &mut [Vec<u64>; 4],
+) -> Option<QuantizedQueryMeta> {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if !rot_q.is_empty()
+            && rot_q.len().is_multiple_of(64)
+            && is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512dq")
+        {
+            return Some(unsafe { x86::pack_query_bits_avx512(rot_q, planes) });
+        }
+    }
+    None
+}
+
+/// Dispatch helper: vectorizes `pack_query_bits_from_diff_bytes_into` via AVX-512F when supported.
+/// Returns `Some(meta)` when handled by SIMD, or `None` to run the scalar fallback.
+#[inline]
+pub(crate) fn try_pack_query_bits_diff_simd(
+    rot_q: &[f32],
+    rot_c_bytes: &[u8],
+    rot_diff: &mut Vec<f32>,
+    planes: &mut [Vec<u64>; 4],
+) -> Option<QuantizedQueryMeta> {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if !rot_q.is_empty()
+            && rot_q.len().is_multiple_of(64)
+            && rot_c_bytes.len() == rot_q.len() * 4
+            && is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512dq")
+        {
+            return Some(unsafe {
+                x86::pack_query_bits_diff_avx512(rot_q, rot_c_bytes, rot_diff, planes)
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]

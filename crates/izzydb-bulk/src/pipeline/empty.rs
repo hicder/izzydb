@@ -12,13 +12,13 @@ use izzydb::config::{
 };
 use izzydb::error::Result;
 use izzydb::fts::FtsMeta;
-use izzydb::node::{PackedInternalNode, PackedLeafNode};
+use izzydb::node::{PackedInternalNode, PackedLeafNode, encode_f32_slice};
 use izzydb::rabitq::RabitqQuantizer;
 use izzydb::schema::CollectionSchema;
 use izzydb::storage::{
     ANN_META_KEY, ATTR_COUNTS_VERSION_KEY, CF_LEAF_ENTRIES, CF_NODE_SUMMARIES, DEFAULT_CF_NAME,
-    FTS_META_KEY, MANIFEST_KEY, SCHEMA_KEY, cf_options_for, default_sst_block_cache, node_key,
-    tagged_vec,
+    FTS_META_KEY, MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY, cf_options_for,
+    default_sst_block_cache, node_key, tagged_vec,
 };
 
 use crate::common::parquet_reader::{MappedFile, StagedData};
@@ -135,6 +135,20 @@ pub fn emit_empty_import_ssts(
     let num_segs = n_docs.div_ceil(seal_rows) as u32;
     let empty_gen_map = HashMap::new();
     let empty_existing_terms = HashMap::new();
+    let rabitq_zero_ref: Vec<f32> = if has_vectors {
+        vec![0.0f32; vec_cfg.map_or(0, |v| v.dim)]
+    } else {
+        Vec::new()
+    };
+    let rabitq_ctx: Option<(&RabitqQuantizer, &[f32])> = match quantizer {
+        Some(q) => {
+            let ref_slice = built_tree
+                .and_then(|t| t.routing_ref.as_deref())
+                .unwrap_or(rabitq_zero_ref.as_slice());
+            Some((q, ref_slice))
+        }
+        None => None,
+    };
 
     let mut seg_out = emit_segment_range_ssts(
         bundle_dir,
@@ -146,6 +160,7 @@ pub fn emit_empty_import_ssts(
         num_segs,
         has_vectors,
         vec_cfg.map_or(0, |v| v.dim),
+        rabitq_ctx,
         &empty_gen_map,
         &empty_existing_terms,
         0,
@@ -193,16 +208,20 @@ pub fn emit_empty_import_ssts(
         def_sink.put(FTS_META_KEY, &fts_meta.encode())?;
     }
     def_sink.put(MANIFEST_KEY, &manifest.encode())?;
+    if let Some(routing_ref) = built_tree.and_then(|t| t.routing_ref.as_ref()) {
+        def_sink.put(ROUTING_REF_KEY, &encode_f32_slice(routing_ref))?;
+    }
     def_sink.put(SCHEMA_KEY, &schema.encode())?;
 
     // 0x02 Internal nodes sorted by node_id ascending.
     if let (Some(tree), Some(vcfg)) = (built_tree, vec_cfg) {
+        let rabitq_words = vcfg.dim.next_power_of_two().max(64) / 64;
         let mut internals: Vec<&(NodeId, PackedInternalNode)> =
             tree.internal_nodes.iter().collect();
         internals.sort_unstable_by_key(|&&(nid, _)| nid);
         for &(nid, ref node) in internals {
             let key = tagged_vec(INTERNAL_NODE_TAG, &node_key(nid));
-            def_sink.put(&key, &node.encode(vcfg.dim))?;
+            def_sink.put(&key, &node.encode(vcfg.dim, rabitq_words))?;
         }
     }
 

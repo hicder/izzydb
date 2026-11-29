@@ -241,6 +241,7 @@ pub(crate) fn vacuum_ann_storage(
                             &old_c,
                             &new_c,
                             config,
+                            quantizer,
                         )?;
                     }
                     stats.leaves_rewritten += 1;

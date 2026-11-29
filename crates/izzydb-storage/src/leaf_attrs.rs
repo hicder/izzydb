@@ -544,6 +544,62 @@ impl<'a> LeafAttrColumnView<'a> {
         }
     }
 
+    /// Number of 64-bit mask words covered by this column.
+    #[inline]
+    pub fn word_count(&self) -> usize {
+        self.words
+    }
+
+    /// Return the 64-bit presence mask word at `word_idx`, or `0` if out of range.
+    #[inline]
+    pub fn present_word(&self, word_idx: usize) -> u64 {
+        let Some(slice) = self.present.get(word_idx * 8..(word_idx + 1) * 8) else {
+            return 0;
+        };
+        u64::from_le_bytes(slice.try_into().expect("8-byte presence word"))
+    }
+
+    /// Return the 64-bit value mask word at `word_idx` for a `Bool` column.
+    #[inline]
+    pub fn bool_word(&self, word_idx: usize) -> Option<u64> {
+        if self.attr_type != AttributeType::Bool {
+            return None;
+        }
+        let slice = self.payload.get(word_idx * 8..(word_idx + 1) * 8)?;
+        Some(u64::from_le_bytes(slice.try_into().expect("8-byte bool word")))
+    }
+
+    /// Return `(base, width, deltas)` for an `Int` column.
+    #[inline]
+    pub fn int_parts(&self) -> Option<(i64, u8, &'a [u8])> {
+        if self.attr_type != AttributeType::Int {
+            return None;
+        }
+        let base = i64::from_le_bytes(self.payload[0..8].try_into().ok()?);
+        let width = *self.payload.get(8)?;
+        Some((base, width, &self.payload[9..]))
+    }
+
+    /// Return `(base, width, deltas)` for a `Uint` column.
+    #[inline]
+    pub fn uint_parts(&self) -> Option<(u64, u8, &'a [u8])> {
+        if self.attr_type != AttributeType::Uint {
+            return None;
+        }
+        let base = u64::from_le_bytes(self.payload[0..8].try_into().ok()?);
+        let width = *self.payload.get(8)?;
+        Some((base, width, &self.payload[9..]))
+    }
+
+    /// Return `(is_f32, raw_payload)` for a `Float` column.
+    #[inline]
+    pub fn float_bytes(&self) -> Option<(bool, &'a [u8])> {
+        if self.attr_type != AttributeType::Float {
+            return None;
+        }
+        Some((self.encoding == 1, self.payload))
+    }
+
     /// Return the value at `slot`, or `None` when absent.
     #[inline]
     pub fn value_at(&self, slot: usize) -> Option<LeafAttrValue> {

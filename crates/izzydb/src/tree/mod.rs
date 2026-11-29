@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use izzydb_core::config::{NodeId, RowId, TreeConfig};
+use izzydb_core::config::{NodeId, RowId, SegmentId, TreeConfig};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::metric::{
     cluster_distance, compute_mean_centroid_flat, incremental_mean,
@@ -104,6 +104,11 @@ impl RowIndexHook for AnnIndex {
             meta.stale_rows += 1;
             meta.num_vectors = meta.num_vectors.saturating_sub(1);
         }
+        Ok(())
+    }
+
+    fn on_seal(&self, tx: &mut TxContext<'_>, seg: SegmentId) -> Result<()> {
+        tx.build_segment_rabitq_codes(seg, &self.quantizer, self.config.metric)?;
         Ok(())
     }
 }
@@ -486,6 +491,7 @@ pub(crate) fn insert_in_tx(
                 &old_centroid,
                 &new_centroid,
                 config,
+                quantizer,
             )?;
         }
         Ok(None)

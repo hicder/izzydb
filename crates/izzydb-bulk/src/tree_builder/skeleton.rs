@@ -733,7 +733,13 @@ impl SkelTree {
             })
     }
 
-    pub(super) fn finalize(mut self, dim: usize, metric: DistanceMetric, rabitq_seed: u64) -> BuiltTree {
+    pub(super) fn finalize(
+        mut self,
+        dim: usize,
+        metric: DistanceMetric,
+        rabitq_seed: u64,
+        pool: &rayon::ThreadPool,
+    ) -> BuiltTree {
         let mut internal_order: Vec<usize> = Vec::new();
         let mut leaf_order: Vec<usize> = Vec::new();
         let mut queue = std::collections::VecDeque::new();
@@ -826,8 +832,22 @@ impl SkelTree {
             vacuum_cursor: 0,
         };
 
+        let routing_ref = if metric != DistanceMetric::DotProduct && !packed_internals.is_empty() {
+            let root_ref = packed_internals[0].1.centroid.clone();
+            let quantizer = izzydb::rabitq::RabitqQuantizer::new(dim, rabitq_seed);
+            pool.install(|| {
+                packed_internals.par_iter_mut().for_each(|(_, node)| {
+                    node.rebuild_child_codes(&quantizer, &root_ref, dim);
+                });
+            });
+            Some(root_ref)
+        } else {
+            None
+        };
+
         BuiltTree {
             meta,
+            routing_ref,
             internal_nodes: packed_internals,
             leaves: assigned_leaves,
         }

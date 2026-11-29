@@ -37,6 +37,20 @@ pub struct SearchOptions {
     /// compares raw distances (most expansion, slowest); `1.0` uses the full observed gap
     /// (fewest expansions, fastest, slightly lower recall on broad filters). Defaults to `0.5`.
     pub descent_gap_scale: f32,
+    /// Multiplier over `beam_width` for exact `f32` re-scoring of RaBitQ-scored internal-node
+    /// children during tree traversal (`L2Squared` and `Cosine`).
+    ///
+    /// Scoring children first with compact L3-resident RaBitQ codes and only reading `f32`
+    /// centroids for the top `routing_probe_expand × beam_width` candidates cuts centroid memory
+    /// traffic while preserving exact frontier ordering. Defaults to `12.0`.
+    pub routing_probe_expand: f32,
+    /// Maximum materialized filter cardinality for which Phase 4 brute-force scans global-mean
+    /// sealed `cf_rabitq_codes` (together with [`SearchOptions::rabitq_scan_max_selectivity`])
+    /// before falling back to ANN traversal. Defaults to `200_000`.
+    pub rabitq_scan_threshold: usize,
+    /// Maximum fraction of collection vectors (`0.0..=1.0`) eligible for Phase 4 brute-force
+    /// `cf_rabitq_codes` scanning. Defaults to `0.015`.
+    pub rabitq_scan_max_selectivity: f64,
 }
 
 impl SearchOptions {
@@ -49,6 +63,9 @@ impl SearchOptions {
             max_expanded_leaves: None,
             summary_pruning: false,
             descent_gap_scale: 0.5,
+            routing_probe_expand: 12.0,
+            rabitq_scan_threshold: 200_000,
+            rabitq_scan_max_selectivity: 0.015,
         }
     }
 
@@ -77,6 +94,27 @@ impl SearchOptions {
     /// [`SearchOptions::descent_gap_scale`]. Negative or non-finite values are treated as `0.0`.
     pub fn with_descent_gap_scale(mut self, scale: f32) -> Self {
         self.descent_gap_scale = scale;
+        self
+    }
+
+    /// Set the RaBitQ-to-exact expansion factor for internal-node child routing; see
+    /// [`SearchOptions::routing_probe_expand`]. Values below `1.0` are clamped to `1.0`.
+    pub fn with_routing_probe_expand(mut self, expand: f32) -> Self {
+        self.routing_probe_expand = expand;
+        self
+    }
+
+    /// Set the maximum materialized row count for brute-force global RaBitQ scanning; see
+    /// [`SearchOptions::rabitq_scan_threshold`].
+    pub fn with_rabitq_scan_threshold(mut self, threshold: usize) -> Self {
+        self.rabitq_scan_threshold = threshold;
+        self
+    }
+
+    /// Set the maximum filter selectivity for brute-force global RaBitQ scanning; see
+    /// [`SearchOptions::rabitq_scan_max_selectivity`].
+    pub fn with_rabitq_scan_max_selectivity(mut self, max_selectivity: f64) -> Self {
+        self.rabitq_scan_max_selectivity = max_selectivity;
         self
     }
 }

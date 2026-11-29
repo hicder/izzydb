@@ -407,6 +407,7 @@ impl<'a> BulkTxHelper<'a> {
         &self,
         tx: &mut TxContext<'_>,
         new_meta: AnnMeta,
+        routing_ref: Option<Vec<f32>>,
         internals: Vec<(NodeId, PackedInternalNode)>,
         leaves: Vec<(NodeId, izzydb_storage::node::PackedLeafNode)>,
     ) -> Result<()> {
@@ -422,6 +423,9 @@ impl<'a> BulkTxHelper<'a> {
         }
         for (lid, leaf) in leaves {
             tx.put_leaf_node(lid, leaf);
+        }
+        if let Some(ref_vec) = routing_ref {
+            tx.set_routing_ref(ref_vec);
         }
         *tx.ann_meta_mut()? = new_meta;
         Ok(())

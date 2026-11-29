@@ -8,15 +8,16 @@ use crate::codec::{
     FTS_DOC_LEN_TAG, INTERNAL_NODE_TAG, Manifest, SEG_DELETES_TAG, SEG_META_TAG, SegmentMeta,
     ZONE_TAG, ZoneEntry, detached_meta_key, detached_overwritten_key, doc_id_block_key,
     doc_len_key_coord, encode_doc_id_block, fts_block_key_coord, fts_chunk_key_coord, row_key,
-    seg_deletes_key, seg_meta_key, zone_key,
+    seg_deletes_key, seg_meta_key, vector_chunk_key, rabitq_chunk_key, zone_key,
 };
 use crate::node::{AnnMeta, PackedInternalNode, PackedLeafNode, encode_f32_slice};
 
 use super::{
     ANN_META_KEY, CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_DETACHED, CF_DETACHED_POSTINGS,
     CF_FTS_POSITIONS, CF_FTS_POSTINGS, CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_LEAF_ENTRIES,
-    CF_NODE_SUMMARIES, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTORS, DROPPED_SEGMENTS_KEY, FTS_META_KEY,
-    MANIFEST_KEY, SCHEMA_KEY, Storage, doc_key, node_key, tagged_key,
+    CF_NODE_SUMMARIES, CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS,
+    DROPPED_SEGMENTS_KEY, FTS_META_KEY, MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY, Storage,
+    doc_key, node_key, tagged_key,
 };
 
 /// Typed wrapper around `rocksdb::WriteBatch` for atomic v3 storage mutations.
@@ -51,6 +52,10 @@ impl<'a> StorageBatch<'a> {
 
     pub fn put_ann_meta(&mut self, meta: &AnnMeta) {
         self.batch.put(ANN_META_KEY, meta.encode());
+    }
+
+    pub fn put_routing_ref(&mut self, ref_vec: &[f32]) {
+        self.batch.put(ROUTING_REF_KEY, encode_f32_slice(ref_vec));
     }
 
     pub fn put_schema(&mut self, schema: &CollectionSchema) {
@@ -117,7 +122,8 @@ impl<'a> StorageBatch<'a> {
 
     pub fn put_internal_node(&mut self, node_id: NodeId, node: &PackedInternalNode) {
         let key = tagged_key::<5>(INTERNAL_NODE_TAG, &node_key(node_id));
-        self.batch.put(key, node.encode(self.storage.dim));
+        self.batch
+            .put(key, node.encode(self.storage.dim, self.storage.rabitq_words));
     }
 
     pub fn delete_internal_node(&mut self, node_id: NodeId) {
@@ -195,6 +201,14 @@ impl<'a> StorageBatch<'a> {
 
     pub fn delete_vector(&mut self, row: RowId) {
         self.delete_cf(CF_VECTORS, &row_key(row));
+    }
+
+    pub fn put_vector_chunk(&mut self, seg: SegmentId, chunk: u32, bytes: &[u8]) {
+        self.put_cf(CF_VECTOR_CHUNKS, &vector_chunk_key(seg, chunk), bytes);
+    }
+
+    pub fn put_rabitq_chunk(&mut self, seg: SegmentId, chunk: u32, bytes: &[u8]) {
+        self.put_cf(CF_RABITQ_CODES, &rabitq_chunk_key(seg, chunk), bytes);
     }
 
     pub fn put_attr_posting(&mut self, key: &[u8], bytes: &[u8]) {

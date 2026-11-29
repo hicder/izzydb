@@ -16,14 +16,19 @@ use izzydb_core::schema::CollectionSchema;
 
 use crate::codec::{
     INTERNAL_NODE_TAG, Manifest, SEG_DELETES_TAG, SEG_META_TAG,
-    SegmentMeta, column_key, decode_doc_id_block, decode_roaring_bitmap,
-    doc_id_block_key, row_key,
+    SegmentMeta, column_key, decode_doc_id_block, decode_rabitq_chunk_key, decode_roaring_bitmap,
+    doc_id_block_key, rabitq_chunk_key, row_key, vector_chunk_key,
 };
 use crate::leaf_attrs::{LeafAttrSpec, NodeSummary};
 use crate::node::{AnnMeta, PackedInternalNode, PackedLeafNode, decode_f32_slice};
+use crate::rabitq_chunks::{RabitqChunkView, rabitq_slot_stride};
+use crate::vector_chunks::VectorChunkView;
 
 
 use super::*;
+
+/// Overflow blobs returned by `Storage::ensure_rabitq_segments_cached` when cache budget is full.
+type RabitqOverflowMap = std::collections::HashMap<SegmentId, Arc<[u8]>>;
 
 impl Storage {
     /// Take a point-in-time RocksDB snapshot and read `(Manifest, SegmentTableSnapshot, cf_id_map)`
@@ -222,6 +227,24 @@ impl Storage {
     }
 
     pub fn get_vector(&self, row: RowId) -> Result<Option<Vec<f32>>> {
+        let is_chunked = self.segments.snapshot().get(row.seg()).is_some_and(|e| {
+            matches!(
+                e.meta.state,
+                SegmentState::Sealed | SegmentState::Building | SegmentState::Forwarding
+            )
+        });
+        if is_chunked {
+            let cf = self.cf(CF_VECTOR_CHUNKS)?;
+            let key = vector_chunk_key(row.seg(), row.vector_chunk_idx());
+            let Some(slice) = self.db.get_pinned_cf(cf, key).map_err(map_db_err)? else {
+                return Ok(None);
+            };
+            let view = VectorChunkView::parse(&slice, self.dim)?;
+            let Some(vbytes) = view.vector_bytes(row.vector_chunk_slot()) else {
+                return Ok(None);
+            };
+            return Ok(Some(decode_f32_slice(vbytes, self.dim)?));
+        }
         let cf = self.cf(CF_VECTORS)?;
         match self
             .db
@@ -233,11 +256,213 @@ impl Storage {
         }
     }
 
+    /// Raw point-lookup multi-get against `cf_vectors` (used for open-segment rows).
     pub fn multi_get_vectors_pinned(
         &self,
         sorted_rows: &[RowId],
     ) -> Result<Vec<Option<DBPinnableSlice<'_>>>> {
         self.batched_multi_get_row_pinned(CF_VECTORS, sorted_rows, true)
+    }
+
+    /// Fetch raw `cf_rabitq_codes` blobs for `(seg, chunk_idx)` coordinates.
+    pub fn multi_get_rabitq_chunks_pinned(
+        &self,
+        keys: &[(SegmentId, u32)],
+        sorted_input: bool,
+    ) -> Result<Vec<Option<DBPinnableSlice<'_>>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cf = self.cf(CF_RABITQ_CODES)?;
+        let raw_keys: Vec<[u8; 8]> = keys
+            .iter()
+            .map(|&(seg, chunk)| rabitq_chunk_key(seg, chunk))
+            .collect();
+        let results = self
+            .db
+            .batched_multi_get_cf(cf, raw_keys.iter(), sorted_input);
+        let mut out = Vec::with_capacity(keys.len());
+        for res in results {
+            out.push(res.map_err(map_db_err)?);
+        }
+        Ok(out)
+    }
+
+    /// Borrow the resident `cf_rabitq_codes` cache for read-only scoring.
+    #[inline]
+    pub fn rabitq_code_cache(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, crate::storage::rabitq_cache::RabitqCodeCache> {
+        self.rabitq_code_cache
+            .read()
+            .expect("rabitq_code_cache poisoned")
+    }
+
+    /// Ensure every sealed segment in `segs` has its contiguous flat 4-bit RaBitQ slab
+    /// loaded into `rabitq_code_cache`, returning any slabs larger than cache capacity.
+    pub fn ensure_rabitq_segments_cached(
+        &self,
+        segs: &[SegmentId],
+        snap: &SegmentTableSnapshot,
+    ) -> Result<RabitqOverflowMap> {
+        let mut overflow = std::collections::HashMap::new();
+        if segs.is_empty() || self.rabitq_words == 0 {
+            return Ok(overflow);
+        }
+        let missing: Vec<SegmentId> = {
+            let guard = self.rabitq_code_cache();
+            segs.iter()
+                .copied()
+                .filter(|&seg| guard.segment_slab(seg).is_none())
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(overflow);
+        }
+
+        let cf = self.cf(CF_RABITQ_CODES)?;
+        let stride = rabitq_slot_stride(self.rabitq_words);
+        let chunk_rows = izzydb_core::config::RABITQ_CHUNK_SIZE;
+        let nan_bytes = f32::NAN.to_le_bytes();
+        let mut loaded: Vec<(SegmentId, Arc<[u8]>)> = Vec::with_capacity(missing.len());
+
+        for seg in missing {
+            let row_count = snap.get(seg).map_or(0, |e| e.meta.row_count) as usize;
+            if row_count == 0 {
+                loaded.push((seg, Arc::from(&[][..])));
+                continue;
+            }
+            let mut slab = vec![0u8; row_count * stride];
+            for slot in 0..row_count {
+                slab[slot * stride..slot * stride + 4].copy_from_slice(&nan_bytes);
+            }
+            let prefix = seg.to_be_bytes();
+            let iter = self
+                .db
+                .iterator_cf(cf, IteratorMode::From(&prefix, rocksdb::Direction::Forward));
+            for item in iter {
+                let (k, v) = item.map_err(map_db_err)?;
+                if k.len() != 8 || k[0..4] != prefix {
+                    break;
+                }
+                let (k_seg, chunk_idx) = decode_rabitq_chunk_key(&k)?;
+                if k_seg != seg {
+                    break;
+                }
+                let view = RabitqChunkView::parse(&v, self.rabitq_words)?;
+                let base_slot = (chunk_idx as usize) * chunk_rows;
+                let copy_slots = view.chunk_len().min(row_count.saturating_sub(base_slot));
+                let dst_off = base_slot * stride;
+                let payload = &view.payload_bytes()[..copy_slots * stride];
+                slab[dst_off..dst_off + payload.len()].copy_from_slice(payload);
+            }
+            loaded.push((seg, Arc::from(slab)));
+        }
+
+        let mut guard = self
+            .rabitq_code_cache
+            .write()
+            .expect("rabitq_code_cache poisoned");
+        for (seg, slab) in loaded {
+            if !guard.insert_segment(seg, Arc::clone(&slab)) {
+                overflow.insert(seg, slab);
+            }
+        }
+        Ok(overflow)
+    }
+
+    /// Fetch vectors for `sorted_rows` (ascending [`RowId`] order) from either
+    /// `cf_vector_chunks` (for sealed/forwarding segments) or `cf_vectors` (for open segments),
+    /// invoking `visit(idx, opt_bytes)` in `sorted_rows` order without copying vector payloads.
+    pub fn visit_vectors_pinned(
+        &self,
+        sorted_rows: &[RowId],
+        mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        if sorted_rows.is_empty() {
+            return Ok(());
+        }
+
+        #[derive(Clone, Copy)]
+        enum RowVecRef {
+            Chunk(usize, usize),
+            Open(usize),
+        }
+
+        let seg_snap = self.segment_snapshot();
+        let mut last_seg: Option<(SegmentId, bool)> = None;
+        let mut chunk_keys: Vec<(SegmentId, u32)> = Vec::new();
+        let mut raw_chunk_keys: Vec<[u8; 8]> = Vec::new();
+        let mut open_rows: Vec<RowId> = Vec::new();
+        let mut refs: Vec<RowVecRef> = Vec::with_capacity(sorted_rows.len());
+
+        for &row in sorted_rows {
+            let seg = row.seg();
+            let is_chunked = match last_seg {
+                Some((s, c)) if s == seg => c,
+                _ => {
+                    let c = seg_snap.get(seg).is_some_and(|e| {
+                        matches!(
+                            e.meta.state,
+                            SegmentState::Sealed
+                                | SegmentState::Building
+                                | SegmentState::Forwarding
+                        )
+                    });
+                    last_seg = Some((seg, c));
+                    c
+                }
+            };
+            if is_chunked {
+                let chunk = row.vector_chunk_idx();
+                let slot = row.vector_chunk_slot();
+                if chunk_keys.last().copied() != Some((seg, chunk)) {
+                    chunk_keys.push((seg, chunk));
+                    raw_chunk_keys.push(vector_chunk_key(seg, chunk));
+                }
+                refs.push(RowVecRef::Chunk(chunk_keys.len() - 1, slot));
+            } else {
+                let open_idx = open_rows.len();
+                open_rows.push(row);
+                refs.push(RowVecRef::Open(open_idx));
+            }
+        }
+
+        let mut chunk_slices: Vec<Option<DBPinnableSlice<'_>>> =
+            Vec::with_capacity(raw_chunk_keys.len());
+        if !raw_chunk_keys.is_empty() {
+            let cf = self.cf(CF_VECTOR_CHUNKS)?;
+            for res in self.db.batched_multi_get_cf(cf, raw_chunk_keys.iter(), true) {
+                chunk_slices.push(res.map_err(map_db_err)?);
+            }
+        }
+        let mut chunk_views: Vec<Option<VectorChunkView<'_>>> =
+            Vec::with_capacity(chunk_slices.len());
+        for opt_slice in &chunk_slices {
+            match opt_slice.as_deref() {
+                Some(bytes) => chunk_views.push(Some(VectorChunkView::parse(bytes, self.dim)?)),
+                None => chunk_views.push(None),
+            }
+        }
+
+        let open_slices = if open_rows.is_empty() {
+            Vec::new()
+        } else {
+            self.batched_multi_get_row_pinned(CF_VECTORS, &open_rows, true)?
+        };
+
+        for (idx, row_ref) in refs.into_iter().enumerate() {
+            match row_ref {
+                RowVecRef::Chunk(cidx, slot) => {
+                    let opt_bytes = chunk_views[cidx].as_ref().and_then(|v| v.vector_bytes(slot));
+                    visit(idx, opt_bytes)?;
+                }
+                RowVecRef::Open(oidx) => {
+                    visit(idx, open_slices[oidx].as_deref())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn batched_multi_get_row_pinned(
@@ -311,7 +536,21 @@ impl Storage {
     pub fn get_internal_node(&self, node_id: NodeId) -> Result<Option<PackedInternalNode>> {
         let key = tagged_key::<5>(INTERNAL_NODE_TAG, &node_key(node_id));
         match self.db.get_pinned(key).map_err(map_db_err)? {
-            Some(bytes) => Ok(Some(PackedInternalNode::decode(&bytes, self.dim)?)),
+            Some(bytes) => Ok(Some(PackedInternalNode::decode(
+                &bytes,
+                self.dim,
+                self.rabitq_words,
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_routing_ref(&self) -> Result<Option<Vec<f32>>> {
+        if self.dim == 0 {
+            return Ok(None);
+        }
+        match self.db.get_pinned(ROUTING_REF_KEY).map_err(map_db_err)? {
+            Some(bytes) => Ok(Some(decode_f32_slice(&bytes, self.dim)?)),
             None => Ok(None),
         }
     }

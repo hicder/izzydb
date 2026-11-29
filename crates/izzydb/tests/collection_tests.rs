@@ -1153,6 +1153,84 @@ fn test_planner_regimes_exact_masked_and_post_filter() {
 }
 
 #[test]
+fn test_rabitq_scan_regime_mixed_open_sealed_and_metrics() {
+    for metric in [
+        DistanceMetric::L2Squared,
+        DistanceMetric::Cosine,
+        DistanceMetric::DotProduct,
+    ] {
+        let dir = TempDir::new().unwrap();
+        let dim = 16;
+        let mut tree = TreeConfig::new(dim, metric);
+        tree.min_leaf_size = 8;
+        tree.max_leaf_size = 32;
+        let cfg = CollectionConfig::new(tree)
+            .with_seal_rows(300)
+            .with_attribute("bucket", AttributeType::Uint, true);
+        let mut col = Collection::open(dir.path(), cfg).unwrap();
+        let mut rng = SmallRng::seed_from_u64(4242);
+        // Insert 1100 rows so segments 0..3 seal and segment 3 stays Open (~220 in bucket 7).
+        let mut docs = Vec::with_capacity(1100);
+        for id in 0..1100u64 {
+            let mut attrs = Attributes::new();
+            attrs.insert("bucket".into(), (id % 5).into());
+            // Include a few vectorless docs in both sealed and open segments.
+            let embedding = if id % 97 == 0 {
+                None
+            } else {
+                Some(random_vec(&mut rng, dim))
+            };
+            docs.push(izzydb::Document {
+                id,
+                embedding,
+                attributes: attrs,
+            });
+        }
+        col.upsert_batch(&docs).unwrap();
+        col.delete(7).unwrap(); // tombstone one sealed matching doc (bucket 2)
+        col.verify_invariants().unwrap();
+
+        let q = random_vec(&mut rng, dim);
+        let filter = Filter::Eq("bucket".into(), 2u64.into());
+        // Selectivity = ~217/1100 ~ 20%; pass max_selectivity=0.25 & rerank=40 (< 217) to test
+        // both shortlist ranking accuracy and exact rerank across sealed + open segments.
+        let mut trace = FilterPlanTrace::default();
+        let rabitq_hits = col
+            .search_with_trace(
+                &q,
+                SearchOptions::new(5, 8)
+                    .with_exact_scan_threshold(5)
+                    .with_rabitq_scan_threshold(300)
+                    .with_rabitq_scan_max_selectivity(0.25)
+                    .with_rerank(40),
+                Some(&filter),
+                &mut trace,
+            )
+            .unwrap();
+        assert_eq!(trace.regime, Some(FilteredSearchRegime::RabitqScan));
+        assert_eq!(rabitq_hits.len(), 5);
+
+        let exact_hits = col
+            .search(
+                &q,
+                SearchOptions::new(5, 8).with_exact_scan_threshold(10_000),
+                Some(&filter),
+            )
+            .unwrap();
+        let rabitq_ids: std::collections::HashSet<_> =
+            rabitq_hits.iter().map(|h| h.id).collect();
+        let exact_overlap = exact_hits
+            .iter()
+            .filter(|h| rabitq_ids.contains(&h.id))
+            .count();
+        assert!(
+            exact_overlap >= 4,
+            "metric={metric:?}: expected >= 4/5 overlap with exact top-5, got {exact_overlap}"
+        );
+    }
+}
+
+#[test]
 fn test_broad_equality_search_with_missing_values_and_replaced_rows() {
     let dir = TempDir::new().unwrap();
     let cfg = small_collection_config(4, DistanceMetric::L2Squared, false).with_seal_rows(66_000);
