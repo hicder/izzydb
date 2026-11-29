@@ -1,3 +1,4 @@
+use crate::quantizer::QuantizedQueryMeta;
 use super::scalar::{score_leaf_scalar, score_single_entry_scalar};
 use super::{LeafCandidate, METRIC_COSINE, METRIC_L2, RabitqLeafScoreParams};
 
@@ -154,4 +155,312 @@ pub(super) unsafe fn score_leaf_avx512<const METRIC: u8, const MASKED: bool>(
             i += 1;
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+pub(super) unsafe fn score_4bit_batch_avx512vnni<const METRIC: u8>(
+    slab: &[u8],
+    locals: &[u32],
+    stride: usize,
+    q_even: &[i8],
+    q_odd: &[i8],
+    delta_q: f32,
+    sum_rot_q: f32,
+    q_res_norm_sq: f32,
+    zero_res_dist: f32,
+    out_dists: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let nibble_len = q_even.len();
+    let mask_0f = _mm512_set1_epi8(0x0F);
+    let q_even_ptr = q_even.as_ptr();
+    let q_odd_ptr = q_odd.as_ptr();
+    let slab_ptr = slab.as_ptr();
+    let slab_len = slab.len();
+    let n = locals.len();
+
+    for i in 0..n {
+        if i + 16 < n {
+            let p_off = (locals[i + 16] as usize) * stride;
+            if p_off + stride <= slab_len {
+                unsafe {
+                    let p = slab_ptr.add(p_off) as *const i8;
+                    _mm_prefetch::<_MM_HINT_T0>(p);
+                    if stride > 64 {
+                        _mm_prefetch::<_MM_HINT_T0>(p.add(64));
+                    }
+                }
+            }
+        }
+        let off = (locals[i] as usize) * stride;
+        let slot = &slab[off..off + stride];
+        let res_norm_sq = f32::from_le_bytes(slot[0..4].try_into().unwrap());
+        if res_norm_sq.is_nan() {
+            out_dists[i] = f32::NAN;
+            continue;
+        }
+        if (res_norm_sq == 0.0 && METRIC != super::METRIC_DOT) || f32::from_le_bytes(slot[8..12].try_into().unwrap()) == 0.0 {
+            out_dists[i] = zero_res_dist;
+            continue;
+        }
+        let vl = f32::from_le_bytes(slot[4..8].try_into().unwrap());
+        let delta_v = f32::from_le_bytes(slot[8..12].try_into().unwrap());
+        let nib_ptr = slot[12..].as_ptr();
+
+        let mut acc = _mm512_setzero_si512();
+        let mut pos = 0usize;
+        while pos + 64 <= nibble_len {
+            let packed = unsafe { _mm512_loadu_si512(nib_ptr.add(pos) as *const _) };
+            let lo = _mm512_and_si512(packed, mask_0f);
+            let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(packed), mask_0f);
+            let qe = unsafe { _mm512_loadu_si512(q_even_ptr.add(pos) as *const _) };
+            let qo = unsafe { _mm512_loadu_si512(q_odd_ptr.add(pos) as *const _) };
+            acc = _mm512_dpbusd_epi32(acc, lo, qe);
+            acc = _mm512_dpbusd_epi32(acc, hi, qo);
+            pos += 64;
+        }
+        let mut ip_i32 = _mm512_reduce_add_epi32(acc);
+        while pos < nibble_len {
+            let b = unsafe { *nib_ptr.add(pos) };
+            let qe = unsafe { *q_even_ptr.add(pos) } as i32;
+            let qo = unsafe { *q_odd_ptr.add(pos) } as i32;
+            ip_i32 += ((b & 0x0F) as i32) * qe + (((b >> 4) & 0x0F) as i32) * qo;
+            pos += 1;
+        }
+        let est_r_dot_q = vl * sum_rot_q + (delta_v * delta_q) * (ip_i32 as f32);
+        out_dists[i] = match METRIC {
+            super::METRIC_L2 => (res_norm_sq + q_res_norm_sq - 2.0 * est_r_dot_q).max(0.0),
+            super::METRIC_COSINE => {
+                (0.5 * (res_norm_sq + q_res_norm_sq - 2.0 * est_r_dot_q)).max(0.0)
+            }
+            _ => zero_res_dist - est_r_dot_q,
+        };
+    }
+}
+
+/// Pack `64` floats (`4` × `__m512`) quantized by `(v_min, inv_delta)` into 4 `u64` bit-planes.
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn pack_word64_planes_avx512(
+    d0: std::arch::x86_64::__m512,
+    d1: std::arch::x86_64::__m512,
+    d2: std::arch::x86_64::__m512,
+    d3: std::arch::x86_64::__m512,
+    v_min_vec: std::arch::x86_64::__m512,
+    inv_delta_vec: std::arch::x86_64::__m512,
+) -> (u64, u64, u64, u64) {
+    use std::arch::x86_64::*;
+    let half_down = _mm512_set1_ps(0.5f32.next_down());
+    let zero_i = _mm512_setzero_si512();
+    let fifteen_i = _mm512_set1_epi32(15);
+    let bit0 = _mm512_set1_epi32(1);
+    let bit1 = _mm512_set1_epi32(2);
+    let bit2 = _mm512_set1_epi32(4);
+    let bit3 = _mm512_set1_epi32(8);
+    let quant = |v: __m512| -> __m512i {
+        let scaled = _mm512_mul_ps(_mm512_sub_ps(v, v_min_vec), inv_delta_vec);
+        let rounded = _mm512_cvttps_epi32(_mm512_add_ps(scaled, half_down));
+        _mm512_min_epi32(_mm512_max_epi32(rounded, zero_i), fifteen_i)
+    };
+    let q0 = quant(d0);
+    let q1 = quant(d1);
+    let q2 = quant(d2);
+    let q3 = quant(d3);
+
+    let extract_plane = |bit_mask: __m512i| -> u64 {
+        let m0 = _mm512_test_epi32_mask(q0, bit_mask) as u64;
+        let m1 = _mm512_test_epi32_mask(q1, bit_mask) as u64;
+        let m2 = _mm512_test_epi32_mask(q2, bit_mask) as u64;
+        let m3 = _mm512_test_epi32_mask(q3, bit_mask) as u64;
+        m0 | (m1 << 16) | (m2 << 32) | (m3 << 48)
+    };
+
+    (
+        extract_plane(bit0),
+        extract_plane(bit1),
+        extract_plane(bit2),
+        extract_plane(bit3),
+    )
+}
+
+#[target_feature(enable = "avx512f,avx512dq")]
+pub(super) unsafe fn pack_query_bits_avx512(
+    rot_q: &[f32],
+    planes: &mut [Vec<u64>; 4],
+) -> QuantizedQueryMeta {
+    use std::arch::x86_64::*;
+
+    let num_words = rot_q.len() / 64;
+    let ptr = rot_q.as_ptr();
+    let mut v_min_vec = _mm512_set1_ps(f32::INFINITY);
+    let mut v_max_vec = _mm512_set1_ps(f32::NEG_INFINITY);
+    let mut sum_lo = _mm512_setzero_pd();
+    let mut sum_hi = _mm512_setzero_pd();
+
+    for w in 0..num_words {
+        let base = w * 64;
+        for chunk in 0..4 {
+            let v = unsafe { _mm512_loadu_ps(ptr.add(base + chunk * 16)) };
+            v_min_vec = _mm512_min_ps(v_min_vec, v);
+            v_max_vec = _mm512_max_ps(v_max_vec, v);
+            sum_lo = _mm512_add_pd(sum_lo, _mm512_cvtps_pd(_mm512_castps512_ps256(v)));
+            sum_hi = _mm512_add_pd(sum_hi, _mm512_cvtps_pd(_mm512_extractf32x8_ps::<1>(v)));
+        }
+    }
+
+    let v_min = _mm512_reduce_min_ps(v_min_vec);
+    let v_max = _mm512_reduce_max_ps(v_max_vec);
+    let sum_q = (_mm512_reduce_add_pd(_mm512_add_pd(sum_lo, sum_hi))) as f32;
+    let span = v_max - v_min;
+
+    if span <= 1e-12 {
+        for plane in planes.iter_mut() {
+            plane.resize(num_words, 0);
+            plane.fill(0);
+        }
+        return QuantizedQueryMeta {
+            vl: v_min,
+            delta: 0.0,
+            sum_q,
+        };
+    }
+
+    let delta = span / 15.0;
+    let inv_delta = 15.0 / span;
+    for plane in planes.iter_mut() {
+        plane.resize(num_words, 0);
+    }
+
+    let v_min_b = _mm512_set1_ps(v_min);
+    let inv_delta_b = _mm512_set1_ps(inv_delta);
+
+    #[allow(clippy::needless_range_loop)]
+    for w in 0..num_words {
+        let base = w * 64;
+        let (p0, p1, p2, p3) = unsafe {
+            pack_word64_planes_avx512(
+                _mm512_loadu_ps(ptr.add(base)),
+                _mm512_loadu_ps(ptr.add(base + 16)),
+                _mm512_loadu_ps(ptr.add(base + 32)),
+                _mm512_loadu_ps(ptr.add(base + 48)),
+                v_min_b,
+                inv_delta_b,
+            )
+        };
+        planes[0][w] = p0;
+        planes[1][w] = p1;
+        planes[2][w] = p2;
+        planes[3][w] = p3;
+    }
+
+    QuantizedQueryMeta {
+        vl: v_min,
+        delta,
+        sum_q,
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq")]
+pub(super) unsafe fn pack_query_bits_diff_avx512(
+    rot_q: &[f32],
+    rot_c_bytes: &[u8],
+    rot_diff: &mut Vec<f32>,
+    planes: &mut [Vec<u64>; 4],
+) -> QuantizedQueryMeta {
+    use std::arch::x86_64::*;
+
+    let len = rot_q.len();
+    let num_words = len / 64;
+    let q_ptr = rot_q.as_ptr();
+    let c_ptr = rot_c_bytes.as_ptr() as *const f32;
+
+    // Fast in-register path for the overwhelmingly common `dim <= 128` (`num_words <= 2`) case:
+    // keep all 64/128 subtracted diffs live in ZMM registers, avoiding a write + reload of `rot_diff`.
+    let mut v_min_vec = _mm512_set1_ps(f32::INFINITY);
+    let mut v_max_vec = _mm512_set1_ps(f32::NEG_INFINITY);
+    let mut sum_lo = _mm512_setzero_pd();
+    let mut sum_hi = _mm512_setzero_pd();
+
+    macro_rules! load_diff {
+        ($idx:expr) => {{
+            let qv = unsafe { _mm512_loadu_ps(q_ptr.add($idx * 16)) };
+            let cv = unsafe { _mm512_loadu_ps(c_ptr.add($idx * 16)) };
+            let dv = _mm512_sub_ps(qv, cv);
+            v_min_vec = _mm512_min_ps(v_min_vec, dv);
+            v_max_vec = _mm512_max_ps(v_max_vec, dv);
+            sum_lo = _mm512_add_pd(sum_lo, _mm512_cvtps_pd(_mm512_castps512_ps256(dv)));
+            sum_hi = _mm512_add_pd(sum_hi, _mm512_cvtps_pd(_mm512_extractf32x8_ps::<1>(dv)));
+            dv
+        }};
+    }
+
+    if num_words == 2 {
+        let d0 = load_diff!(0);
+        let d1 = load_diff!(1);
+        let d2 = load_diff!(2);
+        let d3 = load_diff!(3);
+        let d4 = load_diff!(4);
+        let d5 = load_diff!(5);
+        let d6 = load_diff!(6);
+        let d7 = load_diff!(7);
+
+        let v_min = _mm512_reduce_min_ps(v_min_vec);
+        let v_max = _mm512_reduce_max_ps(v_max_vec);
+        let sum_q = (_mm512_reduce_add_pd(_mm512_add_pd(sum_lo, sum_hi))) as f32;
+        let span = v_max - v_min;
+        if span <= 1e-12 {
+            for plane in planes.iter_mut() {
+                plane.resize(2, 0);
+                plane.fill(0);
+            }
+            return QuantizedQueryMeta {
+                vl: v_min,
+                delta: 0.0,
+                sum_q,
+            };
+        }
+        let delta = span / 15.0;
+        let inv_delta = 15.0 / span;
+        for plane in planes.iter_mut() {
+            plane.resize(2, 0);
+        }
+        let v_min_b = _mm512_set1_ps(v_min);
+        let inv_delta_b = _mm512_set1_ps(inv_delta);
+
+        let (a0, a1, a2, a3) = unsafe {
+            pack_word64_planes_avx512(d0, d1, d2, d3, v_min_b, inv_delta_b)
+        };
+        let (b0, b1, b2, b3) = unsafe {
+            pack_word64_planes_avx512(d4, d5, d6, d7, v_min_b, inv_delta_b)
+        };
+        planes[0][0] = a0;
+        planes[0][1] = b0;
+        planes[1][0] = a1;
+        planes[1][1] = b1;
+        planes[2][0] = a2;
+        planes[2][1] = b2;
+        planes[3][0] = a3;
+        planes[3][1] = b3;
+        return QuantizedQueryMeta {
+            vl: v_min,
+            delta,
+            sum_q,
+        };
+    }
+
+    rot_diff.resize(len, 0.0);
+    let diff_ptr = rot_diff.as_mut_ptr();
+    for w in 0..num_words {
+        let base = w * 64;
+        for chunk in 0..4 {
+            let off = base + chunk * 16;
+            let qv = unsafe { _mm512_loadu_ps(q_ptr.add(off)) };
+            let cv = unsafe { _mm512_loadu_ps(c_ptr.add(off)) };
+            let dv = _mm512_sub_ps(qv, cv);
+            unsafe { _mm512_storeu_ps(diff_ptr.add(off), dv) };
+        }
+    }
+    unsafe { pack_query_bits_avx512(rot_diff, planes) }
 }

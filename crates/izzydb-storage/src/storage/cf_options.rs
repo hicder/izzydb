@@ -94,6 +94,12 @@ pub(super) fn cf_tuning(cf_name: &str) -> CfTuning {
             tuning.uncompressed = true;
             tuning.data_block_hash = true;
         }
+        CF_VECTOR_CHUNKS | CF_RABITQ_CODES => {
+            tuning.bloom = false;
+            tuning.two_level_index = true;
+            tuning.block_size = LARGE_CF_BLOCK_SIZE;
+            tuning.uncompressed = true;
+        }
         CF_LEAF_ENTRIES => {
             tuning.bloom = false;
             tuning.two_level_index = true;
@@ -154,6 +160,8 @@ pub(super) fn cf_options_with_filters(
         | CF_DETACHED
         | CF_ROW_DOC_IDS
         | CF_VECTORS
+        | CF_VECTOR_CHUNKS
+        | CF_RABITQ_CODES
         | CF_LEAF_ENTRIES
         | CF_NODE_SUMMARIES
         | CF_BSI => point_lookup_cf_opts(block_cache, cf_tuning(cf_name)),
@@ -172,9 +180,12 @@ pub(super) fn cf_options_with_filters(
     if let Some((dropped, retired_detached)) = filters {
         let kind = match cf_name {
             DEFAULT_COLUMN_FAMILY_NAME => Some(OrphanFilterKind::DefaultCf),
-            CF_ROWS | CF_ROW_DOC_IDS | CF_VECTORS | CF_COLUMNS => {
-                Some(OrphanFilterKind::LeadingSeg)
-            }
+            CF_ROWS
+            | CF_ROW_DOC_IDS
+            | CF_VECTORS
+            | CF_VECTOR_CHUNKS
+            | CF_RABITQ_CODES
+            | CF_COLUMNS => Some(OrphanFilterKind::LeadingSeg),
             CF_ATTR_POSTINGS => Some(OrphanFilterKind::AttrPostings),
             CF_BSI => Some(OrphanFilterKind::LeadingSeg),
             CF_DETACHED => Some(OrphanFilterKind::DetachedBlocks),

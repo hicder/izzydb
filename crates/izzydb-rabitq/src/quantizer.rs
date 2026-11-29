@@ -191,6 +191,50 @@ impl RabitqQuantizer {
         (norm_sq as f32, scale, popcnt)
     }
 
+    /// Quantize `vec - centroid` in the rotated FWHT domain into 4-bit packed nibbles
+    /// (`[0..15]`, low nibble = even dim, high nibble = odd dim).
+    ///
+    /// Returns `(res_norm_sq, vl, delta)` where each rotated coordinate `j` is approximated by
+    /// `vl + delta * nibble[j]`. Returns `(0.0, 0.0, 0.0)` for exact zero residual.
+    pub fn encode_4bit_into(
+        &self,
+        vec: &[f32],
+        centroid: &[f32],
+        scratch: &mut EncodeScratch,
+        nibbles_out: &mut [u8],
+    ) -> (f32, f32, f32) {
+        debug_assert_eq!(vec.len(), self.dim);
+        debug_assert_eq!(centroid.len(), self.dim);
+        debug_assert_eq!(nibbles_out.len(), self.padded_dim / 2);
+
+        scratch.residual.clear();
+        let mut norm_sq = 0.0f64;
+        for (&x, &c) in vec.iter().zip(centroid.iter()) {
+            let d = x - c;
+            scratch.residual.push(d);
+            norm_sq += (d as f64) * (d as f64);
+        }
+        if norm_sq <= 0.0 {
+            nibbles_out.fill(0);
+            return (0.0, 0.0, 0.0);
+        }
+        self.rotate_into(&scratch.residual, &mut scratch.rotated);
+        let mut mn = f32::INFINITY;
+        let mut mx = f32::NEG_INFINITY;
+        for &val in &scratch.rotated {
+            mn = mn.min(val);
+            mx = mx.max(val);
+        }
+        let delta = (mx - mn).max(1e-12) / 15.0;
+        let inv_delta = 1.0 / delta;
+        for (dst, pair) in nibbles_out.iter_mut().zip(scratch.rotated.as_chunks::<2>().0) {
+            let q_lo = ((pair[0] - mn) * inv_delta).round().clamp(0.0, 15.0) as u8;
+            let q_hi = ((pair[1] - mn) * inv_delta).round().clamp(0.0, 15.0) as u8;
+            *dst = q_lo | (q_hi << 4);
+        }
+        (norm_sq as f32, mn, delta)
+    }
+
     /// Quantize `vec` relative to its leaf `centroid`.
     pub fn encode(&self, vec: &[f32], centroid: &[f32]) -> QuantizedEntry {
         let mut scratch = EncodeScratch::default();
@@ -257,8 +301,59 @@ impl RabitqQuantizer {
     }
 }
 
+/// Symmetric `i8`-quantized rotated query split into even and odd coordinate lanes for
+/// zero-shuffle AVX-512 VNNI 4-bit asymmetric scanning.
+///
+/// ```text
+/// let q4 = pack_4bit_query(&rot_q);
+/// ```
+#[derive(Debug, Clone)]
+pub struct Quantized4BitQuery {
+    /// Quantized even-indexed coordinates `rot_q[2 * j]` in `-127..=127`.
+    pub q_even: Vec<i8>,
+    /// Quantized odd-indexed coordinates `rot_q[2 * j + 1]` in `-127..=127`.
+    pub q_odd: Vec<i8>,
+    /// Query quantization step (`max(|rot_q|) / 127.0`).
+    pub delta_q: f32,
+    /// Exact float sum of all rotated query coordinates (`sum(rot_q)`).
+    pub sum_rot_q: f32,
+}
+
+/// Quantize a rotated query vector `rot_q` into even/odd `i8` arrays for 4-bit code scoring.
+pub fn pack_4bit_query(rot_q: &[f32]) -> Quantized4BitQuery {
+    debug_assert_eq!(rot_q.len() % 2, 0);
+    let mut max_abs = 0.0f32;
+    let mut sum = 0.0f64;
+    for &v in rot_q {
+        max_abs = max_abs.max(v.abs());
+        sum += v as f64;
+    }
+    let delta_q = max_abs.max(1e-12) / 127.0;
+    let inv_delta = 1.0 / delta_q;
+    let half = rot_q.len() / 2;
+    let mut q_even = Vec::with_capacity(half);
+    let mut q_odd = Vec::with_capacity(half);
+    for pair in rot_q.as_chunks::<2>().0 {
+        q_even.push((pair[0] * inv_delta).round().clamp(-127.0, 127.0) as i8);
+        q_odd.push((pair[1] * inv_delta).round().clamp(-127.0, 127.0) as i8);
+    }
+    Quantized4BitQuery {
+        q_even,
+        q_odd,
+        delta_q,
+        sum_rot_q: sum as f32,
+    }
+}
+
 /// Quantize `rot_q` into 4 bit-planes in-place inside `planes`.
 pub fn pack_query_bits_into(rot_q: &[f32], planes: &mut [Vec<u64>; 4]) -> QuantizedQueryMeta {
+    if let Some(meta) = crate::simd::try_pack_query_bits_simd(rot_q, planes) {
+        return meta;
+    }
+    pack_query_bits_scalar_into(rot_q, planes)
+}
+
+fn pack_query_bits_scalar_into(rot_q: &[f32], planes: &mut [Vec<u64>; 4]) -> QuantizedQueryMeta {
     let num_words = rot_q.len() / 64;
     let mut v_min = f32::INFINITY;
     let mut v_max = f32::NEG_INFINITY;
@@ -335,6 +430,20 @@ pub fn pack_query_bits_from_diff_bytes_into(
     planes: &mut [Vec<u64>; 4],
 ) -> QuantizedQueryMeta {
     debug_assert_eq!(rot_q.len() * 4, rot_c_bytes.len());
+    if let Some(meta) =
+        crate::simd::try_pack_query_bits_diff_simd(rot_q, rot_c_bytes, rot_diff, planes)
+    {
+        return meta;
+    }
+    pack_query_bits_from_diff_bytes_scalar_into(rot_q, rot_c_bytes, rot_diff, planes)
+}
+
+fn pack_query_bits_from_diff_bytes_scalar_into(
+    rot_q: &[f32],
+    rot_c_bytes: &[u8],
+    rot_diff: &mut Vec<f32>,
+    planes: &mut [Vec<u64>; 4],
+) -> QuantizedQueryMeta {
     rot_diff.resize(rot_q.len(), 0.0);
 
     #[cfg(target_endian = "little")]
@@ -553,6 +662,150 @@ mod tests {
             let est = state.estimate_distance(entry.res_norm_sq, entry.scale, &entry.code);
             let exact = search_distance(metric, &q, &c);
             assert!((est - exact).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_4bit_nibble_encode_and_simd_parity() {
+        let mut rng = SmallRng::seed_from_u64(999);
+        for dim in [64usize, 128, 256] {
+            let qtz = RabitqQuantizer::new(dim, 123);
+            let nibble_len = qtz.padded_dim() / 2;
+            let ref_vec: Vec<f32> = (0..dim).map(|_| rng.random_range(-0.5..0.5)).collect();
+            let vec: Vec<f32> = ref_vec
+                .iter()
+                .map(|&r| r + rng.random_range(-1.0..1.0))
+                .collect();
+            let q: Vec<f32> = ref_vec
+                .iter()
+                .map(|&r| r + rng.random_range(-1.0..1.0))
+                .collect();
+            let mut scratch = EncodeScratch::default();
+            let mut nibbles = vec![0u8; nibble_len];
+            let (res_norm_sq, vl, delta) = qtz.encode_4bit_into(&vec, &ref_vec, &mut scratch, &mut nibbles);
+
+            let mut q_res = vec![0.0f32; dim];
+            for i in 0..dim {
+                q_res[i] = q[i] - ref_vec[i];
+            }
+            let mut rot_q = Vec::new();
+            qtz.rotate_into(&q_res, &mut rot_q);
+            let q4 = pack_4bit_query(&rot_q);
+
+            let mut slot_buf = Vec::with_capacity(12 + nibble_len);
+            slot_buf.extend_from_slice(&res_norm_sq.to_le_bytes());
+            slot_buf.extend_from_slice(&vl.to_le_bytes());
+            slot_buf.extend_from_slice(&delta.to_le_bytes());
+            slot_buf.extend_from_slice(&nibbles);
+
+            let mut slab = Vec::new();
+            slab.extend_from_slice(&slot_buf);
+            let mut out = vec![0.0f32; 1];
+            crate::simd::score_packed_4bit_batch(
+                &slab,
+                &[0],
+                12 + nibble_len,
+                &q4.q_even,
+                &q4.q_odd,
+                q4.delta_q,
+                q4.sum_rot_q,
+                l2_squared(&q, &ref_vec),
+                l2_squared(&q, &ref_vec),
+                DistanceMetric::L2Squared,
+                &mut out,
+            );
+            let single = crate::simd::score_packed_4bit_slot::<{ crate::simd::METRIC_L2 }>(
+                &slot_buf,
+                &q4.q_even,
+                &q4.q_odd,
+                q4.delta_q,
+                q4.sum_rot_q,
+                l2_squared(&q, &ref_vec),
+                l2_squared(&q, &ref_vec),
+            );
+            assert!((out[0] - single).abs() < 1e-4);
+            let exact = l2_squared(&q, &vec);
+            assert!(
+                (out[0] - exact).abs() / exact.max(1.0) < 0.05,
+                "dim={dim}: est={} exact={exact}",
+                out[0]
+            );
+        }
+    }
+
+    #[test]
+    fn test_simd_pack_query_bits_bit_identical_to_scalar() {
+        let mut rng = SmallRng::seed_from_u64(2026);
+        for dim in [64usize, 128, 192, 256, 512] {
+            let num_words = dim / 64;
+            for trial in 0..40 {
+                let mut rot_q: Vec<f32> = (0..dim)
+                    .map(|_| rng.random_range(-4.0f32..4.0f32))
+                    .collect();
+                // Inject exact half-integer grid boundaries and constant-span degenerate cases.
+                if trial == 0 {
+                    rot_q.fill(0.25);
+                } else if trial == 1 {
+                    let v_min = 0.0f32;
+                    let v_max = 15.0f32;
+                    for (idx, val) in rot_q.iter_mut().enumerate() {
+                        *val = match idx % 4 {
+                            0 => v_min,
+                            1 => v_max,
+                            2 => ((idx % 15) as f32) + 0.5,
+                            _ => (((idx % 15) as f32) + 0.5).next_down(),
+                        };
+                    }
+                }
+                let rot_c: Vec<f32> = if trial == 0 {
+                    vec![0.25f32; dim]
+                } else {
+                    (0..dim)
+                        .map(|_| rng.random_range(-2.0f32..2.0f32))
+                        .collect()
+                };
+                let rot_c_bytes: Vec<u8> = rot_c.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+                let mut planes_simd = std::array::from_fn(|_| vec![0u64; num_words]);
+                let mut planes_scalar = std::array::from_fn(|_| vec![0u64; num_words]);
+                let meta_simd = pack_query_bits_into(&rot_q, &mut planes_simd);
+                let meta_scalar = pack_query_bits_scalar_into(&rot_q, &mut planes_scalar);
+                assert_eq!(meta_simd.vl.to_bits(), meta_scalar.vl.to_bits());
+                assert_eq!(meta_simd.delta.to_bits(), meta_scalar.delta.to_bits());
+                assert!(
+                    (meta_simd.sum_q - meta_scalar.sum_q).abs() <= 1e-4,
+                    "sum_q mismatch: {} vs {}",
+                    meta_simd.sum_q,
+                    meta_scalar.sum_q
+                );
+                assert_eq!(planes_simd, planes_scalar, "planes mismatch dim={dim} trial={trial}");
+
+                let mut diff_simd = Vec::new();
+                let mut diff_scalar = Vec::new();
+                let mut dp_simd = std::array::from_fn(|_| vec![0u64; num_words]);
+                let mut dp_scalar = std::array::from_fn(|_| vec![0u64; num_words]);
+                let dm_simd = pack_query_bits_from_diff_bytes_into(
+                    &rot_q,
+                    &rot_c_bytes,
+                    &mut diff_simd,
+                    &mut dp_simd,
+                );
+                let dm_scalar = pack_query_bits_from_diff_bytes_scalar_into(
+                    &rot_q,
+                    &rot_c_bytes,
+                    &mut diff_scalar,
+                    &mut dp_scalar,
+                );
+                assert_eq!(dm_simd.vl.to_bits(), dm_scalar.vl.to_bits());
+                assert_eq!(dm_simd.delta.to_bits(), dm_scalar.delta.to_bits());
+                assert!(
+                    (dm_simd.sum_q - dm_scalar.sum_q).abs() <= 1e-4,
+                    "diff sum_q mismatch: {} vs {}",
+                    dm_simd.sum_q,
+                    dm_scalar.sum_q
+                );
+                assert_eq!(dp_simd, dp_scalar, "diff planes mismatch dim={dim} trial={trial}");
+            }
         }
     }
 }

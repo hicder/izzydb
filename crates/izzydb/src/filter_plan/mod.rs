@@ -38,6 +38,7 @@ pub enum FilteredSearchRegime {
     Unfiltered,
     Empty,
     ExactScan,
+    RabitqScan,
     MaskedTraversal,
     PostFilter,
 }

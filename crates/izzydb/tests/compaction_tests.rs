@@ -20,8 +20,8 @@ use izzydb_storage::codec::{
 };
 use izzydb_storage::{
     CF_ATTR_POSTINGS, CF_COLUMNS, CF_DETACHED, CF_DETACHED_POSTINGS, CF_FTS_POSITIONS,
-    CF_FTS_POSTINGS, CF_FTS_SKIPS, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTORS, SegmentEntry,
-    SegmentTableSnapshot,
+    CF_FTS_POSTINGS, CF_FTS_SKIPS, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS,
+    SegmentEntry, SegmentTableSnapshot,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -312,6 +312,13 @@ fn compaction_churn_forwarding_queries_and_physical_orphan_removal() {
         assert_eq!(
             col.storage()
                 .count_keys_in_cf(Some(CF_VECTORS), |k| k.len() >= 4
+                    && u32::from_be_bytes(k[0..4].try_into().unwrap()) == fseg)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            col.storage()
+                .count_keys_in_cf(Some(CF_VECTOR_CHUNKS), |k| k.len() >= 4
                     && u32::from_be_bytes(k[0..4].try_into().unwrap()) == fseg)
                 .unwrap(),
             0

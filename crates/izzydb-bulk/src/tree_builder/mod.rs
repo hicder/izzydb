@@ -27,6 +27,7 @@ pub struct AssignedLeaf {
 
 pub struct BuiltTree {
     pub meta: AnnMeta,
+    pub routing_ref: Option<Vec<f32>>,
     pub internal_nodes: Vec<(NodeId, PackedInternalNode)>,
     pub leaves: Vec<AssignedLeaf>,
 }
@@ -75,6 +76,7 @@ pub fn build_tree_and_assign(
         };
         return Ok(BuiltTree {
             meta,
+            routing_ref: None,
             internal_nodes: Vec::new(),
             leaves: vec![root_leaf],
         });
@@ -107,8 +109,11 @@ pub fn build_tree_and_assign(
             vacuum_epoch: 0,
             vacuum_cursor: 0,
         };
+        let routing_ref =
+            (metric != izzydb::config::DistanceMetric::DotProduct).then(|| leaf.centroid.clone());
         return Ok(BuiltTree {
             meta,
+            routing_ref,
             internal_nodes: Vec::new(),
             leaves: vec![leaf],
         });
@@ -200,7 +205,7 @@ pub fn build_tree_and_assign(
     drop(assigned_leaf_for_entry);
 
     tree.repair(vectors_bytes, config, target_leaf_size, pool)?;
-    Ok(tree.finalize(dim, metric, rabitq_seed))
+    Ok(tree.finalize(dim, metric, rabitq_seed, pool))
 }
 
 fn sample_vec_entries(entries: &[VecEntry], sample_n: usize, seed: u64) -> Vec<VecEntry> {

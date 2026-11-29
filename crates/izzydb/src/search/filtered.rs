@@ -8,17 +8,21 @@ use crate::simd::LeafCandidate;
 use izzydb_core::config::{DistanceMetric, NodeId, RowId, TreeConfig};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::filter::Filter;
-use izzydb_core::metric::{prepare_vector_cow, search_distance_bytes, search_distances_batch};
+use izzydb_core::metric::{
+    prepare_vector_cow, search_distance, search_distance_bytes, search_distances_batch,
+};
 use izzydb_core::rowset::{FastRowSetLookup, RowSet};
 use izzydb_core::schema::CollectionSchema;
 use izzydb_rabitq::{QueryScratch, RabitqQuantizer, pack_query_bits_into};
-use izzydb_storage::codec::RowView;
+use izzydb_storage::codec::{RowView, SegmentState};
 use izzydb_storage::node::{AnnMeta, LeafNodeView, PackedInternalNode};
 use izzydb_storage::storage::NodeSummaryCache;
 use izzydb_storage::{LeafAttrView, SegmentTableSnapshot, Storage};
+use rayon::prelude::*;
 use std::collections::{BinaryHeap, HashMap};
 
 use super::postings::PostingMembership;
+use super::score::{RabitqScanQuery, RoutingQuery};
 use super::*;
 
 /// Filtered approximate nearest neighbor search using the v3 `RowSet` planner:
@@ -89,27 +93,29 @@ pub fn search_filtered_with_trace(
     let specs = storage.leaf_attr_specs();
     if let Some(leaf_filter) = LeafAttrFilter::new(schema, specs, filter) {
         let est = filter_plan::estimate_filter_with_trace(storage, schema, filter, fts_index, trace)?;
-        if (est as usize) <= opts.exact_scan_threshold {
+        let est_s = (est as f64 / meta.num_vectors.max(1) as f64).clamp(1e-6, 1.0);
+        let check_materialized_scan = (est as usize) <= opts.exact_scan_threshold
+            || (opts.rabitq_scan_threshold > opts.exact_scan_threshold
+                && (est as usize) <= opts.rabitq_scan_threshold
+                && est_s <= opts.rabitq_scan_max_selectivity);
+        if check_materialized_scan {
             match filter_plan::plan_filter_with_trace(storage, schema, filter, fts_index, trace)? {
                 FilterPlan::Empty => {
                     trace.regime = Some(FilteredSearchRegime::Empty);
                     return Ok(Vec::new());
                 }
                 FilterPlan::Materialized(rowset) => {
-                    if rowset.is_empty() {
-                        trace.regime = Some(FilteredSearchRegime::Empty);
-                        return Ok(Vec::new());
-                    }
-                    if rowset.len() as usize <= opts.exact_scan_threshold {
-                        trace.regime = Some(FilteredSearchRegime::ExactScan);
-                        return search_exact_rowset(
-                            storage,
-                            &q,
-                            &rowset,
-                            opts.k,
-                            config.dim,
-                            config.metric,
-                        );
+                    if let Some(res) = try_scan_materialized_rowset(
+                        storage,
+                        quantizer,
+                        &q,
+                        &rowset,
+                        opts,
+                        meta.num_vectors,
+                        config,
+                        trace,
+                    ) {
+                        return res;
                     }
                 }
                 FilterPlan::All => {
@@ -183,20 +189,17 @@ pub fn search_filtered_with_trace(
             Ok(Vec::new())
         }
         FilterPlan::Materialized(rowset) => {
-            if rowset.is_empty() {
-                trace.regime = Some(FilteredSearchRegime::Empty);
-                return Ok(Vec::new());
-            }
-            if rowset.len() as usize <= opts.exact_scan_threshold {
-                trace.regime = Some(FilteredSearchRegime::ExactScan);
-                return search_exact_rowset(
-                    storage,
-                    &q,
-                    &rowset,
-                    opts.k,
-                    config.dim,
-                    config.metric,
-                );
+            if let Some(res) = try_scan_materialized_rowset(
+                storage,
+                quantizer,
+                &q,
+                &rowset,
+                opts,
+                meta.num_vectors,
+                config,
+                trace,
+            ) {
+                return res;
             }
             let s = (rowset.len() as f64 / meta.num_vectors.max(1) as f64).clamp(1e-6, 1.0);
             if s <= 0.5 {
@@ -296,12 +299,12 @@ pub(super) fn search_exact_rowset(
     if sorted_rows.is_empty() {
         return Ok(Vec::new());
     }
-    let vec_slices = storage.multi_get_vectors_pinned(&sorted_rows)?;
     let expected_bytes = dim * 4;
     let mut exact = Vec::with_capacity(sorted_rows.len());
     let mut missing_rows: Vec<RowId> = Vec::new();
-    for (&row_id, opt_slice) in sorted_rows.iter().zip(vec_slices.iter()) {
-        match opt_slice.as_ref() {
+    storage.visit_vectors_pinned(&sorted_rows, |idx, opt_slice| {
+        let row_id = sorted_rows[idx];
+        match opt_slice {
             Some(slice) => {
                 if slice.len() != expected_bytes {
                     return Err(TreeError::CorruptedData(format!(
@@ -313,7 +316,8 @@ pub(super) fn search_exact_rowset(
             }
             None => missing_rows.push(row_id),
         }
-    }
+        Ok(())
+    })?;
     if !missing_rows.is_empty() {
         let row_slices = storage.multi_get_row_bytes_pinned(&missing_rows)?;
         for (&row_id, opt_row) in missing_rows.iter().zip(row_slices.iter()) {
@@ -323,13 +327,331 @@ pub(super) fn search_exact_rowset(
             let view = RowView::parse(slice)?;
             if view.has_vector() {
                 return Err(TreeError::CorruptedData(format!(
-                    "missing vector {row_id:?} in cf_vectors"
+                    "missing vector {row_id:?} in vector storage"
                 )));
             }
         }
     }
     select_top_k(&mut exact, k, cmp_dist_row);
     Ok(exact)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_scan_materialized_rowset(
+    storage: &Storage,
+    quantizer: &RabitqQuantizer,
+    q: &[f32],
+    rowset: &RowSet,
+    opts: SearchOptions,
+    num_vectors: u64,
+    config: &TreeConfig,
+    trace: &mut FilterPlanTrace,
+) -> Option<Result<Vec<(RowId, f32)>>> {
+    if rowset.is_empty() {
+        trace.regime = Some(FilteredSearchRegime::Empty);
+        return Some(Ok(Vec::new()));
+    }
+    let count = rowset.len() as usize;
+    if count <= opts.exact_scan_threshold {
+        trace.regime = Some(FilteredSearchRegime::ExactScan);
+        return Some(search_exact_rowset(
+            storage,
+            q,
+            rowset,
+            opts.k,
+            config.dim,
+            config.metric,
+        ));
+    }
+    let s = (rowset.len() as f64 / num_vectors.max(1) as f64).clamp(1e-6, 1.0);
+    if opts.rabitq_scan_threshold > opts.exact_scan_threshold
+        && count <= opts.rabitq_scan_threshold
+        && s <= opts.rabitq_scan_max_selectivity
+        && let Some(scan_q) = RabitqScanQuery::prepare(storage, quantizer, q, config.metric)
+    {
+        trace.regime = Some(FilteredSearchRegime::RabitqScan);
+        return Some(search_rabitq_rowset(
+            storage,
+            &scan_q,
+            q,
+            rowset,
+            opts,
+            config.dim,
+            config.metric,
+        ));
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WorstRabitqHit {
+    dist: f32,
+    row: RowId,
+}
+
+impl PartialEq for WorstRabitqHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.row == other.row && self.dist.to_bits() == other.dist.to_bits()
+    }
+}
+
+impl Eq for WorstRabitqHit {}
+
+impl Ord for WorstRabitqHit {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.dist
+            .total_cmp(&other.dist)
+            .then_with(|| self.row.cmp(&other.row))
+    }
+}
+
+impl PartialOrd for WorstRabitqHit {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[inline]
+fn push_bounded_rabitq_hit(
+    heap: &mut BinaryHeap<WorstRabitqHit>,
+    cap: usize,
+    dist: f32,
+    row: RowId,
+) {
+    if cap == 0 {
+        return;
+    }
+    if heap.len() < cap {
+        heap.push(WorstRabitqHit { dist, row });
+    } else if let Some(worst) = heap.peek()
+        && dist
+            .total_cmp(&worst.dist)
+            .then_with(|| row.cmp(&worst.row))
+            .is_lt()
+    {
+        heap.pop();
+        heap.push(WorstRabitqHit { dist, row });
+    }
+}
+
+/// Brute-force score all matching rows in `rowset` using resident per-segment flat 4-bit
+/// `cf_rabitq_codes` slabs (with exact `cf_vectors` fallback for open segments), then
+/// exact-rerank top candidates.
+#[allow(clippy::too_many_arguments)]
+fn search_rabitq_rowset(
+    storage: &Storage,
+    scan_q: &RabitqScanQuery,
+    q: &[f32],
+    rowset: &RowSet,
+    opts: SearchOptions,
+    dim: usize,
+    metric: DistanceMetric,
+) -> Result<Vec<(RowId, f32)>> {
+    if opts.k == 0 || rowset.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rerank_cap = opts
+        .rerank_candidates
+        .map_or(opts.k, |r| r.max(opts.k));
+    let seg_snap = storage.segment_snapshot();
+
+    // Ensure every touched sealed segment has its flat slab cached before scanning.
+    let mut missing_segs: Vec<izzydb_core::config::SegmentId> = Vec::new();
+    {
+        let cache = storage.rabitq_code_cache();
+        for (seg, _) in rowset.segments() {
+            let is_chunked = seg_snap.get(*seg).is_some_and(|e| {
+                matches!(
+                    e.meta.state,
+                    SegmentState::Sealed | SegmentState::Building | SegmentState::Forwarding
+                )
+            });
+            if is_chunked && cache.segment_slab(*seg).is_none() {
+                missing_segs.push(*seg);
+            }
+        }
+    }
+    let overflow = if missing_segs.is_empty() {
+        HashMap::new()
+    } else {
+        storage.ensure_rabitq_segments_cached(&missing_segs, &seg_snap)?
+    };
+
+    let mut heap: BinaryHeap<WorstRabitqHit> = BinaryHeap::with_capacity(rerank_cap);
+    let mut open_rows: Vec<RowId> = Vec::new();
+    let mut evicted_rows: Vec<RowId> = Vec::new();
+
+    {
+        let cache = storage.rabitq_code_cache();
+        let scan_slice = |seg_items: &[(izzydb_core::config::SegmentId, roaring::RoaringBitmap)]| {
+            const BATCH: usize = 256;
+            let mut locals_buf = [0u32; BATCH];
+            let mut dists_buf = [0.0f32; BATCH];
+            let mut local_heap: BinaryHeap<WorstRabitqHit> = BinaryHeap::with_capacity(rerank_cap);
+            let mut local_open: Vec<RowId> = Vec::new();
+            let mut local_evicted: Vec<RowId> = Vec::new();
+            for (seg, bm) in seg_items {
+                let Some(entry) = seg_snap.get(*seg) else {
+                    continue;
+                };
+                let is_chunked = matches!(
+                    entry.meta.state,
+                    SegmentState::Sealed | SegmentState::Building | SegmentState::Forwarding
+                );
+                if !is_chunked {
+                    for local in bm {
+                        local_open.push(RowId::new(*seg, local));
+                    }
+                    continue;
+                }
+                let Some(slab) = cache
+                    .segment_slab(*seg)
+                    .map(|arc| &**arc)
+                    .or_else(|| overflow.get(seg).map(|arc| &**arc))
+                else {
+                    for local in bm {
+                        local_evicted.push(RowId::new(*seg, local));
+                    }
+                    continue;
+                };
+
+                let mut n = 0usize;
+                for local in bm {
+                    locals_buf[n] = local;
+                    n += 1;
+                    if n == BATCH {
+                        scan_q.score_batch(slab, &locals_buf, &mut dists_buf);
+                        for i in 0..BATCH {
+                            let d = dists_buf[i];
+                            if !d.is_nan() {
+                                push_bounded_rabitq_hit(
+                                    &mut local_heap,
+                                    rerank_cap,
+                                    d,
+                                    RowId::new(*seg, locals_buf[i]),
+                                );
+                            }
+                        }
+                        n = 0;
+                    }
+                }
+                if n > 0 {
+                    scan_q.score_batch(slab, &locals_buf[..n], &mut dists_buf[..n]);
+                    for i in 0..n {
+                        let d = dists_buf[i];
+                        if !d.is_nan() {
+                            push_bounded_rabitq_hit(
+                                &mut local_heap,
+                                rerank_cap,
+                                d,
+                                RowId::new(*seg, locals_buf[i]),
+                            );
+                        }
+                    }
+                }
+            }
+            (local_heap, local_open, local_evicted)
+        };
+
+        let segs = rowset.segments();
+        if rowset.len() >= 16_384 && segs.len() >= 4 {
+            let workers = rayon::current_num_threads().min(segs.len()).max(1);
+            let per_worker = segs.len().div_ceil(workers);
+            let partials: Vec<_> = segs
+                .par_chunks(per_worker)
+                .map(scan_slice)
+                .collect();
+            for (lh, lo, le) in partials {
+                for hit in lh {
+                    push_bounded_rabitq_hit(&mut heap, rerank_cap, hit.dist, hit.row);
+                }
+                open_rows.extend(lo);
+                evicted_rows.extend(le);
+            }
+            if !open_rows.is_empty() {
+                open_rows.sort_unstable();
+            }
+            if !evicted_rows.is_empty() {
+                evicted_rows.sort_unstable();
+            }
+        } else {
+            let (lh, lo, le) = scan_slice(segs);
+            heap = lh;
+            open_rows = lo;
+            evicted_rows = le;
+        }
+    }
+
+    if !evicted_rows.is_empty() {
+        let mut chunk_keys: Vec<(izzydb_core::config::SegmentId, u32)> = Vec::new();
+        for &row in &evicted_rows {
+            let key = (row.seg(), row.rabitq_chunk_idx());
+            if chunk_keys.last().copied() != Some(key) {
+                chunk_keys.push(key);
+            }
+        }
+        let fetched = storage.multi_get_rabitq_chunks_pinned(&chunk_keys, true)?;
+        let mut key_idx = 0usize;
+        for &row in &evicted_rows {
+            let key = (row.seg(), row.rabitq_chunk_idx());
+            while chunk_keys[key_idx] != key {
+                key_idx += 1;
+            }
+            if let Some(slice) = fetched[key_idx].as_deref() {
+                let view = izzydb_storage::RabitqChunkView::parse(slice, scan_q.rabitq_words())?;
+                if let Some(slot_bytes) = view.slot_bytes(row.rabitq_chunk_slot()) {
+                    let dist = scan_q.score_slot_bytes(slot_bytes);
+                    if !dist.is_nan() {
+                        push_bounded_rabitq_hit(&mut heap, rerank_cap, dist, row);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut exact_open: Vec<(RowId, f32)> = Vec::new();
+    if !open_rows.is_empty() {
+        let expected_bytes = dim * 4;
+        storage.visit_vectors_pinned(&open_rows, |idx, opt_slice| {
+            if let Some(slice) = opt_slice {
+                if slice.len() != expected_bytes {
+                    return Err(TreeError::CorruptedData(format!(
+                        "vector {:?} expected {expected_bytes} bytes, got {}",
+                        open_rows[idx],
+                        slice.len()
+                    )));
+                }
+                exact_open.push((open_rows[idx], search_distance_bytes(metric, q, slice)));
+            }
+            Ok(())
+        })?;
+        select_top_k(&mut exact_open, opts.k, cmp_dist_row);
+    }
+
+    if opts.rerank_candidates.is_none() {
+        let mut out: Vec<(RowId, f32)> = heap
+            .into_iter()
+            .map(|h| (h.row, h.dist))
+            .chain(exact_open)
+            .collect();
+        select_top_k(&mut out, opts.k, cmp_dist_row);
+        return Ok(out);
+    }
+
+    let mut shortlist_rows: Vec<RowId> = heap.into_iter().map(|h| h.row).collect();
+    shortlist_rows.sort_unstable();
+    let mut results = if shortlist_rows.is_empty() {
+        Vec::new()
+    } else {
+        score_exact_vectors_scattered(storage, q, &shortlist_rows, opts.k, dim, metric)?
+    };
+    if !exact_open.is_empty() {
+        results.extend(exact_open);
+        select_top_k(&mut results, opts.k, cmp_dist_row);
+    }
+    Ok(results)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -389,12 +711,16 @@ pub(super) fn search_masked_traversal(
     let mut batch_leaves: Vec<NodeId> = Vec::new();
     let mut mask_buf: Vec<u64> = Vec::new();
     let mut any_forwarded = false;
+    let routing_query =
+        RoutingQuery::prepare(storage, quantizer, q, config.metric, meta.root_level);
     let mut traversal = StagedTraversal::new(
         meta.root_id,
         meta.root_level,
         opts.beam_width,
         max_expanded,
         opts.descent_gap_scale,
+        opts.routing_probe_expand,
+        routing_query.as_ref(),
     );
     traversal.seed_leaves(
         &summary_guard,
@@ -453,7 +779,7 @@ pub(super) fn search_masked_traversal(
                 } else {
                     LeafAttrView::parse(view.attr_bytes)?
                 };
-                if !and_leaf_attr_mask(&attr_view, filter, &mut mask_buf) {
+                if !filter.and_mask(&attr_view, &mut mask_buf) {
                     continue;
                 }
             }
@@ -553,12 +879,16 @@ pub(super) fn search_post_filter(
     } else {
         None
     };
+    let routing_query =
+        RoutingQuery::prepare(storage, quantizer, q, config.metric, meta.root_level);
     let mut traversal = StagedTraversal::new(
         meta.root_id,
         meta.root_level,
         opts.beam_width,
         max_expanded,
         opts.descent_gap_scale,
+        opts.routing_probe_expand,
+        routing_query.as_ref(),
     );
     traversal.seed_leaves(
         &summary_guard,
@@ -629,7 +959,7 @@ pub(super) fn search_post_filter(
                     } else {
                         LeafAttrView::parse(view.attr_bytes)?
                     };
-                    if !and_leaf_attr_mask(&attr_view, filter, &mut mask_buf) {
+                    if !filter.and_mask(&attr_view, &mut mask_buf) {
                         continue;
                     }
                 }
@@ -786,11 +1116,11 @@ fn verify_chunk(
 /// raw distances would expand nearly every reachable internal node before popping a leaf.
 ///
 /// ```text
-/// let mut traversal = StagedTraversal::new(meta.root_id, meta.root_level, 8, 128, 0.5);
+/// let mut traversal = StagedTraversal::new(meta.root_id, meta.root_level, 8, 128, 0.5, 2.0, None);
 /// traversal.seed_leaves(&summaries, &internal_cache, q, dim, metric, pruner)?;
 /// traversal.take_leaves(8, 128, &mut out, &summaries, &internal_cache, q, dim, metric, pruner)?;
 /// ```
-pub(super) struct StagedTraversal {
+pub(super) struct StagedTraversal<'q> {
     /// Unexpanded internal nodes, bucketed by tree level (`0` is unused).
     internal_by_level: Vec<BinaryHeap<HeapEntry>>,
     /// Bounded frontier of leaf centroids.
@@ -805,15 +1135,25 @@ pub(super) struct StagedTraversal {
     dists: Vec<f32>,
     /// Per-query parent-to-child distance gaps used to rank internal nodes against leaves.
     gaps: DescentGaps,
+    /// Multiplier for exact centroid re-scoring after RaBitQ child filtering (`probe_expand * beam_width`).
+    probe_expand: f32,
+    /// Optional RaBitQ routing state used to pre-filter internal-node child centroids.
+    routing_query: Option<&'q RoutingQuery>,
+    /// Scratch RaBitQ candidate buffer reused across `score_node` calls.
+    approx: Vec<LeafCandidate>,
+    /// Scratch `(parent_idx, child_idx, dist)` buffer for batched frontier reranking.
+    rabitq_candidates: Vec<(usize, usize, f32)>,
 }
 
-impl StagedTraversal {
+impl<'q> StagedTraversal<'q> {
     pub(super) fn new(
         root_id: NodeId,
         root_level: u8,
         beam_width: usize,
         max_expanded: usize,
         gap_scale: f32,
+        probe_expand: f32,
+        routing_query: Option<&'q RoutingQuery>,
     ) -> Self {
         Self {
             internal_by_level: (0..=root_level as usize)
@@ -825,6 +1165,10 @@ impl StagedTraversal {
             root_level,
             dists: Vec::new(),
             gaps: DescentGaps::new(root_level, gap_scale),
+            probe_expand,
+            routing_query,
+            approx: Vec::new(),
+            rabitq_candidates: Vec::new(),
         }
     }
 
@@ -850,29 +1194,16 @@ impl StagedTraversal {
 
         let mut frontier: Vec<(NodeId, f32)> = vec![(self.root_id, 0.0)];
         for child_level in (0..self.root_level).rev() {
-            for &(node_id, parent_dist) in &frontier {
-                let node = internal_node(internal_cache, node_id)?;
-                search_distances_batch(metric, q, &node.child_centroids, dim, &mut self.dists);
-                // The root has no real distance (it is seeded with 0.0), so it carries no gap.
-                if node_id != self.root_id {
-                    self.gaps.record(child_level, parent_dist, &self.dists);
-                }
-                for (&child_id, &dist) in node.child_ids.iter().zip(self.dists.iter()) {
-                    if pruned_child(summaries, pruner, child_id) {
-                        continue;
-                    }
-                    let entry = HeapEntry {
-                        dist,
-                        node_id: child_id,
-                        level: child_level,
-                    };
-                    if child_level == 0 {
-                        self.leaf_queue.push(entry);
-                    } else {
-                        self.internal_by_level[child_level as usize].push(entry);
-                    }
-                }
-            }
+            self.expand_parents(
+                &frontier,
+                child_level,
+                summaries,
+                internal_cache,
+                q,
+                dim,
+                metric,
+                pruner,
+            )?;
             frontier.clear();
             let level_heap = &mut self.internal_by_level[child_level as usize];
             for _ in 0..self.beam_width {
@@ -920,6 +1251,137 @@ impl StagedTraversal {
         self.internal_by_level[idx].pop()
     }
 
+    /// Push one child entry into `leaf_queue` or `internal_by_level[child_level]`.
+    #[inline]
+    fn push_child(&mut self, dist: f32, child_id: NodeId, child_level: u8) {
+        let entry = HeapEntry {
+            dist,
+            node_id: child_id,
+            level: child_level,
+        };
+        if child_level == 0 {
+            self.leaf_queue.push(entry);
+        } else {
+            self.internal_by_level[child_level as usize].push(entry);
+        }
+    }
+
+    /// Score all children of `parents` at `child_level + 1` (via RaBitQ routing codes + exact
+    /// centroid re-scoring for top candidates when available) and enqueue non-pruned children.
+    #[allow(clippy::too_many_arguments)]
+    fn expand_parents(
+        &mut self,
+        parents: &[(NodeId, f32)],
+        child_level: u8,
+        summaries: &NodeSummaryCache,
+        internal_cache: &HashMap<NodeId, PackedInternalNode>,
+        q: &[f32],
+        dim: usize,
+        metric: DistanceMetric,
+        pruner: Option<&LeafAttrFilter>,
+    ) -> Result<()> {
+        if self.routing_query.is_none() {
+            for &(node_id, parent_dist) in parents {
+                let node = internal_node(internal_cache, node_id)?;
+                search_distances_batch(metric, q, &node.child_centroids, dim, &mut self.dists);
+                if node_id != self.root_id {
+                    self.gaps.record(child_level, parent_dist, &self.dists);
+                }
+                for i in 0..node.child_ids.len() {
+                    let child_id = node.child_ids[i];
+                    if !pruned_child(summaries, pruner, child_id) {
+                        self.push_child(self.dists[i], child_id, child_level);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let rq = self.routing_query.expect("checked Some above");
+        self.rabitq_candidates.clear();
+        // Per RaBitQ-scored parent: `(node, node_id, parent_dist, min_child_idx, min_exact_seen)`
+        let mut scored_parents: Vec<(&PackedInternalNode, NodeId, f32, usize, f32)> =
+            Vec::with_capacity(parents.len());
+
+        for &(node_id, parent_dist) in parents {
+            let node = internal_node(internal_cache, node_id)?;
+            if rq.score_node(node, &mut self.approx) {
+                let parent_idx = scored_parents.len();
+                let mut best_idx = 0usize;
+                let mut best_approx = f32::INFINITY;
+                for c in &self.approx {
+                    let child_idx = c.doc_id as usize;
+                    if c.dist.total_cmp(&best_approx).is_lt() {
+                        best_approx = c.dist;
+                        best_idx = child_idx;
+                    }
+                    let child_id = node.child_ids[child_idx];
+                    if !pruned_child(summaries, pruner, child_id) {
+                        self.rabitq_candidates.push((parent_idx, child_idx, c.dist));
+                    }
+                }
+                scored_parents.push((node, node_id, parent_dist, best_idx, f32::INFINITY));
+            } else {
+                search_distances_batch(metric, q, &node.child_centroids, dim, &mut self.dists);
+                if node_id != self.root_id {
+                    self.gaps.record(child_level, parent_dist, &self.dists);
+                }
+                for i in 0..node.child_ids.len() {
+                    let child_id = node.child_ids[i];
+                    if !pruned_child(summaries, pruner, child_id) {
+                        self.push_child(self.dists[i], child_id, child_level);
+                    }
+                }
+            }
+        }
+
+        let frontier_rerank = ((self.beam_width as f32) * self.probe_expand.max(1.0))
+            .ceil()
+            .max(self.beam_width as f32) as usize;
+        // `seed_leaves` selects up to `beam_width` winners across the root/frontier, whereas
+        // `expand_one` expands a single non-root node (~100 children) into the priority queues.
+        let rerank_n = if parents.len() == 1 && parents[0].0 != self.root_id {
+            ((2.0 * self.probe_expand.max(1.0)).ceil() as usize)
+                .clamp((self.beam_width / 2).max(1), frontier_rerank)
+        } else {
+            frontier_rerank
+        };
+        let rerank_len = rerank_n.min(self.rabitq_candidates.len());
+        if self.rabitq_candidates.len() > rerank_len && rerank_len > 0 {
+            self.rabitq_candidates
+                .select_nth_unstable_by(rerank_len - 1, |a, b| {
+                    a.2.total_cmp(&b.2)
+                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+        }
+        for i in 0..rerank_len {
+            let (parent_idx, child_idx, _) = self.rabitq_candidates[i];
+            let node = scored_parents[parent_idx].0;
+            let exact = search_distance(metric, q, node.child_centroid(child_idx, dim));
+            self.rabitq_candidates[i].2 = exact;
+            if exact.total_cmp(&scored_parents[parent_idx].4).is_lt() {
+                scored_parents[parent_idx].4 = exact;
+            }
+        }
+        for &(node, node_id, parent_dist, best_idx, mut min_exact) in &scored_parents {
+            if node_id == self.root_id || node.child_ids.is_empty() {
+                continue;
+            }
+            if !min_exact.is_finite() {
+                min_exact = search_distance(metric, q, node.child_centroid(best_idx, dim));
+            }
+            self.gaps
+                .record(child_level, parent_dist, std::slice::from_ref(&min_exact));
+        }
+        for i in 0..self.rabitq_candidates.len() {
+            let (parent_idx, child_idx, dist) = self.rabitq_candidates[i];
+            let child_id = scored_parents[parent_idx].0.child_ids[child_idx];
+            self.push_child(dist, child_id, child_level);
+        }
+        Ok(())
+    }
+
     /// Expand one retained internal node, pushing children into the leaf frontier or their
     /// respective internal level.
     #[allow(clippy::too_many_arguments)]
@@ -937,24 +1399,17 @@ impl StagedTraversal {
         };
         debug_assert!(item.level > 0);
         let child_level = item.level - 1;
-        let node = internal_node(internal_cache, item.node_id)?;
-        search_distances_batch(metric, q, &node.child_centroids, dim, &mut self.dists);
-        self.gaps.record(child_level, item.dist, &self.dists);
-        for (&child_id, &dist) in node.child_ids.iter().zip(self.dists.iter()) {
-            if pruned_child(summaries, pruner, child_id) {
-                continue;
-            }
-            let entry = HeapEntry {
-                dist,
-                node_id: child_id,
-                level: child_level,
-            };
-            if child_level == 0 {
-                self.leaf_queue.push(entry);
-            } else {
-                self.internal_by_level[child_level as usize].push(entry);
-            }
-        }
+        let parents = [(item.node_id, item.dist)];
+        self.expand_parents(
+            &parents,
+            child_level,
+            summaries,
+            internal_cache,
+            q,
+            dim,
+            metric,
+            pruner,
+        )?;
         Ok(true)
     }
 
@@ -1087,31 +1542,6 @@ fn pruned_child(
     }
 }
 
-/// Intersect `mask_buf` with the leaf's colocated scalar predicate. Returns `true` when any
-/// slot survives.
-pub(super) fn and_leaf_attr_mask(
-    view: &LeafAttrView<'_>,
-    filter: &LeafAttrFilter,
-    mask_buf: &mut [u64],
-) -> bool {
-    let mut any = false;
-    let slot_cap = view.slot_cap();
-    for (w_idx, word_ref) in mask_buf.iter_mut().enumerate() {
-        let mut bits = *word_ref;
-        let mut out = 0u64;
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let slot = (w_idx << 6) | bit;
-            if slot < slot_cap && filter.eval(view, slot) {
-                out |= 1u64 << bit;
-                any = true;
-            }
-        }
-        *word_ref = out;
-    }
-    any
-}
 
 #[inline]
 fn internal_node(

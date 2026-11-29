@@ -17,8 +17,8 @@ use crate::storage::batch::StorageBatch;
 use crate::storage::segments::SegmentEntry;
 use crate::storage::types::map_db_err;
 use crate::storage::{
-    CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_DETACHED, CF_DETACHED_POSTINGS, CF_ROW_DOC_IDS,
-    CF_ROWS, CF_VECTORS,
+    CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_DETACHED, CF_DETACHED_POSTINGS, CF_RABITQ_CODES,
+    CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS,
 };
 
 use super::*;
@@ -391,6 +391,9 @@ impl<'a> TxContext<'a> {
         {
             batch.put_ann_meta(meta);
         }
+        if let Some(ref ref_vec) = self.dirty_routing_ref {
+            batch.put_routing_ref(ref_vec);
+        }
         for &node_id in &self.dirty_internal {
             match self.internal_nodes.get(&node_id).and_then(|o| o.as_ref()) {
                 Some(node) => batch.put_internal_node(node_id, node),
@@ -429,6 +432,17 @@ impl<'a> TxContext<'a> {
                 Some(vec) => batch.put_vector(row, vec),
                 None => batch.delete_vector(row),
             }
+        }
+        for &seg in &self.sealed_vector_chunk_segs {
+            if let Some(next_seg) = seg.checked_add(1) {
+                batch.delete_range_cf(CF_VECTORS, &seg.to_be_bytes(), &next_seg.to_be_bytes());
+            }
+        }
+        for (&(seg, chunk), bytes) in &self.dirty_vector_chunks {
+            batch.put_vector_chunk(seg, chunk, bytes);
+        }
+        for (&(seg, chunk), bytes) in &self.dirty_rabitq_chunks {
+            batch.put_rabitq_chunk(seg, chunk, bytes);
         }
     }
 
@@ -651,7 +665,15 @@ impl<'a> TxContext<'a> {
             if let Some(next_seg) = seg.checked_add(1) {
                 let lo = seg.to_be_bytes();
                 let hi = next_seg.to_be_bytes();
-                for cf_name in [CF_ROWS, CF_ROW_DOC_IDS, CF_VECTORS, CF_COLUMNS, CF_BSI] {
+                for cf_name in [
+                    CF_ROWS,
+                    CF_ROW_DOC_IDS,
+                    CF_VECTORS,
+                    CF_VECTOR_CHUNKS,
+                    CF_RABITQ_CODES,
+                    CF_COLUMNS,
+                    CF_BSI,
+                ] {
                     batch.delete_range_cf(cf_name, &lo, &hi);
                 }
                 let mut zlo = [0u8; 5];
@@ -711,6 +733,18 @@ impl<'a> TxContext<'a> {
                 .dropped_segments
                 .write()
                 .expect("dropped_segments poisoned") = Arc::new(dropped);
+        }
+        if let Some(ref_vec) = self.dirty_routing_ref.take() {
+            *self
+                .storage
+                .routing_ref
+                .write()
+                .expect("routing_ref poisoned") = Some(Arc::new(ref_vec));
+            self.storage
+                .rabitq_code_cache
+                .write()
+                .expect("rabitq_code_cache poisoned")
+                .clear();
         }
 
         if !self.retire_segments.is_empty() {
@@ -780,8 +814,16 @@ impl<'a> TxContext<'a> {
                     .attr_posting_cache
                     .write()
                     .expect("attr_posting_cache poisoned");
-                for seg in retired_segs {
+                for &seg in &retired_segs {
                     posting_cache.remove_segment(seg);
+                }
+                let mut rabitq_cache = self
+                    .storage
+                    .rabitq_code_cache
+                    .write()
+                    .expect("rabitq_code_cache poisoned");
+                for seg in retired_segs {
+                    rabitq_cache.remove_segment(seg);
                 }
             }
         }

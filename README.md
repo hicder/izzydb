@@ -14,7 +14,7 @@ An embedded, RocksDB-backed hybrid search engine in Rust for vector, full-text, 
 
 - [`izzydb-core`](crates/izzydb-core) — configuration, error types, schema & filter AST, `RankBy` AST, distance metrics, SIMD vector kernels, and balanced 2-means clustering.
 - [`izzydb-fts`](crates/izzydb-fts) — text analyzer, 256-doc SoA posting/position blocks, and Block-Max MAXSCORE BM25 execution.
-- [`izzydb-rabitq`](crates/izzydb-rabitq) — 1-bit RaBitQ quantization, randomized FWHT rotation, and SIMD popcount leaf scoring.
+- [`izzydb-rabitq`](crates/izzydb-rabitq) — 1-bit and 4-bit RaBitQ quantization, randomized FWHT rotation, AVX-512 query bit-packing, and SIMD leaf/chunk scoring.
 - [`izzydb-codec`](crates/izzydb-codec) — keyspace layout and binary codecs: key builders, order-preserving scalar encodings, posting lists, segment metadata, and the packed row format.
 - [`izzydb-storage`](crates/izzydb-storage) — packed ANN node/column block formats and the RocksDB storage/transaction layer (re-exports `izzydb-codec` as `codec`).
 - [`izzydb`](crates/izzydb) — `Collection` (segments, compaction, detached columns, filtered & unfiltered vector search, BM25 & hybrid search, SPFresh LIRE reassignment, and structural invariant verification).
@@ -283,11 +283,12 @@ You can also split SST generation and ingestion across machines with `build_ssts
 ### Architecture & Performance
 
 - [Key & Binary Encoding](docs/architecture/key-encoding.md) — v3 RocksDB column families, `RowId` / segment keys, `RowView` v3, `ColumnBlock`, `SegPosting`, `FtsChunk` v4, and RaBitQ leaf layouts.
+- [Search Traversal & Rerank Performance](docs/perf/2026-11-29-search-traversal-and-rerank.md) — `cf_vector_chunks`, v3 RaBitQ internal routing, 4-bit `RabitqScan`, flat frontier queue, AVX-512 query packing, and vectorized leaf filters on `filtered_10m`.
 - [Filtered Search Optimization Performance](docs/perf/2026-11-28-filtered-search-optimization.md) — combined RocksDB/postings/traversal/cluster-order changes, leaf-colocated scalar filters, opt-in BSI, and `filtered_10m` latency/recall results.
 - [Segments, Compaction & Vacuum](docs/architecture/segments-and-compaction.md) — append-only segment states, CoW updates, rank-based `RowId` forwarding, `vacuum_ann`, and compaction filters.
 - [Detached Columns](docs/architecture/detached-columns.md) — out-of-row generational columnar storage, lock-free `detached_ingest`, atomic `< 20 ms` publish, and `0x14` overwritten sets.
 - [Index Path](docs/architecture/index-path.md) — `SegmentStore`, `AnnIndex`, `AttributeIndex`, and `FtsIndex` atomic write coordination.
-- [Search Path](docs/architecture/search-path.md) — five-regime `FilterPlan` planner (`ExactScan`, `MaskedTraversal`, `PostFilter` with `PostingMembership` & `ColumnFilter`), beam traversal, and `RowResolver` output.
+- [Search Path](docs/architecture/search-path.md) — six-regime `FilterPlan` planner (`ExactScan`, `RabitqScan`, `MaskedTraversal`, `PostFilter` with `PostingMembership` & `ColumnFilter`), v3 RaBitQ routing, and `RowResolver` output.
 - [Filtering & Inverted Index](docs/architecture/filtering-and-inverted-index.md) — `Inline`/`Detached` schemas, value-major per-segment postings, `0x06`/`0x07` live counts, `0x12` zone maps, and faceting.
 - [Full-Text Search Architecture](docs/architecture/fts-architecture.md) — unified `FtsChunk` v4 `(seg, chunk)` blocks, `TermRecord` v4, segment-parallel Block-Max MAXSCORE BM25, and hybrid RRF.
 - [SIMD Block-Max MAXSCORE & Data Layout](docs/architecture/blockmax-simd.md) — 256-slot block geometry, `DocLenBlock` & `FtsChunk` v4, compact `TfEncoding` / v3 posting layouts, and runtime-dispatched SIMD kernels.

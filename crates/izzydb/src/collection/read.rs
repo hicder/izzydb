@@ -96,15 +96,16 @@ impl Collection {
         if !vec_rows.is_empty() {
             let dim = self.storage.dim();
             let vrows: Vec<RowId> = vec_rows.iter().map(|&(r, _)| r).collect();
-            let vec_slices = self.storage.multi_get_vectors_pinned(&vrows)?;
-            for (&(row, idx), opt_vec) in vec_rows.iter().zip(vec_slices.iter()) {
-                let slice = opt_vec.as_ref().ok_or_else(|| {
+            self.storage.visit_vectors_pinned(&vrows, |i, opt_vec| {
+                let (row, idx) = vec_rows[i];
+                let slice = opt_vec.ok_or_else(|| {
                     TreeError::InvariantViolation(format!(
-                        "row {row:?} has_vector=1 missing in cf_vectors"
+                        "row {row:?} has_vector=1 missing in vector storage"
                     ))
                 })?;
                 embeddings[idx] = Some(decode_f32_slice(slice, dim)?);
-            }
+                Ok(())
+            })?;
         }
 
         for (idx, ((slot, doc_id, _), attributes)) in

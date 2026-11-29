@@ -4,7 +4,11 @@ pub mod quantizer;
 pub mod simd;
 
 pub use quantizer::{
-    EncodeScratch, LeafQueryState, QuantizedEntry, QuantizedQueryBits, QuantizedQueryMeta,
-    QueryScratch, RabitqQuantizer, pack_query_bits_from_diff_bytes_into, pack_query_bits_into,
+    EncodeScratch, LeafQueryState, Quantized4BitQuery, QuantizedEntry, QuantizedQueryBits,
+    QuantizedQueryMeta, QueryScratch, RabitqQuantizer, pack_4bit_query,
+    pack_query_bits_from_diff_bytes_into, pack_query_bits_into,
 };
-pub use simd::{LeafCandidate, RabitqLeafScoreParams, score_leaf_rabitq, score_leaf_rabitq_masked};
+pub use simd::{
+    LeafCandidate, RabitqLeafScoreParams, score_leaf_rabitq, score_leaf_rabitq_masked,
+    score_packed_4bit_batch, score_packed_4bit_slot,
+};

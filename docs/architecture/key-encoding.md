@@ -35,7 +35,7 @@ Implementation sources:
 
 ---
 
-## 2. RocksDB Column Families (16 CFs)
+## 2. RocksDB Column Families (18 CFs)
 
 | Column Family | Key Format | Value Format | Compression | Notes |
 |---|---|---|---|---|
@@ -43,8 +43,10 @@ Implementation sources:
 | `cf_id_map` | `doc_id` (`u64` BE, 8 B) | `row_id` (`u64` BE, 8 B) | Default (Snappy) | Bloom 10 bpk; two-level partitioned index/filter; live docs only (bijection to live `cf_rows`) |
 | `cf_rows` | `row_id` (`u64` BE, 8 B) | `RowView` v3 (inline attrs, §4.1) | Default (Snappy) | No Bloom (keys known to exist); two-level index; dead rows remain until compaction |
 | `cf_row_doc_ids` | `seg` BE \|\| `block` BE (8 B) | `[u64; 256]` LE `DocId`s (2,048 B) | `None` | No Bloom; two-level index; reverse map; liveness decides whether slot holds live `DocId` |
-| `cf_vectors` | `row_id` (`u64` BE, 8 B) | `[f32; dim]` LE | `None` | No Bloom; two-level index; 16 KiB data blocks + intra-block hash; absent when `has_vectors == false` or row has no vector |
-| `cf_leaf_entries` | `leaf_id` (`u32` BE, 4 B) | `PackedLeafNode` v2 (§4.3) | `None` | No Bloom; two-level index; 16 KiB data blocks; stores `row_ids` + `stale_hint` |
+| `cf_vectors` | `row_id` (`u64` BE, 8 B) | `[f32; dim]` LE | `None` | No Bloom; two-level index; 16 KiB data blocks + intra-block hash; open/unsealed segments only (deleted on seal into `cf_vector_chunks`) |
+| `cf_vector_chunks` | `seg` BE \|\| `chunk` BE (8 B) | `VectorChunk` (§4.11, 64-row slab) | `None` | No Bloom; two-level index; 16 KiB blocks; `chunk = local / 64`; sealed segments only |
+| `cf_rabitq_codes` | `seg` BE \|\| `chunk` BE (8 B) | `RabitqChunk` (§4.12, 256-row slab) | `None` | No Bloom; two-level index; 4-bit rotated residuals relative to `AnnMeta.routing_ref`; sealed segments only |
+| `cf_leaf_entries` | `leaf_id` (`u32` BE, 4 B) | `PackedLeafNode` v3 (§4.3) | `None` | No Bloom; two-level index; 16 KiB data blocks; stores `row_ids` + `stale_hint` + trailing `LeafAttrBlock` |
 | `cf_node_summaries` | `node_id` (`u32` BE, 4 B) | `NodeSummary` v1 (§4.9) | `None` | Leaf and internal min/max/presence/equality-bitset rollups; loaded into RAM at open |
 | `cf_bsi` | `seg` BE \|\| `attr_id` BE \|\| `chunk` BE \|\| `plane` (11 B) | `[u64; 1024]` LE (8,192 B) or base record | `None` | Per-segment bit-sliced ordered numeric ranges; plane `0xFE` = base+width, `0xFF` = presence |
 | `cf_attr_postings` | `attr_id` BE \|\| `tag` \|\| `encoded_val` \|\| `seg` BE | `SegPosting` (§4.2) | `None` | **Value-major**, Bloom 10 bpk, prefix extractor 3 B (`attr_id \|\| tag`) |
@@ -58,11 +60,11 @@ Implementation sources:
 
 ### RocksDB Table & Block Cache Tuning
 
-Per-CF options live in [`crates/izzydb-storage/src/storage/cf_options.rs`](../../crates/izzydb-storage/src/storage/cf_options.rs). Search hot paths (`cf_vectors`, `cf_leaf_entries`, `cf_node_summaries`, `cf_bsi`, `cf_rows`, `cf_row_doc_ids`) read keys already known to exist, so they omit Bloom filters and use two-level partitioned indexes that keep metadata reloads small. `cf_bsi` is uncompressed with 16 KiB blocks + intra-block hash because every plane value is an 8 KiB bitset. Large point-lookup CFs with retained Bloom filters (`cf_id_map`, `cf_columns`, `cf_detached`) also partition filters into 4 KiB blocks. `cf_columns` and `cf_detached` store uncompressed blocks because their ~2 KiB fixed-width `ColumnBlock`s inline strings/arrays and Snappy decompression dominated filtered scans. The shared `LRUCache` defaults to 128 MiB and is configurable per collection with `CollectionConfig::with_block_cache_bytes(...)`.
+Per-CF options live in [`crates/izzydb-storage/src/storage/cf_options.rs`](../../crates/izzydb-storage/src/storage/cf_options.rs). Search hot paths (`cf_vectors`, `cf_vector_chunks`, `cf_rabitq_codes`, `cf_leaf_entries`, `cf_node_summaries`, `cf_bsi`, `cf_rows`, `cf_row_doc_ids`) read keys already known to exist, so they omit Bloom filters and use two-level partitioned indexes that keep metadata reloads small. `cf_bsi` is uncompressed with 16 KiB blocks + intra-block hash because every plane value is an 8 KiB bitset. Large point-lookup CFs with retained Bloom filters (`cf_id_map`, `cf_columns`, `cf_detached`) also partition filters into 4 KiB blocks. `cf_columns` and `cf_detached` store uncompressed blocks because their ~2 KiB fixed-width `ColumnBlock`s inline strings/arrays and Snappy decompression dominated filtered scans. The shared `LRUCache` defaults to 128 MiB and is configurable per collection with `CollectionConfig::with_block_cache_bytes(...)`.
 
 ### Compaction Filters
 
-`cf_rows`, `cf_row_doc_ids`, `cf_vectors`, `cf_columns`, `cf_bsi`, `cf_detached`, `cf_attr_postings`, `cf_detached_postings`, `cf_fts_skips`, `cf_fts_positions`, `default[0x05]` (and deprecated `cf_fts_postings`) install a RocksDB `CompactionFilter` that drops any key whose embedded `SegmentId` belongs to `Storage::dropped_segments` (`Arc<ArcSwap<RoaringBitmap>>`). For `cf_detached`, `cf_detached_postings`, `default[0x07]`, and `default[0x14]`, the filter additionally drops keys whose `ColumnGen < retired_below[attr_id]`. `cf_node_summaries` is node-keyed and is deleted explicitly when a leaf or internal node is removed. Because segment IDs and generation IDs are never reused, filtering is lock-free and race-free.
+`cf_rows`, `cf_row_doc_ids`, `cf_vectors`, `cf_vector_chunks`, `cf_rabitq_codes`, `cf_columns`, `cf_bsi`, `cf_detached`, `cf_attr_postings`, `cf_detached_postings`, `cf_fts_skips`, `cf_fts_positions`, `default[0x05]` (and deprecated `cf_fts_postings`) install a RocksDB `CompactionFilter` that drops any key whose embedded `SegmentId` belongs to `Storage::dropped_segments` (`Arc<ArcSwap<RoaringBitmap>>`). For `cf_detached`, `cf_detached_postings`, `default[0x07]`, and `default[0x14]`, the filter additionally drops keys whose `ColumnGen < retired_below[attr_id]`. `cf_node_summaries` is node-keyed and is deleted explicitly when a leaf or internal node is removed. Because segment IDs and generation IDs are never reused, filtering is lock-free and race-free.
 
 ---
 
@@ -72,7 +74,7 @@ Per-CF options live in [`crates/izzydb-storage/src/storage/cf_options.rs`](../..
 |---|---|---|
 | `b"\x01schema"` | `CollectionSchema` v4 | Adds `ColumnStorage::{Inline, Detached}` per attr and `has_vectors: bool` |
 | `b"\x01manifest"` | `Manifest` (§4.6, 32 B) | `next_segment_id`, `open_segment`, `seal_rows`, `live_rows`, `total_rows` |
-| `b"\x01ann_meta"` | `AnnMeta` | `TreeMeta` fields + `stale_rows`, `vacuum_epoch`, `vacuum_cursor` (absent when vectorless) |
+| `b"\x01ann_meta"` | `AnnMeta` | `TreeMeta` fields + `stale_rows`, `vacuum_epoch`, `vacuum_cursor`, and global `routing_ref` vector (absent when vectorless) |
 | `b"\x01fts_meta"` | `FtsMeta` v4 | `next_term_id` + per-attr `(doc_count, total_tokens)` over live rows |
 | `b"\x01attr_counts_v1"` | empty marker | Marks inline `0x06` live-doc counts initialized |
 | `b"\x01dropped_segments"` | `RoaringBitmap<SegmentId>` | Monotonic bitmap of retired segments feeding compaction filters |
@@ -113,13 +115,13 @@ Postings in sealed segments may include dead `LocalId`s from later tombstones; r
 
 Order-preserving `type_tag` / `encoded_val` rules (`0x00 TAG_PRESENT`, `0x01 Bool`, `0x02 Int` sign-flipped BE, `0x03 Uint` BE, `0x04 Float` IEEE-ordered BE with `-0.0 -> +0.0`, `0x05 String` `0x00`-escaped UTF-8 terminated by `0x00 0x00`) are documented in [filtering-and-inverted-index.md](filtering-and-inverted-index.md#42-order-preserving-inverted-key-encoding).
 
-### 4.3 `PackedLeafNode` v2 (`cf_leaf_entries`)
+### 4.3 `PackedLeafNode` v3 (`cf_leaf_entries`)
 
 Slot-indexed RaBitQ leaf layout (`LEAF_HEADER_LEN = 24` B):
 - Replaces v2 `doc_ids: [u64; padded_slots]` with `row_ids: [u64; padded_slots]` LE holding `RowId`s.
 - Header bytes `16..20` store `stale_hint: u32 LE`; byte `20` stores `LEAF_FORMAT_VERSION = 3` and bytes `21..24` store the trailing `LeafAttrBlock` length (`u24 LE`).
 - A slot is **effective** iff `live_mask[slot]` is set and `liveness.is_live(resolve(row_ids[slot]))` after resolving forwarding segments.
-- `PackedInternalNode` headers carry `INTERNAL_FORMAT_VERSION = 2` at byte `12`; older collections fail clearly on open instead of being misread.
+- `PackedInternalNode` headers carry `INTERNAL_FORMAT_VERSION = 3` at byte `12`; in addition to full `f32` child centroids, internal nodes append 1-bit RaBitQ routing codes and `(res_norm_sq, err_delta, delta_dot)` factors for every child centroid relative to `AnnMeta.routing_ref` (`routing_ref_version`, `rabitq_words`). Older collections fail clearly on open instead of being misread.
 
 ### 4.4 `ColumnBlock` (`cf_columns`, `cf_detached`)
 
@@ -174,6 +176,14 @@ Key: `seg (u32 BE) || attr_id (u16 BE) || chunk (u32 BE) || plane (u8)`, where `
 
 Range evaluation starts from the presence bitmap and applies wordwise `&`/`|`/`!` over only the stored planes, then intersects with segment liveness (`RowSet::into_live`). Segments without a complete BSI fall back to value-major postings.
 
+### 4.11 Chunked Sealed Vector Slabs (`cf_vector_chunks`)
+
+Key: `seg (u32 BE) || chunk (u32 BE)` (`chunk = local / VECTOR_CHUNK_SIZE`, where `VECTOR_CHUNK_SIZE = 64`). A single RocksDB value holds one 64-slot slab `[present: u64 LE (1 word)][vectors: slot_cap * dim * 4 B]`, deduplicating SST keys and allowing batched rerank reads to extract multiple vectors per RocksDB lookup. Open (`Unsealed`) segments store vectors individually in `cf_vectors[row_id]`; segment seal copies vectors into `cf_vector_chunks` and range-deletes `[seg, 0)..[seg+1, 0)` from `cf_vectors`.
+
+### 4.12 Global-Mean 4-Bit RaBitQ Codes (`cf_rabitq_codes`)
+
+Key: `seg (u32 BE) || chunk (u32 BE)` (`chunk = local / RABITQ_CHUNK_SIZE`, where `RABITQ_CHUNK_SIZE = 256`). Each chunk stores up to 256 slots relative to `AnnMeta.routing_ref`, each slot packed as `[res_norm_sq: f32 (NaN if absent)][vl: f32][delta: f32][nibbles: rabitq_words * 32 B]` (zero-padded 4-bit codes for AVX-512 VNNI `_mm512_dpbusd_epi32`), followed by a 32-byte trailing presence mask (`[u64; 4] LE`). Queries running the `RabitqScan` regime page missing sealed segments once into the process-wide `RabitqCodeCache` (1 GiB default budget) as contiguous flat segment slabs.
+
 ---
 
 ## 5. Consistency Invariants (`Collection::verify_invariants`)
@@ -181,7 +191,7 @@ Range evaluation starts from the presence bitmap and applies wordwise `&`/`|`/`!
 Verified exhaustively by `crates/izzydb/src/verify/mod.rs`:
 1. **Schema & Manifest / Segment Table:** `Manifest.next_segment_id > max(seg)` across all `0x11` keys; at most one `Open` segment equal to `Manifest.open_segment`; zero dropped segment leaks into `0x11` or `0x10`; `0x10` deletion bitmaps bounded by `< row_count` with `|bitmap| == deleted_count`.
 2. **Row / DocId Bijection:** For every non-dropped segment, `cf_rows` keys equal `0..row_count`; `cf_id_map` is an exact bijection onto live `(RowId, DocId)` entries mirrored in `cf_row_doc_ids`.
-3. **ANN Tree (when `has_vectors`):** Every live row with `has_vector` has **exactly one** effective leaf entry across `cf_leaf_entries` (after resolving `Forwarding` segments); every non-effective entry points to a tombstoned/forwarded-dead/dropped row; `AnnMeta.num_vectors == live_vector_rows` and `AnnMeta.stale_rows == physical_entries - effective_entries`. (Vectorless collections have zero ANN keys.)
+3. **ANN & Vector Storage (when `has_vectors`):** Every live row with `has_vector` has **exactly one** effective leaf entry across `cf_leaf_entries` (after resolving `Forwarding` segments); every non-effective entry points to a tombstoned/forwarded-dead/dropped row; `AnnMeta.num_vectors == live_vector_rows` and `AnnMeta.stale_rows == physical_entries - effective_entries`. Sealed segments store vectors in `cf_vector_chunks` and 4-bit codes in `cf_rabitq_codes` (with zero sealed `cf_vectors` keys); open segments store vectors in `cf_vectors`. Internal nodes match `INTERNAL_FORMAT_VERSION = 3` and `routing_ref` parity. (Vectorless collections have zero ANN keys.)
 4. **Inline Attribute Indexes, Counts & Zones:** `cf_attr_postings` $\cap$ live equals exact keys re-extracted from live `cf_rows`; `0x06` counts equal live-doc counts; `0x12` zones enclose all live values; sealed `cf_columns` match live rows.
 5. **Leaf-Colocated Scalars & Summaries (when `has_vectors`):** every live leaf slot's trailing `LeafAttrBlock` value equals the resolved row's `cf_rows` value for each eligible attribute; each leaf summary equals its `LeafAttrView` rollup; every internal summary equals the merge of its children (or is marked incomplete).
 6. **Detached Columns:** `cf_detached`, `cf_detached_postings`, `0x07`, `0x14`, and `0x12` zones at `current_gen` match point-corrected live values; no retired generations leak outside compaction-filter bounds.

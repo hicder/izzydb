@@ -32,6 +32,12 @@ pub const FTS_BLOCK_SIZE: usize = ROW_BLOCK_SIZE;
 /// Number of 256-row blocks per FTS skip summary chunk.
 pub const FTS_SKIP_CHUNK_SIZE: usize = 256;
 
+/// Number of contiguous rows packed into one sealed-segment vector chunk (`cf_vector_chunks`).
+pub const VECTOR_CHUNK_SIZE: usize = 64;
+
+/// Number of contiguous rows packed into one sealed-segment RaBitQ code chunk (`cf_rabitq_codes`).
+pub const RABITQ_CHUNK_SIZE: usize = 256;
+
 /// Hard cap on rows per segment (`2^20 = 1,048,576`, at most 4,096 blocks).
 pub const MAX_SEGMENT_ROWS: u32 = 1 << 20;
 
@@ -84,6 +90,30 @@ impl RowId {
     #[inline]
     pub const fn slot(self) -> u8 {
         (self.local() & 0xFF) as u8
+    }
+
+    /// Vector chunk index (`local / VECTOR_CHUNK_SIZE`) within this segment.
+    #[inline]
+    pub const fn vector_chunk_idx(self) -> u32 {
+        self.local() / (VECTOR_CHUNK_SIZE as u32)
+    }
+
+    /// Slot offset (`local % VECTOR_CHUNK_SIZE`) within the row's vector chunk.
+    #[inline]
+    pub const fn vector_chunk_slot(self) -> usize {
+        (self.local() % (VECTOR_CHUNK_SIZE as u32)) as usize
+    }
+
+    /// RaBitQ chunk index (`local / RABITQ_CHUNK_SIZE`) within this segment.
+    #[inline]
+    pub const fn rabitq_chunk_idx(self) -> u32 {
+        self.local() / (RABITQ_CHUNK_SIZE as u32)
+    }
+
+    /// Slot offset (`local % RABITQ_CHUNK_SIZE`) within the row's RaBitQ chunk.
+    #[inline]
+    pub const fn rabitq_chunk_slot(self) -> usize {
+        (self.local() % (RABITQ_CHUNK_SIZE as u32)) as usize
     }
 
     #[inline]

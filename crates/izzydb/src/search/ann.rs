@@ -3,12 +3,13 @@
 use crate::simd::LeafCandidate;
 use izzydb_core::config::{DistanceMetric, NodeId, RowId, TreeConfig};
 use izzydb_core::error::{Result, TreeError};
-use izzydb_core::metric::{prepare_vector_cow, search_distances_batch};
+use izzydb_core::metric::{prepare_vector_cow, search_distance, search_distances_batch};
 use izzydb_rabitq::{QueryScratch, RabitqQuantizer, pack_query_bits_into};
 use izzydb_storage::Storage;
 use izzydb_storage::node::{AnnMeta, LeafNodeView, PackedInternalNode};
 use std::collections::HashMap;
 
+use super::score::RoutingQuery;
 use super::*;
 
 /// Unfiltered approximate nearest neighbor search using in-memory beam traversal,
@@ -40,16 +41,57 @@ pub fn search(
     frontier.push((meta.root_id, 0.0));
     let mut next: Vec<(NodeId, f32)> = Vec::new();
     let mut dists: Vec<f32> = Vec::new();
+    let routing_query = RoutingQuery::prepare(storage, quantizer, &q, config.metric, meta.root_level);
+    let mut approx_children: Vec<LeafCandidate> = Vec::new();
+    let mut routing_candidates: Vec<(usize, usize, f32)> = Vec::new();
+    let mut frontier_nodes: Vec<&PackedInternalNode> = Vec::with_capacity(opts.beam_width);
+    let rerank_cap = ((opts.beam_width as f32) * opts.routing_probe_expand.max(1.0))
+        .ceil()
+        .max(opts.beam_width as f32) as usize;
     let mut level = meta.root_level;
 
     while level > 0 {
         next.clear();
+        routing_candidates.clear();
+        frontier_nodes.clear();
         for &(node_id, _) in &frontier {
             let node = internal_cache.get(&node_id).ok_or_else(|| {
                 TreeError::CorruptedData(format!("missing internal node {node_id} in cache"))
             })?;
-            search_distances_batch(config.metric, &q, &node.child_centroids, dim, &mut dists);
-            next.extend(node.child_ids.iter().copied().zip(dists.iter().copied()));
+            if let Some(rq) = &routing_query
+                && rq.score_node(node, &mut approx_children)
+            {
+                let parent_idx = frontier_nodes.len();
+                frontier_nodes.push(node);
+                routing_candidates.extend(
+                    approx_children
+                        .iter()
+                        .map(|c| (parent_idx, c.doc_id as usize, c.dist)),
+                );
+            } else {
+                search_distances_batch(config.metric, &q, &node.child_centroids, dim, &mut dists);
+                next.extend(node.child_ids.iter().copied().zip(dists.iter().copied()));
+            }
+        }
+        if !routing_candidates.is_empty() {
+            if routing_candidates.len() > rerank_cap && rerank_cap > 0 {
+                let nth = rerank_cap - 1;
+                routing_candidates.select_nth_unstable_by(nth, |a, b| {
+                    a.2.total_cmp(&b.2)
+                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                routing_candidates.truncate(rerank_cap);
+            }
+            for &(parent_idx, child_idx, _) in &routing_candidates {
+                let parent = frontier_nodes[parent_idx];
+                let exact = search_distance(
+                    config.metric,
+                    &q,
+                    parent.child_centroid(child_idx, dim),
+                );
+                next.push((parent.child_ids[child_idx], exact));
+            }
         }
         select_top_k(&mut next, opts.beam_width, cmp_node_dist_id);
         if next.is_empty() {

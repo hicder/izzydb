@@ -6,12 +6,13 @@ use rocksdb::{
 };
 
 use izzydb_core::config::{
-    DocId, NodeId, RowId,
+    DocId, NodeId, RowId, VECTOR_CHUNK_SIZE,
 };
 use izzydb_core::error::{Result, TreeError};
 
-use crate::codec::INTERNAL_NODE_TAG;
+use crate::codec::{INTERNAL_NODE_TAG, decode_vector_chunk_key};
 use crate::node::{PackedInternalNode, PackedLeafNode, decode_f32_slice};
+use crate::vector_chunks::VectorChunkView;
 
 
 use super::*;
@@ -19,7 +20,7 @@ use super::*;
 impl Storage {
     pub fn all_internal_nodes(&self) -> Result<Vec<(NodeId, PackedInternalNode)>> {
         self.scan_default(INTERNAL_NODE_TAG, decode_u32_key, |v| {
-            PackedInternalNode::decode(v, self.dim)
+            PackedInternalNode::decode(v, self.dim, self.rabitq_words)
         })
     }
 
@@ -63,7 +64,7 @@ impl Storage {
     }
 
     pub fn all_vectors(&self) -> Result<Vec<(RowId, Vec<f32>)>> {
-        self.scan_cf(
+        let mut out = self.scan_cf(
             CF_VECTORS,
             |k| {
                 let arr: [u8; 8] = k.try_into().map_err(|_| {
@@ -75,7 +76,25 @@ impl Storage {
                 Ok(RowId::from_be_bytes(arr))
             },
             |v| decode_f32_slice(v, self.dim),
-        )
+        )?;
+        let chunk_cf = self.cf(CF_VECTOR_CHUNKS)?;
+        for item in self.db.iterator_cf(chunk_cf, IteratorMode::Start) {
+            let (k, v) = item.map_err(map_db_err)?;
+            let (seg, chunk_idx) = decode_vector_chunk_key(&k)?;
+            let view = VectorChunkView::parse(&v, self.dim)?;
+            let base_local = chunk_idx * (VECTOR_CHUNK_SIZE as u32);
+            let mut mask = view.mask();
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let vbytes = view.vector_bytes(slot).expect("bit set in mask");
+                out.push((
+                    RowId::new(seg, base_local + slot as u32),
+                    decode_f32_slice(vbytes, self.dim)?,
+                ));
+            }
+        }
+        Ok(out)
     }
 
     pub fn all_id_map(&self) -> Result<Vec<(DocId, RowId)>> {

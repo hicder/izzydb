@@ -165,6 +165,7 @@ impl SegmentStore {
         meta.sealed_seq = tx.storage().latest_sequence_number();
         tx.put_seg_meta(seg, meta);
         tx.manifest_mut().open_segment = None;
+        tx.build_segment_vector_chunks(seg)?;
         if !self.defer_column_build {
             crate::columns::build_segment_columns_in_tx(tx, schema, seg)?;
             if self.bit_sliced_index {

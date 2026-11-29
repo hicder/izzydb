@@ -16,6 +16,34 @@ fn read_popcount_scalar(params: &super::RabitqLeafScoreParams<'_>, slot: usize) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) fn finish_rabitq_dist<const METRIC: u8>(
+    p_x: u32,
+    p0: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+    res_norm_sq: f32,
+    scale: f32,
+    vl: f32,
+    delta: f32,
+    sum_q: f32,
+    inv_sqrt_padded_dim: f32,
+    q_res_norm_sq: f32,
+    zero_res_dist: f32,
+) -> f32 {
+    let weighted_pop = (p0 + (p1 << 1) + (p2 << 2) + (p3 << 3)) as f32;
+    let sum_x_q = vl * (p_x as f32) + delta * weighted_pop;
+    let o_bar_dot_q = (2.0 * sum_x_q - sum_q) * inv_sqrt_padded_dim;
+    let est_r_dot_q = scale * o_bar_dot_q;
+    match METRIC {
+        super::METRIC_L2 => (res_norm_sq + q_res_norm_sq - 2.0 * est_r_dot_q).max(0.0),
+        super::METRIC_COSINE => (0.5 * (res_norm_sq + q_res_norm_sq - 2.0 * est_r_dot_q)).max(0.0),
+        _ => zero_res_dist - est_r_dot_q,
+    }
+}
+
 #[inline(always)]
 pub(super) fn score_single_entry_scalar<const METRIC: u8>(
     params: &super::RabitqLeafScoreParams<'_>,
@@ -50,17 +78,21 @@ pub(super) fn score_single_entry_scalar<const METRIC: u8>(
             p2 += (x & params.q2[w]).count_ones();
             p3 += (x & params.q3[w]).count_ones();
         }
-        let weighted_pop = (p0 + (p1 << 1) + (p2 << 2) + (p3 << 3)) as f32;
-        let sum_x_q = params.vl * (p_x as f32) + params.delta * weighted_pop;
-        let o_bar_dot_q = (2.0 * sum_x_q - params.sum_q) * params.inv_sqrt_padded_dim;
-        let est_r_dot_q = scale * o_bar_dot_q;
-        match METRIC {
-            super::METRIC_L2 => (res_norm_sq + params.q_res_norm_sq - 2.0 * est_r_dot_q).max(0.0),
-            super::METRIC_COSINE => {
-                (0.5 * (res_norm_sq + params.q_res_norm_sq - 2.0 * est_r_dot_q)).max(0.0)
-            }
-            _ => params.zero_res_dist - est_r_dot_q,
-        }
+        finish_rabitq_dist::<METRIC>(
+            p_x,
+            p0,
+            p1,
+            p2,
+            p3,
+            res_norm_sq,
+            scale,
+            params.vl,
+            params.delta,
+            params.sum_q,
+            params.inv_sqrt_padded_dim,
+            params.q_res_norm_sq,
+            params.zero_res_dist,
+        )
     };
     super::LeafCandidate { doc_id, dist }
 }

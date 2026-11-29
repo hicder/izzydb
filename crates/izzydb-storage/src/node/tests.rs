@@ -1,4 +1,5 @@
 use izzydb_core::config::{DistanceMetric, RowId};
+use izzydb_rabitq::RabitqQuantizer;
 
 use super::*;
 
@@ -71,4 +72,35 @@ fn test_packed_leaf_node_insert_remove_roundtrip() {
         vacuum_cursor: 55,
     };
     assert_eq!(AnnMeta::decode(&meta.encode()).unwrap(), meta);
+}
+
+#[test]
+fn test_packed_internal_node_v3_rabitq_roundtrip() {
+    let dim = 8;
+    let quantizer = RabitqQuantizer::new(dim, 42);
+    let words = quantizer.num_words();
+    let c0: Vec<f32> = (0..dim).map(|i| i as f32 * 0.1 + 1.0).collect();
+    let c1: Vec<f32> = (0..dim).map(|i| -(i as f32) * 0.2).collect();
+    let c2: Vec<f32> = (0..dim).map(|i| (i as f32).sin()).collect();
+    let mut node = PackedInternalNode::from_children(
+        1,
+        None,
+        &[(10, 5, &c0), (20, 7, &c1), (30, 9, &c2)],
+        dim,
+        DistanceMetric::L2Squared,
+    );
+    assert!(!node.has_rabitq_codes());
+    let empty_bytes = node.encode(dim, words);
+    assert_eq!(
+        PackedInternalNode::decode(&empty_bytes, dim, words).unwrap(),
+        node
+    );
+
+    let routing_ref = vec![0.25f32; dim];
+    node.rebuild_child_codes(&quantizer, &routing_ref, dim);
+    assert!(node.has_rabitq_codes());
+    assert_eq!(node.child_codes.len(), 8 * words);
+    let bytes = node.encode(dim, words);
+    let decoded = PackedInternalNode::decode(&bytes, dim, words).unwrap();
+    assert_eq!(decoded, node);
 }

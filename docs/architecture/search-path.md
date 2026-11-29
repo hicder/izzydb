@@ -1,6 +1,6 @@
 # Search Path
 
-This document specifies how IzzyDB v3 executes vector search (`Collection::search`), filtered vector search (five-regime planner), BM25/boosted ranking (`query`, `query_bm25`, `order_by`), hybrid RRF search, and faceted search over segmented storage.
+This document specifies how IzzyDB v3 executes vector search (`Collection::search`), filtered vector search (six-regime planner), BM25/boosted ranking (`query`, `query_bm25`, `order_by`), hybrid RRF search, and faceted search over segmented storage.
 
 Implementation sources:
 - Entry points: [`crates/izzydb/src/collection/mod.rs`](../../crates/izzydb/src/collection/mod.rs)
@@ -20,28 +20,29 @@ Unlike v2's per-leaf cluster bitmaps, v3 plans predicates over **`RowSet`** (`BT
    - Broad predicates (or large negations / unselective ranges exceeding `materialize_limit`) produce `FilterPlan::Lazy { residual, seed }`, deferring exact evaluation to zero-copy `RowView::matches_filter` (plus `cf_detached` fallback when detached attributes appear) on surviving ANN candidates.
    - `Empty` short-circuits immediately with zero ANN or vector reads.
 
-### 1a. Leaf-Colocated Scalar Fast Path (Phase 5)
+### 1a. Leaf-Colocated Scalar Fast Path
 
-When the whole filter is a scalar expression over fixed-width inline `Bool`/`Int`/`Uint`/`Float` attributes, `search_filtered_with_trace` bypasses posting materialization:
+When the whole filter is a scalar expression over fixed-width inline `Bool`/`Int`/`Uint`/`Float` attributes, `search_filtered_with_trace` bypasses posting materialization (except when low-cardinality estimates fall under `exact_scan_threshold` or `rabitq_scan_threshold`/`rabitq_scan_max_selectivity`, which materialize an exact `RowSet` for `ExactScan` or `RabitqScan`):
 
 1. `LeafAttrFilter::new` builds a dense predicate over the storage leaf-attribute spec list.
-2. `filter_plan::estimate_filter_with_trace` still populates cardinality/zone trace statistics without loading `cf_attr_postings`.
-3. Estimates at or below `opts.exact_scan_threshold` keep the existing exact-scan behavior (postings + `cf_vectors`). Larger estimates choose `MaskedTraversal` (≤ 50%) or `PostFilter` (> 50%).
-4. `StagedTraversal` can consult `cf_node_summaries` (dense in-RAM cache loaded at open) to prune whole subtrees before centroid distance math or leaf I/O when `SearchOptions::with_summary_pruning(true)` is set; surviving leaves intersect their exact trailing scalar mask with liveness/seed masks before RaBitQ scoring. Leaves that predate the colocated block (schema evolution) are treated as all-null; truncated or otherwise invalid blocks are treated as corruption.
+2. `filter_plan::estimate_filter_with_trace` populates cardinality/zone trace statistics without loading `cf_attr_postings`.
+3. Estimates at or below `opts.exact_scan_threshold` run `ExactScan`; estimates within `opts.rabitq_scan_threshold` and `opts.rabitq_scan_max_selectivity` run `RabitqScan`. Larger estimates choose `MaskedTraversal` (≤ 50%) or `PostFilter` (> 50%).
+4. `StagedTraversal` can consult `cf_node_summaries` (dense in-RAM cache loaded at open) to prune whole subtrees before centroid distance math or leaf I/O when `SearchOptions::with_summary_pruning(true)` is set; surviving leaves intersect their exact trailing scalar mask via vectorized AVX-512 bitmask evaluation (`LeafAttrFilter::and_mask`) with liveness/seed masks before RaBitQ scoring. Leaves that predate the colocated block (schema evolution) are treated as all-null; truncated or otherwise invalid blocks are treated as corruption.
 
 ---
 
-## 2. Five Filtered Vector Search Regimes (`FilteredSearchRegime`)
+## 2. Six Filtered Vector Search Regimes (`FilteredSearchRegime`)
 
-`search::search_filtered_with_trace` selects one of five regimes based on the vector index (`has_vectors`), `FilterPlan`, and `SearchOptions`:
+`search::search_filtered_with_trace` selects one of six regimes based on the vector index (`has_vectors`), `FilterPlan`, and `SearchOptions`:
 
 | Regime | Trigger | Execution |
 |---|---|---|
-| 1. `Unfiltered` | `filter = None` or `FilterPlan::All` | Top-down beam traversal over `internal_cache` (`opts.beam_width`), batched `cf_leaf_entries` RaBitQ scoring + `Liveness` mask, optional exact rerank from `cf_vectors`, `RowResolver::resolve_all` (`cf_row_doc_ids`) |
+| 1. `Unfiltered` | `filter = None` or `FilterPlan::All` | Top-down beam traversal over `internal_cache` (`opts.beam_width`) using v3 RaBitQ child routing (`routing_probe_expand × beam_width` exact centroid rescore), fused AVX-512 query bit packing, batched `cf_leaf_entries` RaBitQ scoring + `Liveness` mask, optional exact rerank from `cf_vector_chunks`/`cf_vectors`, `RowResolver::resolve_all` (`cf_row_doc_ids`) |
 | 2. `Empty` | `FilterPlan::Empty` or 0 matching rows | Immediate empty `Vec::new()` (0 I/O) |
-| 3. `ExactScan` | `FilterPlan::Materialized(rs)` with $\le$ `opts.exact_scan_threshold` (default `4,096`) vector rows | Skips the ANN tree completely: batch-fetches exact `[f32; dim]` vectors from `cf_vectors` in `RowId` order, computes exact `search_distance_bytes`, guarantees **100% exact recall** |
-| 4. `MaskedTraversal` | `FilterPlan::Materialized(rs)` with $> \text{exact\_scan\_threshold}$ rows | Staged best-first traversal (`StagedTraversal`): beam descent retains unexpanded sibling internal nodes, a bounded `BoundedLeafQueue` keeps only the nearest leaves, and fallback interleaves internal expansion with leaf pops when an internal node's *predicted leaf distance* beats the next leaf. The prediction is the centroid distance plus `SearchOptions::descent_gap_scale` × the per-level mean of `min(child dist) − parent dist` observed so far in the query (`DescentGaps`); without it, averaged parent centroids look closer than every leaf and nearly every reachable internal node is expanded. Each probed leaf tests its physical `row_ids` against `rs` through a dense `FastRowSetLookup` (plus `SegmentTableSnapshot` forwarding), scoring matching live slots via `score_leaf_rabitq_masked`, up to `max_expanded_leaves`, then exact rerank |
-| 5. `PostFilter` | `FilterPlan::Lazy { residual, seed }` or materialized `> 50%` selectivity | Same staged traversal checking optional `seed` `RowSet`, then verifying `residual` via cached `PostingMembership` (broad inline equality), or distance-ordered chunks with cutoff pruning using compiled `ColumnFilter` (`cf_columns`) and/or `cf_rows` (`RowView`) / `cf_detached` |
+| 3. `ExactScan` | `FilterPlan::Materialized(rs)` with $\le$ `opts.exact_scan_threshold` (default `4,096`) vector rows | Skips the ANN tree completely: batch-fetches exact `[f32; dim]` vectors from `cf_vector_chunks` (sealed) / `cf_vectors` (open) in `RowId` order, computes exact `search_distance_bytes`, guarantees **100% exact recall** |
+| 4. `RabitqScan` | `FilterPlan::Materialized(rs)` with `exact_scan_threshold < candidates <= rabitq_scan_threshold` (default `200,000`) and selectivity $\le$ `rabitq_scan_max_selectivity` (default `0.015`) | Skips ANN graph traversal: ensures sealed segment slabs are loaded in `RabitqCodeCache` (`cf_rabitq_codes`, 1 GiB default budget), scans matching rows across segments in parallel (`rayon`) with AVX-512 VNNI 4-bit RaBitQ scoring, and exactly reranks top candidates via `cf_vector_chunks` / `cf_vectors` |
+| 5. `MaskedTraversal` | `FilterPlan::Materialized(rs)` exceeding `RabitqScan` thresholds (up to 50% selectivity) | Staged best-first traversal (`StagedTraversal`) with v3 RaBitQ internal routing (`routing_probe_expand`): beam descent retains unexpanded sibling internal nodes, a contiguous min-max heap `BoundedLeafQueue` keeps only the nearest leaves, and fallback interleaves internal expansion with leaf pops using `descent_gap_scale`. Probed leaves intersect `FastRowSetLookup` (and `LeafAttrFilter::and_mask` when present) before `score_leaf_rabitq_masked`, then exact rerank via `cf_vector_chunks` / `cf_vectors` |
+| 6. `PostFilter` | `FilterPlan::Lazy { residual, seed }` or materialized `> 50%` selectivity | Same staged traversal checking optional `seed` `RowSet` / `LeafAttrFilter::and_mask`, then verifying `residual` via cached `PostingMembership` (broad inline equality), or distance-ordered chunks with cutoff pruning using compiled `ColumnFilter` (`cf_columns`) and/or `cf_rows` (`RowView`) / `cf_detached` |
 
 *(Collections created with `CollectionConfig::without_vectors()` reject `Collection::search` with `TreeError::InvalidConfig` and serve FTS, `filter`, `order_by`, and `facet` queries directly over `SegmentStore`.)*
 

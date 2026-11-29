@@ -11,22 +11,27 @@ use izzydb::codec::{
     RowView, SEG_FLAG_HAS_COLUMNS, SEG_FLAG_HAS_VECTORS, SegPosting, SegmentMeta, SegmentState,
     TAG_BOOL, TAG_PRESENT, ZoneEntry, column_key, decode_row_entries, detached_count_suffix,
     detached_key, detached_posting_key, doc_id_block_key, encode_doc_id_block,
-    extract_index_keys_for_attr, extract_index_keys_from_entries, make_posting_key, row_key,
+    extract_index_keys_for_attr, extract_index_keys_from_entries, make_posting_key,
+    rabitq_chunk_key, row_key, vector_chunk_key,
 };
 use izzydb::config::{
-    AttrId, ColumnGen, DocId, LocalId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentConfig, SegmentId,
+    AttrId, ColumnGen, DocId, LocalId, RABITQ_CHUNK_SIZE, ROW_BLOCK_SIZE, RowBlock, RowId,
+    SegmentConfig, SegmentId, VECTOR_CHUNK_SIZE,
 };
 use izzydb::error::Result;
 use izzydb::fts::{AttrFtsStats, DocLenBlock, FtsAnalyzer, ReusableBuffer, TermRecord};
+use izzydb::node::decode_f32_into;
+use izzydb::rabitq::{EncodeScratch, RabitqQuantizer};
 use izzydb::schema::{
     AttributeType, AttributeValue, CollectionSchema, ColumnStorage, FullTextSearchConfig,
     SchemaEntry,
 };
 use izzydb::storage::{
     CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_DETACHED, CF_DETACHED_POSTINGS, CF_FTS_POSITIONS,
-    CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTORS, cf_options_for,
-    default_sst_block_cache, doc_key,
+    CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS,
+    CF_VECTOR_CHUNKS, cf_options_for, default_sst_block_cache, doc_key,
 };
+use izzydb_storage::{RabitqChunkBuilder, VectorChunkBuilder};
 use izzydb_storage::column::ColumnBlockBuilder;
 
 use crate::common::parquet_reader::{MappedFile, StagedData, decode_staged_doc, read_doc_id_at};
@@ -47,6 +52,7 @@ pub fn emit_segment_range_ssts(
     num_segs: u32,
     has_vectors: bool,
     dim: usize,
+    rabitq_ctx: Option<(&RabitqQuantizer, &[f32])>,
     detached_gens: &HashMap<AttrId, ColumnGen>,
     existing_fts_terms: &HashMap<(AttrId, String), TermRecord>,
     fts_next_term_id_init: u32,
@@ -229,7 +235,8 @@ pub fn emit_segment_range_ssts(
         None
     };
     let rows_opts = cf_options_for(CF_ROWS, &block_cache)?;
-    let vecs_opts = cf_options_for(CF_VECTORS, &block_cache)?;
+    let vec_chunks_opts = cf_options_for(CF_VECTOR_CHUNKS, &block_cache)?;
+    let rabitq_chunks_opts = cf_options_for(CF_RABITQ_CODES, &block_cache)?;
     let doc_ids_opts = cf_options_for(CF_ROW_DOC_IDS, &block_cache)?;
     let cols_opts = cf_options_for(CF_COLUMNS, &block_cache)?;
     let bsi_opts = cf_options_for(CF_BSI, &block_cache)?;
@@ -253,13 +260,24 @@ pub fn emit_segment_range_ssts(
                     target_sst_bytes,
                     format!("{CF_ROWS}/part-{w_idx:02}"),
                 );
-                let mut vecs_sink = if has_vectors {
+                let mut vec_chunks_sink = if has_vectors {
                     Some(SstSink::new(
                         bundle_dir.to_path_buf(),
-                        CF_VECTORS,
-                        &vecs_opts,
+                        CF_VECTOR_CHUNKS,
+                        &vec_chunks_opts,
                         target_sst_bytes,
-                        format!("{CF_VECTORS}/part-{w_idx:02}"),
+                        format!("{CF_VECTOR_CHUNKS}/part-{w_idx:02}"),
+                    ))
+                } else {
+                    None
+                };
+                let mut rabitq_chunks_sink = if rabitq_ctx.is_some() {
+                    Some(SstSink::new(
+                        bundle_dir.to_path_buf(),
+                        CF_RABITQ_CODES,
+                        &rabitq_chunks_opts,
+                        target_sst_bytes,
+                        format!("{CF_RABITQ_CODES}/part-{w_idx:02}"),
                     ))
                 } else {
                     None
@@ -362,6 +380,14 @@ pub fn emit_segment_range_ssts(
                     let mut bsi_chunk = u32::MAX;
                     let mut bsi_builders: Vec<BsiChunkBuilder> = Vec::new();
                     let mut bsi_planes: BTreeMap<(AttrId, u32, u8), Vec<u8>> = BTreeMap::new();
+                    let mut cur_vchunk = 0u32;
+                    let mut vec_chunk_builder = VectorChunkBuilder::new(dim);
+                    let rabitq_words = rabitq_ctx.map_or(0, |(q, _)| q.num_words());
+                    let mut cur_rchunk = 0u32;
+                    let mut rabitq_chunk_builder = RabitqChunkBuilder::new(rabitq_words);
+                    let mut rabitq_scratch = EncodeScratch::default();
+                    let mut rabitq_nibbles = vec![0u8; rabitq_ctx.map_or(0, |(q, _)| q.padded_dim() / 2)];
+                    let mut rabitq_vec_buf = vec![0.0f32; dim];
 
                     let flush_block =
                         |blk: u32,
@@ -466,9 +492,36 @@ pub fn emit_segment_range_ssts(
                             decode_staged_doc(staged_bytes, staged.has_detached_staging)?;
                         rows_sink.put(&row_key(row_id), inline_bytes)?;
 
-                        if let Some(ref mut sink) = vecs_sink {
+                        if let Some(ref mut sink) = vec_chunks_sink {
+                            let vchunk = local / (VECTOR_CHUNK_SIZE as u32);
+                            if vchunk != cur_vchunk {
+                                if let Some(blob) = vec_chunk_builder.finish() {
+                                    sink.put(&vector_chunk_key(seg, cur_vchunk), &blob)?;
+                                }
+                                cur_vchunk = vchunk;
+                            }
                             let off = (staged_row as usize) * vec_byte_len;
-                            sink.put(&row_key(row_id), &vectors_mmap[off..off + vec_byte_len])?;
+                            let vbytes = &vectors_mmap[off..off + vec_byte_len];
+                            vec_chunk_builder.push_present_bytes(vbytes);
+                            if let (Some(rsink), Some((quantizer, ref_vec))) =
+                                (rabitq_chunks_sink.as_mut(), rabitq_ctx)
+                            {
+                                let rchunk = local / (RABITQ_CHUNK_SIZE as u32);
+                                if rchunk != cur_rchunk {
+                                    if let Some(blob) = rabitq_chunk_builder.finish() {
+                                        rsink.put(&rabitq_chunk_key(seg, cur_rchunk), &blob)?;
+                                    }
+                                    cur_rchunk = rchunk;
+                                }
+                                decode_f32_into(vbytes, &mut rabitq_vec_buf)?;
+                                let (rn, vl, delta) = quantizer.encode_4bit_into(
+                                    &rabitq_vec_buf,
+                                    ref_vec,
+                                    &mut rabitq_scratch,
+                                    &mut rabitq_nibbles,
+                                );
+                                rabitq_chunk_builder.push_present(rn, vl, delta, &rabitq_nibbles);
+                            }
                         }
 
                         let view = RowView::parse(inline_bytes)?;
@@ -585,6 +638,17 @@ pub fn emit_segment_range_ssts(
                         }
                     }
 
+                    if let Some(ref mut sink) = vec_chunks_sink
+                        && let Some(blob) = vec_chunk_builder.finish()
+                    {
+                        sink.put(&vector_chunk_key(seg, cur_vchunk), &blob)?;
+                    }
+                    if let Some(ref mut sink) = rabitq_chunks_sink
+                        && let Some(blob) = rabitq_chunk_builder.finish()
+                    {
+                        sink.put(&rabitq_chunk_key(seg, cur_rchunk), &blob)?;
+                    }
+
                     flush_block(
                         cur_blk,
                         blk_row_count,
@@ -694,8 +758,11 @@ pub fn emit_segment_range_ssts(
                     shard.finish()?;
                 }
                 accum.rows_ssts = rows_sink.finish()?;
-                if let Some(sink) = vecs_sink {
-                    accum.vecs_ssts = sink.finish()?;
+                if let Some(sink) = vec_chunks_sink {
+                    accum.vec_chunks_ssts = sink.finish()?;
+                }
+                if let Some(sink) = rabitq_chunks_sink {
+                    accum.rabitq_chunks_ssts = sink.finish()?;
                 }
                 accum.doc_ids_ssts = doc_ids_sink.finish()?;
                 if let Some(sink) = cols_sink {
@@ -722,11 +789,17 @@ pub fn emit_segment_range_ssts(
                 .or_default()
                 .extend(w.rows_ssts);
         }
-        if !w.vecs_ssts.is_empty() {
+        if !w.vec_chunks_ssts.is_empty() {
             cf_files
-                .entry(CF_VECTORS.to_owned())
+                .entry(CF_VECTOR_CHUNKS.to_owned())
                 .or_default()
-                .extend(w.vecs_ssts);
+                .extend(w.vec_chunks_ssts);
+        }
+        if !w.rabitq_chunks_ssts.is_empty() {
+            cf_files
+                .entry(CF_RABITQ_CODES.to_owned())
+                .or_default()
+                .extend(w.rabitq_chunks_ssts);
         }
         if !w.doc_ids_ssts.is_empty() {
             cf_files

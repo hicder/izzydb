@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use roaring::RoaringBitmap;
 
 use izzydb_core::config::{
-    AttrId, ColumnGen, DocId, LocalId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentId, SkipChunk,
-    TermId,
+    AttrId, ColumnGen, DistanceMetric, DocId, LocalId, RABITQ_CHUNK_SIZE, ROW_BLOCK_SIZE, RowBlock,
+    RowId, SegmentId, SkipChunk, TermId, VECTOR_CHUNK_SIZE,
 };
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::rowset::Liveness;
@@ -17,6 +17,7 @@ use izzydb_fts::{
     DocLenBlock, FtsAnalyzer, FtsChunk, INLINE_TERM_MAX_DF, PackedPositionBlock,
     PackedPostingBlock, PostingBlockHeader, ReusableBuffer, TermRecord,
 };
+use izzydb_rabitq::EncodeScratch;
 use izzydb_storage::codec::{
     RowView, SEG_FLAG_HAS_COLUMNS, SEG_FLAG_HAS_VECTORS, SegPosting, SegmentMeta, SegmentState,
     TAG_FLOAT, TAG_INT, TAG_STRING, TAG_UINT, ZoneEntry, decode_row_entries, detached_key,
@@ -25,7 +26,10 @@ use izzydb_storage::codec::{
 };
 use izzydb_storage::column::ColumnBlockBuilder;
 use izzydb_storage::bsi::{BSI_CHUNK_ROWS, BsiChunkBuilder, ordered_value};
-use izzydb_storage::{ColumnBlockView, SegmentTableSnapshot, TxContext};
+use izzydb_storage::node::decode_f32_into;
+use izzydb_storage::{
+    ColumnBlockView, RabitqChunkBuilder, SegmentTableSnapshot, TxContext, VectorChunkBuilder,
+};
 
 use crate::collection::Collection;
 use crate::columns::columnar_inline_attrs;
@@ -375,6 +379,29 @@ where
 
     let mut stage_batch = coll.storage.new_batch();
     let mut pending_batch_rows = 0usize;
+    let dim = coll.storage.dim();
+    let mut cur_vec_chunk: u32 = 0;
+    let mut vec_chunk_builder = VectorChunkBuilder::new(dim);
+    let rabitq_ref: Option<Vec<f32>> = if dim > 0 {
+        coll.ann.as_ref().map(|ann| {
+            if ann.config.metric == DistanceMetric::DotProduct {
+                vec![0.0f32; dim]
+            } else {
+                coll.storage
+                    .routing_ref()
+                    .map(|r| r.as_ref().clone())
+                    .unwrap_or_else(|| vec![0.0f32; dim])
+            }
+        })
+    } else {
+        None
+    };
+    let rabitq_words = coll.ann.as_ref().map_or(0, |a| a.quantizer.num_words());
+    let mut cur_rabitq_chunk: u32 = 0;
+    let mut rabitq_chunk_builder = RabitqChunkBuilder::new(rabitq_words);
+    let mut rabitq_scratch = EncodeScratch::default();
+    let mut rabitq_nibbles = vec![0u8; coll.ann.as_ref().map_or(0, |a| a.quantizer.padded_dim() / 2)];
+    let mut rabitq_vec_buf = vec![0.0f32; dim];
 
     let flush_current_block = |blk: u32,
                                row_count_in_blk: usize,
@@ -451,15 +478,16 @@ where
         if !vec_src_rows.is_empty() {
             has_any_vector = true;
             let vrows: Vec<RowId> = vec_src_rows.iter().map(|&(_, r)| r).collect();
-            let vslices = coll.storage.multi_get_vectors_pinned(&vrows)?;
-            for ((idx, row), opt_slice) in vec_src_rows.into_iter().zip(vslices) {
+            coll.storage.visit_vectors_pinned(&vrows, |i, opt_slice| {
+                let (idx, row) = vec_src_rows[i];
                 let s = opt_slice.ok_or_else(|| {
                     TreeError::InvariantViolation(format!(
-                        "row {row:?} has_vector=1 missing in cf_vectors during compaction"
+                        "row {row:?} has_vector=1 missing in vector storage during compaction"
                     ))
                 })?;
                 vec_bytes_by_idx[idx] = Some(s.to_vec());
-            }
+                Ok(())
+            })?;
         }
 
         for (idx, ((&src_row, doc_id), raw_bytes)) in src_live_rows
@@ -494,9 +522,41 @@ where
             id_map_updates.push((doc_id, dst_row));
             stage_batch.put_row_bytes(dst_row, raw_bytes);
             bytes_copied += raw_bytes.len() as u64;
-            if let Some(ref vbytes) = vec_bytes_by_idx[idx] {
-                stage_batch.put_vector_bytes(dst_row, vbytes);
-                bytes_copied += vbytes.len() as u64;
+            if dim > 0 {
+                let vchunk = dst_local / (VECTOR_CHUNK_SIZE as u32);
+                if vchunk != cur_vec_chunk {
+                    if let Some(blob) = vec_chunk_builder.finish() {
+                        stage_batch.put_vector_chunk(target_seg, cur_vec_chunk, &blob);
+                        bytes_copied += blob.len() as u64;
+                    }
+                    cur_vec_chunk = vchunk;
+                }
+                let rchunk = dst_local / (RABITQ_CHUNK_SIZE as u32);
+                if rchunk != cur_rabitq_chunk {
+                    if let Some(blob) = rabitq_chunk_builder.finish() {
+                        stage_batch.put_rabitq_chunk(target_seg, cur_rabitq_chunk, &blob);
+                        bytes_copied += blob.len() as u64;
+                    }
+                    cur_rabitq_chunk = rchunk;
+                }
+                if let Some(ref vbytes) = vec_bytes_by_idx[idx] {
+                    vec_chunk_builder.push_present_bytes(vbytes);
+                    if let (Some(ann), Some(ref_vec)) = (&coll.ann, &rabitq_ref) {
+                        decode_f32_into(vbytes, &mut rabitq_vec_buf)?;
+                        let (rn, vl, delta) = ann.quantizer.encode_4bit_into(
+                            &rabitq_vec_buf,
+                            ref_vec,
+                            &mut rabitq_scratch,
+                            &mut rabitq_nibbles,
+                        );
+                        rabitq_chunk_builder.push_present(rn, vl, delta, &rabitq_nibbles);
+                    }
+                } else {
+                    vec_chunk_builder.push_absent();
+                    if rabitq_words > 0 {
+                        rabitq_chunk_builder.push_absent();
+                    }
+                }
             }
 
             let view = RowView::parse(raw_bytes)?;
@@ -645,6 +705,18 @@ where
         &mut fts_dl_written,
         &mut stage_batch,
     );
+    if dim > 0
+        && let Some(blob) = vec_chunk_builder.finish()
+    {
+        stage_batch.put_vector_chunk(target_seg, cur_vec_chunk, &blob);
+        bytes_copied += blob.len() as u64;
+    }
+    if dim > 0
+        && let Some(blob) = rabitq_chunk_builder.finish()
+    {
+        stage_batch.put_rabitq_chunk(target_seg, cur_rabitq_chunk, &blob);
+        bytes_copied += blob.len() as u64;
+    }
     for (ak, bm) in inline_postings {
         stage_batch.put_attr_posting(&make_posting_key(&ak, target_seg), &SegPosting::from_bitmap(bm).encode()?);
     }

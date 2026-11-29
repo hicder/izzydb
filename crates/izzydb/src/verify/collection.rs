@@ -3,16 +3,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use roaring::RoaringBitmap;
 use izzydb_core::config::{
-    AttrId, DocId, NodeId, RowId, SegmentId,
+    AttrId, DocId, NodeId, RABITQ_CHUNK_SIZE, RowId, SegmentId, VECTOR_CHUNK_SIZE,
 };
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{CollectionConfig, CollectionSchema};
 use izzydb_storage::codec::{
-    Manifest, SEG_DELETES_TAG, SEG_META_TAG, SegmentMeta, SegmentState, ZoneEntry, decode_doc_id_block, decode_doc_id_block_key, decode_row_key, RowView,
+    Manifest, RowView, SEG_DELETES_TAG, SEG_META_TAG, SegmentMeta, SegmentState, ZoneEntry,
+    decode_doc_id_block, decode_doc_id_block_key, decode_rabitq_chunk_key, decode_row_key,
+    decode_vector_chunk_key,
 };
-use izzydb_storage::node::{AnnMeta, PackedInternalNode};
+use izzydb_storage::node::{AnnMeta, PackedInternalNode, decode_f32_slice};
 use izzydb_storage::{
-    CF_ROW_DOC_IDS, CF_ROWS, CF_VECTORS, Storage,
+    CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS, RabitqChunkView,
+    Storage, VectorChunkView,
 };
 use crate::tree::verify_tree_invariants;
 use crate::{CollectionStats, TreeStats};
@@ -225,6 +228,18 @@ pub fn verify_collection_invariants(
                     "unexpected {vec_keys} keys in cf_vectors for vectorless collection"
                 )));
             }
+            let chunk_keys = storage.count_keys_in_cf(Some(CF_VECTOR_CHUNKS), |_| true)?;
+            if chunk_keys != 0 {
+                return Err(TreeError::InvariantViolation(format!(
+                    "unexpected {chunk_keys} keys in cf_vector_chunks for vectorless collection"
+                )));
+            }
+            let rabitq_keys = storage.count_keys_in_cf(Some(CF_RABITQ_CODES), |_| true)?;
+            if rabitq_keys != 0 {
+                return Err(TreeError::InvariantViolation(format!(
+                    "unexpected {rabitq_keys} keys in cf_rabitq_codes for vectorless collection"
+                )));
+            }
             None
         }
     };
@@ -336,18 +351,198 @@ pub fn verify_collection_invariants(
         }
     }
 
-    let vectors_map: HashMap<RowId, Vec<f32>> = if config.vector.is_some() {
-        storage.all_vectors()?.into_iter().collect()
-    } else {
-        HashMap::new()
-    };
-    for (&row, (_, raw_bytes)) in &live_rows {
-        let view = RowView::parse(raw_bytes)?;
-        if view.has_vector() != vectors_map.contains_key(&row) {
-            return Err(TreeError::InvariantViolation(format!(
-                "live row {row:?} RowView.has_vector={} != cf_vectors presence",
-                view.has_vector()
-            )));
+    if let Some(ref vcfg) = config.vector {
+        let dim = vcfg.dim;
+        let mut open_vectors: HashMap<RowId, Vec<f32>> = HashMap::new();
+        storage.visit_cf_raw(CF_VECTORS, |k, v| {
+            let row = decode_row_key(k)?;
+            let seg = row.seg();
+            if dropped.contains(seg) {
+                return Ok(());
+            }
+            let Some(entry) = seg_snap.segments.get(&seg) else {
+                return Err(TreeError::InvariantViolation(format!(
+                    "cf_vectors key {row:?} belongs to unknown non-dropped segment"
+                )));
+            };
+            if matches!(
+                entry.meta.state,
+                SegmentState::Sealed | SegmentState::Building
+            ) {
+                return Err(TreeError::InvariantViolation(format!(
+                    "sealed/building segment {seg} has per-row key {row:?} in cf_vectors"
+                )));
+            }
+            if entry.is_visible() {
+                open_vectors.insert(row, decode_f32_slice(v, dim)?);
+            }
+            Ok(())
+        })?;
+
+        let mut chunk_vectors: HashMap<RowId, Vec<f32>> = HashMap::new();
+        storage.visit_cf_raw(CF_VECTOR_CHUNKS, |k, v| {
+            let (seg, chunk_idx) = decode_vector_chunk_key(k)?;
+            if dropped.contains(seg) {
+                return Ok(());
+            }
+            let Some(entry) = seg_snap.segments.get(&seg) else {
+                return Err(TreeError::InvariantViolation(format!(
+                    "cf_vector_chunks ({seg}, {chunk_idx}) belongs to unknown non-dropped segment"
+                )));
+            };
+            if entry.meta.state == SegmentState::Open {
+                return Err(TreeError::InvariantViolation(format!(
+                    "open segment {seg} has chunk ({seg}, {chunk_idx}) in cf_vector_chunks"
+                )));
+            }
+            if entry.is_visible() {
+                let base_local = chunk_idx.saturating_mul(VECTOR_CHUNK_SIZE as u32);
+                if base_local >= entry.meta.row_count {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "cf_vector_chunks ({seg}, {chunk_idx}) starts past row_count {}",
+                        entry.meta.row_count
+                    )));
+                }
+                let expected_len = (entry.meta.row_count - base_local)
+                    .min(VECTOR_CHUNK_SIZE as u32) as usize;
+                let view = VectorChunkView::parse(v, dim)?;
+                if view.chunk_len() != expected_len {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "cf_vector_chunks ({seg}, {chunk_idx}) len {} != expected {expected_len}",
+                        view.chunk_len()
+                    )));
+                }
+                let mut mask = view.mask();
+                while mask != 0 {
+                    let slot = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let row = RowId::new(seg, base_local + slot as u32);
+                    let vbytes = view.vector_bytes(slot).expect("bit set in mask");
+                    if chunk_vectors
+                        .insert(row, decode_f32_slice(vbytes, dim)?)
+                        .is_some()
+                    {
+                        return Err(TreeError::InvariantViolation(format!(
+                            "duplicate vector {row:?} in cf_vector_chunks"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        for (&row, (_, raw_bytes)) in &live_rows {
+            let view = RowView::parse(raw_bytes)?;
+            let seg_entry = seg_snap.segments.get(&row.seg()).ok_or_else(|| {
+                TreeError::InvariantViolation(format!("live row {row:?} missing segment"))
+            })?;
+            let in_open = open_vectors.contains_key(&row);
+            let in_chunk = chunk_vectors.contains_key(&row);
+            if in_open && in_chunk {
+                return Err(TreeError::InvariantViolation(format!(
+                    "live row {row:?} present in both cf_vectors and cf_vector_chunks"
+                )));
+            }
+            match seg_entry.meta.state {
+                SegmentState::Open => {
+                    if in_chunk {
+                        return Err(TreeError::InvariantViolation(format!(
+                            "open live row {row:?} unexpectedly present in cf_vector_chunks"
+                        )));
+                    }
+                    if view.has_vector() != in_open {
+                        return Err(TreeError::InvariantViolation(format!(
+                            "open live row {row:?} RowView.has_vector={} != cf_vectors presence",
+                            view.has_vector()
+                        )));
+                    }
+                }
+                SegmentState::Sealed => {
+                    if in_open {
+                        return Err(TreeError::InvariantViolation(format!(
+                            "sealed live row {row:?} unexpectedly present in cf_vectors"
+                        )));
+                    }
+                    if view.has_vector() != in_chunk {
+                        return Err(TreeError::InvariantViolation(format!(
+                            "sealed live row {row:?} RowView.has_vector={} != cf_vector_chunks presence",
+                            view.has_vector()
+                        )));
+                    }
+                }
+                other => {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "live row {row:?} in non-visible segment state {other:?}"
+                    )));
+                }
+            }
+        }
+
+        let rabitq_words = dim.next_power_of_two().max(64) / 64;
+        let mut rabitq_present: HashSet<RowId> = HashSet::new();
+        storage.visit_cf_raw(CF_RABITQ_CODES, |k, v| {
+            let (seg, chunk_idx) = decode_rabitq_chunk_key(k)?;
+            if dropped.contains(seg) {
+                return Ok(());
+            }
+            let Some(entry) = seg_snap.segments.get(&seg) else {
+                return Err(TreeError::InvariantViolation(format!(
+                    "cf_rabitq_codes ({seg}, {chunk_idx}) belongs to unknown non-dropped segment"
+                )));
+            };
+            if entry.meta.state == SegmentState::Open {
+                return Err(TreeError::InvariantViolation(format!(
+                    "open segment {seg} has chunk ({seg}, {chunk_idx}) in cf_rabitq_codes"
+                )));
+            }
+            if entry.is_visible() {
+                let base_local = chunk_idx.saturating_mul(RABITQ_CHUNK_SIZE as u32);
+                if base_local >= entry.meta.row_count {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "cf_rabitq_codes ({seg}, {chunk_idx}) starts past row_count {}",
+                        entry.meta.row_count
+                    )));
+                }
+                let expected_len = (entry.meta.row_count - base_local)
+                    .min(RABITQ_CHUNK_SIZE as u32) as usize;
+                let view = RabitqChunkView::parse(v, rabitq_words)?;
+                if view.chunk_len() != expected_len {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "cf_rabitq_codes ({seg}, {chunk_idx}) len {} != expected {expected_len}",
+                        view.chunk_len()
+                    )));
+                }
+                for slot in 0..expected_len {
+                    if view.is_present(slot) {
+                        let row = RowId::new(seg, base_local + slot as u32);
+                        if !rabitq_present.insert(row) {
+                            return Err(TreeError::InvariantViolation(format!(
+                                "duplicate slot {row:?} in cf_rabitq_codes"
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        for (&row, (_, raw_bytes)) in &live_rows {
+            let view = RowView::parse(raw_bytes)?;
+            let seg_entry = &seg_snap.segments[&row.seg()];
+            let in_rabitq = rabitq_present.contains(&row);
+            match seg_entry.meta.state {
+                SegmentState::Open if in_rabitq => {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "open live row {row:?} unexpectedly present in cf_rabitq_codes"
+                    )));
+                }
+                SegmentState::Sealed if view.has_vector() != in_rabitq => {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "sealed live row {row:?} RowView.has_vector={} != cf_rabitq_codes presence",
+                        view.has_vector()
+                    )));
+                }
+                _ => {}
+            }
         }
     }
 

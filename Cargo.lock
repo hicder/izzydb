@@ -709,6 +709,7 @@ dependencies = [
  "izzydb-rabitq",
  "izzydb-storage",
  "rand",
+ "rayon",
  "roaring",
  "tempfile",
 ]

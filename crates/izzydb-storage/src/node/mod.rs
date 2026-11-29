@@ -21,4 +21,4 @@ const LEAF_HEADER_LEN: usize = 24;
 pub const LEAF_FORMAT_VERSION: u8 = 3;
 
 /// On-disk version of [`PackedInternalNode`](crate::node::PackedInternalNode).
-pub const INTERNAL_FORMAT_VERSION: u8 = 2;
+pub const INTERNAL_FORMAT_VERSION: u8 = 3;

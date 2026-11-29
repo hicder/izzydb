@@ -178,6 +178,8 @@ pub(super) fn bulk_append_checked(
     let rebuild_ann = has_vectors
         && (existing_live_vecs == 0 || (n_docs as f64) > 0.30 * (existing_live_vecs as f64));
     let mut rebuilt_ann_payload = None;
+    let mut seg_rabitq_ctx: Option<(RabitqQuantizer, Vec<f32>)> = None;
+    let mut init_routing_ref: Option<Vec<f32>> = None;
     if rebuild_ann {
         let vcfg = config.collection.vector.as_ref().unwrap();
         let dim = vcfg.dim;
@@ -203,17 +205,17 @@ pub(super) fn bulk_append_checked(
             }
         }
         for chunk in existing_rows.chunks(4096) {
-            let pinned = col.storage().multi_get_vectors_pinned(chunk)?;
-            for (&row_id, opt_slice) in chunk.iter().zip(pinned) {
+            col.storage().visit_vectors_pinned(chunk, |i, opt_slice| {
                 if let Some(slice) = opt_slice {
-                    combined_writer.write_all(&slice).map_err(map_io)?;
+                    combined_writer.write_all(slice).map_err(map_io)?;
                     rebuild_entries.push(VecEntry {
-                        row_id,
+                        row_id: chunk[i],
                         vec_idx: next_vec_idx,
                     });
                     next_vec_idx += 1;
                 }
-            }
+                Ok(())
+            })?;
         }
 
         // Append newly staged vectors.
@@ -234,18 +236,39 @@ pub(super) fn bulk_append_checked(
         drop(combined_writer);
 
         let combined_mmap = MappedFile::open(&combined_vec_path)?;
-        let new_seed = rand::random::<u64>();
-        let quantizer = RabitqQuantizer::new(dim, new_seed);
-        let built = build_tree_and_assign(
+        let existing_seed = if existing_live_vecs > 0 {
+            col.ann_meta().map(|m| m.rabitq_seed)
+        } else {
+            None
+        };
+        let tree_seed = existing_seed.unwrap_or_else(rand::random::<u64>);
+        let quantizer = RabitqQuantizer::new(dim, tree_seed);
+        let mut built = build_tree_and_assign(
             &rebuild_entries,
             combined_mmap.as_bytes(),
             vcfg,
             config.fill_factor,
             config.train_sample,
             config.memory_budget_bytes,
-            new_seed,
+            tree_seed,
             &pool,
         )?;
+        if vcfg.metric != izzydb::config::DistanceMetric::DotProduct
+            && let Some(existing_ref) = col.storage().routing_ref()
+        {
+            let ref_vec = existing_ref.as_ref().clone();
+            built.routing_ref = Some(ref_vec.clone());
+            pool.install(|| {
+                built.internal_nodes.par_iter_mut().for_each(|(_, node)| {
+                    node.rebuild_child_codes(&quantizer, &ref_vec, dim);
+                });
+            });
+        }
+        let seg_ref = built
+            .routing_ref
+            .clone()
+            .unwrap_or_else(|| vec![0.0f32; dim]);
+        seg_rabitq_ctx = Some((quantizer.clone(), seg_ref));
         let cbytes = combined_mmap.as_bytes();
         let packed_leaves: Vec<(NodeId, PackedLeafNode)> = pool.install(|| {
             built
@@ -272,7 +295,39 @@ pub(super) fn bulk_append_checked(
                 })
                 .collect()
         });
-        rebuilt_ann_payload = Some((built.meta, built.internal_nodes, packed_leaves));
+        rebuilt_ann_payload = Some((built.meta, built.routing_ref, built.internal_nodes, packed_leaves));
+    } else if has_vectors {
+        let vcfg = config.collection.vector.as_ref().unwrap();
+        let dim = vcfg.dim;
+        let ann_meta = col.ann_meta().ok_or_else(|| {
+            TreeError::CorruptedData("append missing AnnMeta for vector collection".into())
+        })?;
+        let quantizer = RabitqQuantizer::new(dim, ann_meta.rabitq_seed);
+        let ref_vec = if vcfg.metric == izzydb::config::DistanceMetric::DotProduct {
+            vec![0.0f32; dim]
+        } else if let Some(existing_ref) = col.storage().routing_ref() {
+            existing_ref.as_ref().clone()
+        } else {
+            let vbytes = vectors_mmap.as_bytes();
+            let mut mean = vec![0.0f64; dim];
+            let mut count = 0u64;
+            for &(_, _, staged_row) in &new_doc_mappings {
+                let v = read_vector_at(vbytes, staged_row, dim);
+                for (acc, &val) in mean.iter_mut().zip(v.iter()) {
+                    *acc += val as f64;
+                }
+                count += 1;
+            }
+            let mean_f32: Vec<f32> = if count > 0 {
+                let inv = 1.0 / (count as f64);
+                mean.into_iter().map(|s| (s * inv) as f32).collect()
+            } else {
+                vec![0.0f32; dim]
+            };
+            init_routing_ref = Some(mean_f32.clone());
+            mean_f32
+        };
+        seg_rabitq_ctx = Some((quantizer, ref_vec));
     }
 
     // Step 1: Persist SegmentState::Building + next_segment_id synchronously.
@@ -307,6 +362,7 @@ pub(super) fn bulk_append_checked(
         num_new_segs,
         has_vectors,
         config.collection.vector.as_ref().map_or(0, |v| v.dim),
+        seg_rabitq_ctx.as_ref().map(|(q, r)| (q, r.as_slice())),
         &detached_gens,
         &existing_fts_terms,
         existing_fts_meta.next_term_id,
@@ -436,8 +492,11 @@ pub(super) fn bulk_append_checked(
             }
 
             if has_vectors {
-                if let Some((new_meta, internals, leaves)) = rebuilt_ann_payload {
-                    helper.replace_ann_tree(tx, new_meta, internals, leaves)?;
+                if let Some(ref_vec) = init_routing_ref {
+                    tx.set_routing_ref(ref_vec);
+                }
+                if let Some((new_meta, routing_ref, internals, leaves)) = rebuilt_ann_payload {
+                    helper.replace_ann_tree(tx, new_meta, routing_ref, internals, leaves)?;
                 } else {
                     for &(_, row_id, staged_row) in &new_doc_mappings {
                         let v = read_vector_at(vbytes, staged_row, dim);

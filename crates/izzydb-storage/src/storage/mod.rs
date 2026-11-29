@@ -5,6 +5,7 @@ mod compaction_filter;
 mod detached;
 mod fts;
 pub mod fts_cursors;
+mod rabitq_cache;
 mod reads;
 mod scans;
 pub mod segments;
@@ -40,6 +41,7 @@ pub use cf_options::{
     DEFAULT_BLOCK_CACHE_BYTES, cf_options_for, default_sst_block_cache, sst_block_cache,
 };
 pub use fts_cursors::{RocksDocLenCursor, RocksSkipCursor};
+pub use rabitq_cache::{DEFAULT_RABITQ_CACHE_BYTES, RabitqCodeCache};
 pub use segments::{SegmentEntry, SegmentTable, SegmentTableSnapshot};
 pub use tx::TxContext;
 pub use types::{DocLenBlockTable, ZoneTable};
@@ -59,6 +61,8 @@ pub const CF_ID_MAP: &str = "cf_id_map";
 pub const CF_ROWS: &str = "cf_rows";
 pub const CF_ROW_DOC_IDS: &str = "cf_row_doc_ids";
 pub const CF_VECTORS: &str = "cf_vectors";
+pub const CF_VECTOR_CHUNKS: &str = "cf_vector_chunks";
+pub const CF_RABITQ_CODES: &str = "cf_rabitq_codes";
 pub const CF_LEAF_ENTRIES: &str = "cf_leaf_entries";
 pub const CF_ATTR_POSTINGS: &str = "cf_attr_postings";
 pub const CF_COLUMNS: &str = "cf_columns";
@@ -71,11 +75,13 @@ pub const CF_FTS_POSITIONS: &str = "cf_fts_positions";
 pub const CF_NODE_SUMMARIES: &str = "cf_node_summaries";
 pub const CF_BSI: &str = "cf_bsi";
 
-pub const ALL_DATA_CF_NAMES: [&str; 15] = [
+pub const ALL_DATA_CF_NAMES: [&str; 17] = [
     CF_ID_MAP,
     CF_ROWS,
     CF_ROW_DOC_IDS,
     CF_VECTORS,
+    CF_VECTOR_CHUNKS,
+    CF_RABITQ_CODES,
     CF_LEAF_ENTRIES,
     CF_NODE_SUMMARIES,
     CF_ATTR_POSTINGS,
@@ -92,6 +98,7 @@ pub const ALL_DATA_CF_NAMES: [&str; 15] = [
 pub const SCHEMA_KEY: &[u8] = b"\x01schema";
 pub const MANIFEST_KEY: &[u8] = b"\x01manifest";
 pub const ANN_META_KEY: &[u8] = b"\x01ann_meta";
+pub const ROUTING_REF_KEY: &[u8] = b"\x01routing_ref";
 pub const FTS_META_KEY: &[u8] = b"\x01fts_meta";
 pub const ATTR_COUNTS_VERSION_KEY: &[u8] = b"\x01attr_counts_v1";
 pub const DROPPED_SEGMENTS_KEY: &[u8] = b"\x01dropped_segments";
@@ -167,6 +174,10 @@ pub struct Storage {
     pub(super) leaf_attr_specs: RwLock<Vec<LeafAttrSpec>>,
     /// In-memory leaf/internal filter summaries loaded at open and updated at commit.
     pub(super) node_summaries: RwLock<NodeSummaryCache>,
+    /// Cached global routing reference centroid used for internal-node RaBitQ child codes.
+    pub(super) routing_ref: RwLock<Option<Arc<Vec<f32>>>>,
+    /// Bounded resident cache of sealed-segment `cf_rabitq_codes` blobs.
+    pub(super) rabitq_code_cache: RwLock<rabitq_cache::RabitqCodeCache>,
 }
 
 /// Dense `NodeId`-indexed cache of leaf/internal filter summaries.
@@ -375,8 +386,13 @@ impl Storage {
             fts_doc_lens_cache: RwLock::new(HashMap::new()),
             leaf_attr_specs: RwLock::new(leaf_attr_specs),
             node_summaries: RwLock::new(NodeSummaryCache::default()),
+            routing_ref: RwLock::new(None),
+            rabitq_code_cache: RwLock::new(rabitq_cache::RabitqCodeCache::new(
+                rabitq_cache::DEFAULT_RABITQ_CACHE_BYTES,
+            )),
         };
         storage.load_node_summaries()?;
+        storage.load_routing_ref()?;
         Ok(storage)
     }
 
@@ -415,6 +431,28 @@ impl Storage {
         }
         *self.node_summaries.write().expect("node_summaries poisoned") = cache;
         Ok(())
+    }
+
+    fn load_routing_ref(&self) -> Result<()> {
+        if self.dim == 0 {
+            return Ok(());
+        }
+        let loaded = match self.db.get_pinned(ROUTING_REF_KEY).map_err(map_db_err)? {
+            Some(bytes) => Some(Arc::new(crate::node::decode_f32_slice(&bytes, self.dim)?)),
+            None => None,
+        };
+        *self.routing_ref.write().expect("routing_ref poisoned") = loaded;
+        Ok(())
+    }
+
+    /// Return the cached global routing reference centroid, if initialized.
+    #[inline]
+    pub fn routing_ref(&self) -> Option<Arc<Vec<f32>>> {
+        self.routing_ref
+            .read()
+            .expect("routing_ref poisoned")
+            .as_ref()
+            .map(Arc::clone)
     }
 
     fn load_segment_state(&self) -> Result<()> {
@@ -503,6 +541,7 @@ impl Storage {
             let (k, _) = item.map_err(map_db_err)?;
             let allowed = k.as_ref() == MANIFEST_KEY
                 || k.as_ref() == ANN_META_KEY
+                || k.as_ref() == ROUTING_REF_KEY
                 || k.as_ref() == SCHEMA_KEY
                 || k.as_ref() == ATTR_COUNTS_VERSION_KEY;
             if !allowed {
@@ -692,7 +731,15 @@ impl Storage {
             if let Some(next_seg) = seg.checked_add(1) {
                 let lo = seg.to_be_bytes();
                 let hi = next_seg.to_be_bytes();
-                for cf_name in [CF_ROWS, CF_ROW_DOC_IDS, CF_VECTORS, CF_COLUMNS, CF_BSI] {
+                for cf_name in [
+                    CF_ROWS,
+                    CF_ROW_DOC_IDS,
+                    CF_VECTORS,
+                    CF_VECTOR_CHUNKS,
+                    CF_RABITQ_CODES,
+                    CF_COLUMNS,
+                    CF_BSI,
+                ] {
                     batch.delete_range_cf(cf_name, &lo, &hi);
                 }
                 let mut zlo = [0u8; 5];
@@ -716,6 +763,15 @@ impl Storage {
             .dropped_segments
             .write()
             .expect("dropped_segments poisoned") = Arc::new(dropped);
+        {
+            let mut rcache = self
+                .rabitq_code_cache
+                .write()
+                .expect("rabitq_code_cache poisoned");
+            for &seg in &building {
+                rcache.remove_segment(seg);
+            }
+        }
         Ok(())
     }
 

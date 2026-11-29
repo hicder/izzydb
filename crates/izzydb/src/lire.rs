@@ -103,7 +103,16 @@ pub(crate) fn run_lire_in_tx(
                 if count > 0
                     && let Some(pid) = parent_id
                 {
-                    propagate_centroid_upward(tx, leaf_id, pid, count as u64, &old_c, &new_c, config)?;
+                    propagate_centroid_upward(
+                        tx,
+                        leaf_id,
+                        pid,
+                        count as u64,
+                        &old_c,
+                        &new_c,
+                        config,
+                        quantizer,
+                    )?;
                 }
             }
         }
@@ -386,7 +395,16 @@ fn apply_leaf_moves_in_tx(
         if count > 0
             && let Some(pid) = parent_id
         {
-            propagate_centroid_upward(tx, leaf_id, pid, count as u64, &old_c, &new_c, config)?;
+            propagate_centroid_upward(
+                tx,
+                leaf_id,
+                pid,
+                count as u64,
+                &old_c,
+                &new_c,
+                config,
+                quantizer,
+            )?;
         }
 
         if count > config.max_leaf_size || (leaf_id != root_id && count < config.min_leaf_size) {
