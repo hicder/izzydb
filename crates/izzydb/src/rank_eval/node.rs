@@ -12,6 +12,7 @@ use izzydb_storage::codec::RowView;
 use izzydb_storage::column::ColumnBlockView;
 
 use crate::collection::Collection;
+use crate::planner::PlanContext;
 
 
 // ------------------------------------------------------------------------------------------
@@ -171,34 +172,34 @@ impl Node {
     }
 
     /// Sound upper bound of this node over all live rows; `f32::INFINITY` if none is known.
-    pub(crate) fn upper_bound(&self, coll: &Collection) -> Result<f32> {
+    pub(crate) fn upper_bound(&self, coll: &Collection, ctx: &PlanContext<'_>) -> Result<f32> {
         Ok(match self {
             Node::Const(c) => *c,
             Node::Lex(_) => f32::INFINITY,
             Node::Filter(_) | Node::RowSet(_) => 1.0,
             Node::Sat { missing, .. } | Node::Decay { missing, .. } => missing.max(1.0),
-            Node::Attr { id, missing } => match coll.attr_max_numeric(*id)? {
+            Node::Attr { id, missing } => match coll.attr_max_numeric(ctx, *id)? {
                 Some(m) => m.max(*missing),
                 None => f32::INFINITY,
             },
             Node::Sum(c) => {
                 let mut acc = 0.0f32;
                 for n in c {
-                    acc += n.upper_bound(coll)?;
+                    acc += n.upper_bound(coll, ctx)?;
                 }
                 acc
             }
             Node::Max(c) => {
                 let mut acc = 0.0f32;
                 for n in c {
-                    acc = acc.max(n.upper_bound(coll)?);
+                    acc = acc.max(n.upper_bound(coll, ctx)?);
                 }
                 acc
             }
             Node::Product(c) => {
                 let mut acc = 1.0f32;
                 for n in c {
-                    let ub = n.upper_bound(coll)?;
+                    let ub = n.upper_bound(coll, ctx)?;
                     if ub == 0.0 {
                         return Ok(0.0);
                     }

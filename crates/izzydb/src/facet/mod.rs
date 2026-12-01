@@ -1,6 +1,6 @@
 //! Exact faceting engine on v3 segments: adaptive strategy dispatch over live global counts
 //! (`default[0x06]`), forward [`AttrReader`] passes (`"docs"`), and inverted per-segment posting
-//! intersections (`cf_attr_postings`).
+//! intersections (`cf_attr_postings`). The query planner (`planner`) chooses the strategy per facet group.
 
 mod accum;
 mod dispatch;
@@ -14,44 +14,18 @@ use dispatch::*;
 use finalize::*;
 
 pub use izzydb_core::facet::*;
+use std::sync::Arc;
 use izzydb_core::config::{DocId, RowId};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::filter::Filter;
 use izzydb_core::rowset::{Liveness, RowSet};
-use izzydb_core::schema::CollectionSchema;
-use izzydb_storage::Storage;
-use crate::filter_plan::total_live_rows;
-use crate::fts_index::FtsIndex;
-
-thread_local! {
-    static STRATEGY_TRACE: std::cell::RefCell<Vec<&'static str>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn trace_strategy(name: &'static str) {
-    STRATEGY_TRACE.with(|t| t.borrow_mut().push(name));
-}
-
-/// Drain the strategies chosen by facet evaluation on this thread.
-#[doc(hidden)]
-pub fn take_strategy_trace() -> Vec<&'static str> {
-    STRATEGY_TRACE.with(|t| std::mem::take(&mut *t.borrow_mut()))
-}
+use crate::planner::{
+    CostParams, ExecStats, FilterQuery, PlanContext, facet_groups, plan_facet_group,
+    plan_facet_rows,
+};
 
 /// Maximum number of rows for the forward `AttrReader` pass to be preferred.
-pub const FORWARD_PASS_MAX_DOCS: usize = 2048;
-
-pub(crate) struct FacetEnv<'a> {
-    pub storage: &'a Storage,
-    pub schema: &'a CollectionSchema,
-    pub fts_index: &'a FtsIndex,
-}
-
-impl FacetEnv<'_> {
-    fn total_live_rows(&self) -> u64 {
-        total_live_rows(&self.storage.segment_snapshot())
-    }
-}
+pub const FORWARD_PASS_MAX_DOCS: usize = CostParams::DEFAULT.facet_forward_max;
 
 /// The set of documents facets are computed over.
 pub(crate) enum Population<'a> {
@@ -59,7 +33,7 @@ pub(crate) enum Population<'a> {
     /// `rank_bm` is set, also present in `rank_bm`.
     Query {
         filter: Option<&'a Filter>,
-        rank_bm: Option<&'a RowSet>,
+        rank_bm: Option<Arc<RowSet>>,
     },
     /// An explicit live [`RowSet`] (filter modes are ignored).
     RowSet(&'a RowSet),
@@ -70,9 +44,10 @@ pub(crate) enum Population<'a> {
 
 /// Compute all `specs` over `pop`. Returns the results and the primary population size.
 pub(crate) fn compute_facets(
-    env: &FacetEnv<'_>,
+    env: &PlanContext<'_>,
     specs: &[FacetSpec],
     pop: Population<'_>,
+    stats: &mut ExecStats,
 ) -> Result<(FacetResults, u64)> {
     validate_facet_specs(env.schema, specs)?;
     let mut out: Vec<Option<FacetResult>> = vec![None; specs.len()];
@@ -80,31 +55,19 @@ pub(crate) fn compute_facets(
     let total = match pop {
         Population::RowSet(rs) => {
             let idx: Vec<usize> = (0..specs.len()).collect();
-            let mut accs = AttrAccs::build(env, specs, &idx)?;
-            let count = rs.len();
-            if count > 0 {
-                if count as usize <= FORWARD_PASS_MAX_DOCS {
-                    let rows: Vec<RowId> = rs.iter().collect();
-                    trace_strategy("docs");
-                    accs.accumulate_rows(env, &rows)?;
-                } else {
-                    trace_strategy("leaf_masks_no_views");
-                    accs.accumulate_rowset_postings(env, rs)?;
-                }
-            }
-            accs.finalize_into(specs, count, &mut out)?;
-            count
+            let accs = AttrAccs::build(env, specs, &idx)?;
+            let plan = plan_facet_rows(&CostParams::DEFAULT, &Arc::new(rs.clone()));
+            exec_group(env, specs, &idx, accs, &plan, None, &mut out, stats)?
         }
         Population::Docs(docs) => {
             let mut ids = docs.to_vec();
             ids.sort_unstable();
             ids.dedup();
             let raw_rows = env.storage.multi_get_id_map(&ids)?;
-            let snap = env.storage.segment_snapshot();
             let mut rows: Vec<RowId> = raw_rows
                 .into_iter()
                 .flatten()
-                .filter(|&r| snap.is_live(r))
+                .filter(|&r| env.snap.is_live(r))
                 .collect();
             rows.sort_unstable();
             let idx: Vec<usize> = (0..specs.len()).collect();
@@ -114,19 +77,33 @@ pub(crate) fn compute_facets(
             rows.len() as u64
         }
         Population::Query { filter, rank_bm } => {
-            let mut groups: Vec<(Option<Filter>, Vec<usize>)> = vec![(filter.cloned(), Vec::new())];
-            for (i, spec) in specs.iter().enumerate() {
-                let eff = spec.effective_filter(filter);
-                match groups.iter_mut().find(|(f, _)| *f == eff) {
-                    Some((_, idxs)) => idxs.push(i),
-                    None => groups.push((eff, vec![i])),
-                }
-            }
+            let params = CostParams::DEFAULT;
             let mut primary_total = 0;
-            for (gi, (gfilter, idxs)) in groups.iter().enumerate() {
-                let g_total = eval_group(env, specs, idxs, gfilter.as_ref(), rank_bm, &mut out)?;
+            for (gi, (group_filter, idxs)) in facet_groups(filter, specs).iter().enumerate() {
+                let accs = AttrAccs::build(env, specs, idxs)?;
+                let query = group_filter
+                    .as_ref()
+                    .map(|f| FilterQuery::new(env, params, f))
+                    .transpose()?;
+                let plan = plan_facet_group(
+                    env,
+                    &params,
+                    query.as_ref(),
+                    rank_bm.as_ref(),
+                    accs.has_array_ranges(),
+                )?;
+                let total = exec_group(
+                    env,
+                    specs,
+                    idxs,
+                    accs,
+                    &plan,
+                    query.as_ref(),
+                    &mut out,
+                    stats,
+                )?;
                 if gi == 0 {
-                    primary_total = g_total;
+                    primary_total = total;
                 }
             }
             primary_total
@@ -141,6 +118,16 @@ pub(crate) fn compute_facets(
         results.facets.insert(spec.output_name().to_owned(), res);
     }
     Ok((results, total))
+}
+
+/// Whether a facet group has range facets over array attributes, which rules out deriving
+/// its counts from global counts.
+pub(crate) fn group_has_array_ranges(
+    env: &PlanContext<'_>,
+    specs: &[FacetSpec],
+    idxs: &[usize],
+) -> Result<bool> {
+    Ok(AttrAccs::build(env, specs, idxs)?.has_array_ranges())
 }
 
 // ---------------------------------------------------------------------------------------------

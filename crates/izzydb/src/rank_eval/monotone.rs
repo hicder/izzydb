@@ -2,13 +2,12 @@
 
 
 use izzydb_core::error::Result;
-use izzydb_core::filter::Filter;
-use izzydb_core::rank::{DecayMode, OrderBySpec, RankBy};
+use izzydb_core::rank::{OrderBySpec, RankBy};
 use izzydb_core::schema::ScalarValue;
 use izzydb_fts::Bm25Result;
 
 use crate::collection::Collection;
-use crate::filter_plan::{self, FilterPlan, FilterPlanTrace};
+use crate::planner::{ExecStats, FilterQuery, PlanContext};
 use crate::order_by::OrderPopulation;
 use crate::segments::RowResolver;
 
@@ -20,72 +19,38 @@ use crate::segments::RowResolver;
 use super::*;
 
 impl Collection {
+    /// Stream `attr` in score order for a monotone rank expression over it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn monotone_rank_query(
         &self,
+        ctx: &PlanContext<'_>,
         norm: &RankBy,
-        filter: Option<&Filter>,
+        attr: &str,
+        descending: bool,
+        filter: Option<&FilterQuery>,
         top_k: usize,
-    ) -> Result<Option<Vec<Bm25Result>>> {
-        let (weight, leaf) = match norm {
-            RankBy::Product(c) if c.len() == 2 => match (&c[0], &c[1]) {
-                (RankBy::Const(w), leaf) => (Some(*w), leaf),
-                _ => return Ok(None),
-            },
-            leaf => (None, leaf),
+        stats: &mut ExecStats,
+    ) -> Result<Vec<Bm25Result>> {
+        let leaf = match norm {
+            RankBy::Product(c) if c.len() == 2 => &c[1],
+            leaf => leaf,
         };
-        let (attr, descending, missing) = match leaf {
-            RankBy::Attribute { attr, missing } => (attr, true, *missing),
-            RankBy::Saturate { attr, missing, .. } => (attr, true, *missing),
-            RankBy::Decay {
-                attr,
-                mode,
-                missing,
-                ..
-            } => match mode {
-                DecayMode::Forward => (attr, false, *missing),
-                DecayMode::Backward => (attr, true, *missing),
-                DecayMode::Symmetric => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-        let Some(entry) = self.schema.get_by_name(attr) else {
-            return Ok(None);
-        };
-        if missing != 0.0 || !entry.filterable || weight.is_some_and(|w| w <= 0.0) {
-            return Ok(None);
-        }
-
         let mut no_lex = Vec::new();
         let node = Node::compile(norm, &self.schema, &mut no_lex);
         let leaf_node = Node::compile(leaf, &self.schema, &mut no_lex);
-        let pop = match filter {
+        let outcome = filter.map(|f| f.execute(ctx, stats)).transpose()?;
+        let pop = match outcome {
             None => OrderPopulation::AllLive,
-            Some(f) => {
-                let mut trace = FilterPlanTrace::default();
-                match filter_plan::plan_filter_with_trace(
-                    &self.storage,
-                    &self.schema,
-                    f,
-                    &self.fts_index,
-                    &mut trace,
-                )? {
-                    FilterPlan::Empty => return Ok(Some(Vec::new())),
-                    FilterPlan::All => OrderPopulation::AllLive,
-                    FilterPlan::Materialized(rs) => {
-                        if rs.is_empty() {
-                            return Ok(Some(Vec::new()));
-                        }
-                        OrderPopulation::RowSet(rs)
-                    }
-                    FilterPlan::Lazy { residual, seed } => OrderPopulation::Lazy { seed, residual },
-                }
-            }
+            Some(outcome) => match OrderPopulation::of(outcome) {
+                Some(pop) => pop,
+                None => return Ok(Vec::new()),
+            },
         };
 
         let spec = if descending {
-            OrderBySpec::desc(attr.clone())
+            OrderBySpec::desc(attr)
         } else {
-            OrderBySpec::asc(attr.clone())
+            OrderBySpec::asc(attr)
         };
         let score_of = |value: &ScalarValue| -> Option<f32> {
             let v = match value {
@@ -99,7 +64,7 @@ impl Collection {
 
         let mut collected: Vec<Bm25Result> = Vec::new();
         let mut boundary: Option<f32> = None;
-        self.stream_value_groups(&spec, &pop, &mut |value, group_rows| {
+        self.stream_value_groups(ctx, &spec, pop, &mut |value, group_rows| {
             let Some(score) = score_of(&value) else {
                 return Ok(true);
             };
@@ -120,6 +85,6 @@ impl Collection {
         })?;
         sort_results(&mut collected);
         collected.truncate(top_k);
-        Ok(Some(collected))
+        Ok(collected)
     }
 }

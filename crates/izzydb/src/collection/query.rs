@@ -3,13 +3,19 @@
 use std::collections::HashMap;
 
 use izzydb_core::config::DocId;
-use izzydb_core::error::{Result, TreeError};
+use izzydb_core::error::Result;
 use izzydb_core::filter::Filter;
 use izzydb_core::rank::{OrderBySpec, OrderedResult, RankBy};
 use izzydb_fts::Bm25Result;
 
 
 use super::*;
+
+use crate::planner::{CostParams, ExecStats, FilterQuery, PlanContext};
+use crate::search::{VectorIndex, search_planned};
+
+/// Fused hits followed by the vector and lexical legs they were fused from.
+pub(super) type HybridLegs = (Vec<HybridSearchResult>, Vec<SearchResult>, Vec<Bm25Result>);
 
 impl Collection {
     pub fn query_bm25(
@@ -47,23 +53,46 @@ impl Collection {
         rank_by: &RankBy,
         opts: HybridSearchOptions,
         filter: Option<&Filter>,
-    ) -> Result<(Vec<HybridSearchResult>, Vec<SearchResult>, Vec<Bm25Result>)> {
+    ) -> Result<HybridLegs> {
         opts.validate()?;
         rank_by.validate(&self.schema)?;
         if let Some(f) = filter {
             f.validate(&self.schema)?;
         }
-        if self.ann.is_none() || self.ann_meta.is_none() {
-            return Err(TreeError::InvalidConfig(
-                "collection has no vector index".into(),
-            ));
-        }
+        let index = self.vector_index()?;
+        let ctx = index.context(&self.storage, &self.schema, &self.fts_index)?;
+        let filter = filter
+            .map(|f| FilterQuery::new(&ctx, CostParams::for_search(&opts.vector_search), f))
+            .transpose()?;
+        self.hybrid_in(
+            &ctx,
+            &index,
+            query_vec,
+            rank_by,
+            opts,
+            filter.as_ref(),
+            &mut ExecStats::default(),
+        )
+    }
 
-        let vec_hits = self.search(query_vec, opts.vector_search, filter)?;
-        let bm25_k = opts
-            .bm25_candidates
-            .unwrap_or_else(|| opts.k.saturating_mul(2).max(20));
-        let bm25_hits = self.query_bm25(rank_by, filter, bm25_k)?;
+    /// Run both hybrid legs against one snapshot and one shared filter, then fuse them.
+    /// `opts` and `rank_by` must be validated.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hybrid_in(
+        &self,
+        ctx: &PlanContext<'_>,
+        index: &VectorIndex<'_>,
+        query_vec: &[f32],
+        rank_by: &RankBy,
+        opts: HybridSearchOptions,
+        filter: Option<&FilterQuery>,
+        stats: &mut ExecStats,
+    ) -> Result<HybridLegs> {
+        let row_hits =
+            search_planned(ctx, index, query_vec, opts.vector_search, filter, stats)?;
+        let vec_hits = self.resolve_search_results(row_hits)?;
+        let bm25_hits =
+            self.rank_query_in(ctx, rank_by, filter, opts.bm25_candidates_or_default(), stats)?;
         if opts.k == 0 {
             return Ok((Vec::new(), vec_hits, bm25_hits));
         }

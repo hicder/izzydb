@@ -26,10 +26,12 @@ pub mod compaction;
 pub mod detached;
 /// Exact faceting engine over `RowSet` populations and global counts.
 pub mod facet;
-/// `RowSet` filter planner, cardinality estimation, and zone pruning.
+/// Row-source execution: postings, bit-sliced index, and residual evaluation.
 pub mod filter_plan;
 /// Full-text inverted index and Block-Max MAXSCORE engine.
 pub mod fts_index;
+/// Query planner: physical plans, cardinality estimates, and `explain`.
+pub(crate) mod planner;
 /// SPFresh LIRE boundary-vector reassignment.
 pub mod lire;
 /// Attribute-ordered top-k (`ORDER BY`) query execution.
@@ -57,6 +59,7 @@ pub use detached::{
 #[doc(hidden)]
 pub use columns::set_force_column_row_fallback;
 pub use filter_plan::{FilterPlanTrace, FilteredSearchRegime};
+pub use planner::{ExecStats, NodeRows, QueryOutput, QueryPlanReport, QueryRequest, QueryTrace};
 pub use fts_index::{FtsIndex, LivenessMaskProvider};
 pub use config::{
     AttrId, ColumnGen, DEFAULT_SEAL_ROWS, DistanceMetric, DocId, LocalId, MAX_SEGMENT_ROWS,

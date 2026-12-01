@@ -16,7 +16,7 @@ use super::*;
 impl AttrAccs {
     // ---- Strategy 4: per-segment posting intersection over `RowSet` ----------------------
 
-    pub(super) fn accumulate_rowset_postings(&mut self, env: &FacetEnv<'_>, pop: &RowSet) -> Result<()> {
+    pub(super) fn accumulate_rowset_postings(&mut self, env: &PlanContext<'_>, pop: &RowSet) -> Result<()> {
         if self.accs.is_empty() || pop.is_empty() {
             return Ok(());
         }
@@ -28,7 +28,7 @@ impl AttrAccs {
                 .get_by_id(acc.attr_id)
                 .is_some_and(|e| e.storage == ColumnStorage::Detached);
             let col_gen = if is_detached {
-                crate::detached::current_detached_gen(env.storage, acc.attr_id)?
+                env.detached_gen(acc.attr_id)
             } else {
                 0
             };

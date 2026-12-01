@@ -9,14 +9,14 @@ use super::*;
 impl AttrAccs {
     // ---- Strategy 1: global counts (`default[0x06]`) -------------------------------------
 
-    pub(super) fn load_global_counts(&mut self, env: &FacetEnv<'_>) -> Result<()> {
+    pub(super) fn load_global_counts(&mut self, env: &PlanContext<'_>) -> Result<()> {
         for acc in &mut self.accs {
             let is_detached = env
                 .schema
                 .get_by_id(acc.attr_id)
                 .is_some_and(|e| e.storage == ColumnStorage::Detached);
             let col_gen = if is_detached {
-                crate::detached::current_detached_gen(env.storage, acc.attr_id)?
+                env.detached_gen(acc.attr_id)
             } else {
                 0
             };

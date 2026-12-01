@@ -5,7 +5,7 @@ use izzydb_core::config::{DistanceMetric, NodeId, RowId, TreeConfig};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::metric::{prepare_vector_cow, search_distance, search_distances_batch};
 use izzydb_rabitq::{QueryScratch, RabitqQuantizer, pack_query_bits_into};
-use izzydb_storage::Storage;
+use izzydb_storage::{SegmentTableSnapshot, Storage};
 use izzydb_storage::node::{AnnMeta, LeafNodeView, PackedInternalNode};
 use std::collections::HashMap;
 
@@ -17,6 +17,30 @@ use super::*;
 /// and optional batched full-vector reranking over `RowId`s.
 pub fn search(
     storage: &Storage,
+    internal_cache: &HashMap<NodeId, PackedInternalNode>,
+    meta: &AnnMeta,
+    quantizer: &RabitqQuantizer,
+    query: &[f32],
+    opts: SearchOptions,
+    config: &TreeConfig,
+) -> Result<Vec<(RowId, f32)>> {
+    search_at(
+        storage,
+        &storage.segment_snapshot(),
+        internal_cache,
+        meta,
+        quantizer,
+        query,
+        opts,
+        config,
+    )
+}
+
+/// [`search`] against an already captured segment snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn search_at(
+    storage: &Storage,
+    seg_snap: &SegmentTableSnapshot,
     internal_cache: &HashMap<NodeId, PackedInternalNode>,
     meta: &AnnMeta,
     quantizer: &RabitqQuantizer,
@@ -108,7 +132,6 @@ pub fn search(
     leaf_ids.dedup();
 
     let leaf_slices = storage.multi_get_leaf_nodes_pinned(&leaf_ids)?;
-    let seg_snap = storage.segment_snapshot();
     let dropped = storage.dropped_segments_snapshot();
     let need_liveness_mask = !seg_snap.has_deletes_or_forwarding.is_empty() || !dropped.is_empty();
 
@@ -152,7 +175,7 @@ pub fn search(
             score_leaf_view(&view, allowed_slots, &mut score_ctx, &mut candidates);
         } else {
             let (any_live, leaf_forwarded) =
-                build_effective_mask(&view, &seg_snap, &dropped, &mut live_mask_buf);
+                build_effective_mask(&view, seg_snap, &dropped, &mut live_mask_buf);
             if !any_live {
                 continue;
             }
@@ -162,7 +185,7 @@ pub fn search(
     }
 
     if any_forwarded {
-        resolve_and_dedup_forwarded(&seg_snap, &dropped, &mut candidates);
+        resolve_and_dedup_forwarded(seg_snap, &dropped, &mut candidates);
     }
 
     finalize_candidates(

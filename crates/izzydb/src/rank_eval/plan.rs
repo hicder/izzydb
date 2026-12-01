@@ -1,4 +1,4 @@
-//! Rank-expression classification and planning.
+//! Rank-expression helpers used during execution.
 
 
 use izzydb_core::filter::Filter;
@@ -11,59 +11,6 @@ use izzydb_core::rank::RankBy;
 // ------------------------------------------------------------------------------------------
 
 use super::*;
-
-pub(super) enum Plan {
-    Lexical,
-    Rescored {
-        lex: RankBy,
-        mult: Vec<RankBy>,
-        add: Vec<RankBy>,
-    },
-    General,
-}
-
-pub(super) fn classify(norm: &RankBy) -> Plan {
-    if norm.is_pure_lexical() {
-        return Plan::Lexical;
-    }
-    if !norm.has_bm25() {
-        return Plan::General;
-    }
-    match norm {
-        RankBy::Product(children) => {
-            let (lex, rest): (Vec<&RankBy>, Vec<&RankBy>) =
-                children.iter().partition(|c| c.has_bm25());
-            if lex.len() == 1 && lex[0].is_pure_lexical() {
-                Plan::Rescored {
-                    lex: lex[0].clone(),
-                    mult: rest.into_iter().cloned().collect(),
-                    add: Vec::new(),
-                }
-            } else {
-                Plan::General
-            }
-        }
-        RankBy::Sum(children) => {
-            let (lex, rest): (Vec<&RankBy>, Vec<&RankBy>) =
-                children.iter().partition(|c| c.has_bm25());
-            if !lex.is_empty() && lex.iter().all(|c| c.is_pure_lexical()) {
-                let lex_expr = if lex.len() == 1 {
-                    lex[0].clone()
-                } else {
-                    RankBy::Sum(lex.into_iter().cloned().collect())
-                };
-                Plan::Rescored {
-                    lex: lex_expr,
-                    mult: Vec::new(),
-                    add: rest.into_iter().cloned().collect(),
-                }
-            } else {
-                Plan::General
-            }
-        }
-        _ => Plan::General,
-    }
-}
 
 pub(super) fn positive_support(expr: &RankBy) -> Option<Filter> {
     match expr {

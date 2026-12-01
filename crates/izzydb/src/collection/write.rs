@@ -16,7 +16,8 @@ use crate::attr_index::AttributeIndex;
 use crate::detached::{
     self,
 };
-use crate::filter_plan::{self, FilterPlanTrace};
+use crate::filter_plan::{FilterPlanTrace, materialize};
+use crate::planner::{CostParams, ExecStats, FilterQuery};
 use crate::fts_index::FtsIndex;
 use crate::segments::{RowIndexHook, RowResolver, SegmentStore};
 use crate::tree::AnnIndex;
@@ -285,14 +286,13 @@ impl Collection {
         filter: &Filter,
         trace: &mut FilterPlanTrace,
     ) -> Result<Vec<DocId>> {
-        filter.validate(&self.schema)?;
-        let rowset = filter_plan::materialize_filter_with_trace(
-            &self.storage,
-            &self.schema,
-            filter,
-            &self.fts_index,
-            trace,
-        )?;
+        let ctx = self.plan_context()?;
+        let query = FilterQuery::new(&ctx, CostParams::DEFAULT, filter)?;
+        let mut stats = ExecStats::default();
+        let rowset = materialize(&ctx, query.execute(&ctx, &mut stats)?)?;
+        let regime = trace.regime;
+        *trace = stats.filter_trace();
+        trace.regime = regime;
         let rows: Vec<RowId> = rowset.iter().collect();
         let mut doc_ids = RowResolver::resolve_all(&self.storage, &rows)?;
         doc_ids.sort_unstable();

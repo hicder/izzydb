@@ -13,8 +13,9 @@ use izzydb_storage::node::decode_f32_slice;
 use crate::detached::{
     self,
 };
-use crate::filter_plan::{self, FilterPlanTrace};
-use crate::search;
+use crate::filter_plan::FilterPlanTrace;
+use crate::planner::{CostParams, ExecStats, FilterQuery};
+use crate::search::{VectorIndex, search_planned};
 use crate::segments::RowResolver;
 use crate::SearchOptions;
 
@@ -134,6 +135,7 @@ impl Collection {
         self.search_with_trace(query, opts, filter, &mut trace)
     }
 
+    /// [`Collection::search`] with planner and regime diagnostics.
     pub fn search_with_trace(
         &self,
         query: &[f32],
@@ -141,50 +143,31 @@ impl Collection {
         filter: Option<&Filter>,
         trace: &mut FilterPlanTrace,
     ) -> Result<Vec<SearchResult>> {
-        let row_hits = self.search_row_hits(query, opts, filter, trace)?;
-        self.resolve_search_results(row_hits)
+        let index = self.vector_index()?;
+        let ctx = index.context(&self.storage, &self.schema, &self.fts_index)?;
+        let filter = filter
+            .map(|f| FilterQuery::new(&ctx, CostParams::for_search(&opts), f))
+            .transpose()?;
+        let mut stats = ExecStats::default();
+        let row_hits = search_planned(&ctx, &index, query, opts, filter.as_ref(), &mut stats);
+        *trace = stats.filter_trace();
+        self.resolve_search_results(row_hits?)
     }
 
-    pub(crate) fn search_row_hits(
-        &self,
-        query: &[f32],
-        opts: SearchOptions,
-        filter: Option<&Filter>,
-        trace: &mut FilterPlanTrace,
-    ) -> Result<Vec<(RowId, f32)>> {
-        let (Some(ann), Some(ann_meta)) = (&self.ann, &self.ann_meta) else {
+    /// The resident ANN index, or an error for vectorless collections.
+    pub(crate) fn vector_index(&self) -> Result<VectorIndex<'_>> {
+        let (Some(ann), Some(meta)) = (&self.ann, &self.ann_meta) else {
             return Err(TreeError::InvalidConfig(
                 "collection has no vector index".into(),
             ));
         };
-        match filter {
-            None => {
-                trace.regime = Some(filter_plan::FilteredSearchRegime::Unfiltered);
-                search::search(
-                    &self.storage,
-                    &self.internal_cache,
-                    ann_meta,
-                    &ann.quantizer,
-                    query,
-                    opts,
-                    &ann.config,
-                )
-            }
-            Some(f) => search::search_filtered_with_trace(
-                &self.storage,
-                &self.internal_cache,
-                &self.leaf_parent,
-                ann_meta,
-                &ann.quantizer,
-                &self.schema,
-                &self.fts_index,
-                query,
-                opts,
-                f,
-                &ann.config,
-                trace,
-            ),
-        }
+        Ok(VectorIndex {
+            internal_cache: &self.internal_cache,
+            leaf_parent: &self.leaf_parent,
+            meta,
+            quantizer: &ann.quantizer,
+            config: &ann.config,
+        })
     }
 
     pub(super) fn resolve_search_results(&self, row_hits: Vec<(RowId, f32)>) -> Result<Vec<SearchResult>> {

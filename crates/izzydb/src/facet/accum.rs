@@ -255,7 +255,7 @@ pub(super) fn encode_bound(v: &ScalarValue) -> Result<Vec<u8>> {
 }
 
 impl AttrAccs {
-    pub(super) fn build(env: &FacetEnv<'_>, specs: &[FacetSpec], idxs: &[usize]) -> Result<Self> {
+    pub(super) fn build(env: &PlanContext<'_>, specs: &[FacetSpec], idxs: &[usize]) -> Result<Self> {
         let mut accs: Vec<AttrAcc> = Vec::new();
         let mut sel_parts: Vec<Vec<ScanSel>> = Vec::new();
         let mut by_attr: HashMap<AttrId, usize> = HashMap::new();

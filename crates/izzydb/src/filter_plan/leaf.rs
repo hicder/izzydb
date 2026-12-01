@@ -20,6 +20,7 @@ use izzydb_storage::leaf_attrs::{
 /// Filter::And([Lt("score", 10.0), Eq("in_stock", true)])
 ///   -> And([Cmp(0, Lt, Float(10.0)), Eq(1, Bool(true))])
 /// ```
+#[derive(Debug)]
 pub(crate) struct LeafAttrFilter {
     /// Leaf attribute specs in dense column order.
     specs: Vec<LeafAttrSpec>,

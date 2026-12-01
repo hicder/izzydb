@@ -288,7 +288,8 @@ You can also split SST generation and ingestion across machines with `build_ssts
 - [Segments, Compaction & Vacuum](docs/architecture/segments-and-compaction.md) — append-only segment states, CoW updates, rank-based `RowId` forwarding, `vacuum_ann`, and compaction filters.
 - [Detached Columns](docs/architecture/detached-columns.md) — out-of-row generational columnar storage, lock-free `detached_ingest`, atomic `< 20 ms` publish, and `0x14` overwritten sets.
 - [Index Path](docs/architecture/index-path.md) — `SegmentStore`, `AnnIndex`, `AttributeIndex`, and `FtsIndex` atomic write coordination.
-- [Search Path](docs/architecture/search-path.md) — six-regime `FilterPlan` planner (`ExactScan`, `RabitqScan`, `MaskedTraversal`, `PostFilter` with `PostingMembership` & `ColumnFilter`), v3 RaBitQ routing, and `RowResolver` output.
+- [Query Planner](docs/architecture/query-planner.md) — inspectable physical plans, per-segment-class access paths, adaptive switch points, and `explain`.
+- [Search Path](docs/architecture/search-path.md) — six filtered-search regimes (`ExactScan`, `RabitqScan`, `MaskedTraversal`, `PostFilter` with `PostingMembership` & `ColumnFilter`), v3 RaBitQ routing, and `RowResolver` output.
 - [Filtering & Inverted Index](docs/architecture/filtering-and-inverted-index.md) — `Inline`/`Detached` schemas, value-major per-segment postings, `0x06`/`0x07` live counts, `0x12` zone maps, and faceting.
 - [Full-Text Search Architecture](docs/architecture/fts-architecture.md) — unified `FtsChunk` v4 `(seg, chunk)` blocks, `TermRecord` v4, segment-parallel Block-Max MAXSCORE BM25, and hybrid RRF.
 - [SIMD Block-Max MAXSCORE & Data Layout](docs/architecture/blockmax-simd.md) — 256-slot block geometry, `DocLenBlock` & `FtsChunk` v4, compact `TfEncoding` / v3 posting layouts, and runtime-dispatched SIMD kernels.
@@ -313,6 +314,7 @@ cargo run --release -p izzydb-bench --bin recall_bench
 cargo run --release -p izzydb-bench --bin filtered_bench
 cargo run --release -p izzydb-bench --bin bsi_bench
 cargo run --release -p izzydb-bench --bin fts_bench
+cargo run --release -p izzydb-bench --bin fts_ranked_bench
 cargo run --release -p izzydb-bench --bin rank_bench
 cargo run --release -p izzydb-bench --bin facet_bench
 cargo run --release -p izzydb-bench --bin encoding_bench
@@ -320,6 +322,8 @@ cargo run --release -p izzydb-bench --bin bulk_import_bench
 cargo run --release -p izzydb-bench --bin churn_bench
 cargo run --release -p izzydb-bench --bin detached_bench
 ```
+
+`fts_ranked_bench` measures full-text matches on popular and rare terms, returning the top 250 by an integer attribute (`comment_count DESC`) over 10M vectorless documents. The first run generates `target/bench-data/fts_ranked_10000000.parquet`; later runs reuse it and load it with `bulk_import`. Each case is checked against a brute-force scan of the Parquet file. `--db-dir <path>` also keeps the imported collection between runs, `--rows <n>` changes the dataset size (one Parquet file per size), `--runs <n>` sets the number of timed queries per case, and `--case <label>` runs a single case (for example `--case popular`). To profile only the timed search loops, run it under `perf record -D -1 --control fifo:<ctl>,<ack>` with `PERF_CTL_FIFO=<ctl>` and `PERF_ACK_FIFO=<ack>` set, as with `fts_bench`.
 
 ## License
 

@@ -12,6 +12,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use roaring::RoaringBitmap;
 
@@ -30,12 +31,14 @@ use izzydb_storage::codec::{
 use crate::attr_reader::{AttrReader, ColumnReader};
 use crate::collection::Collection;
 use crate::facet::Population;
-use crate::filter_plan::{self, FilterPlan, FilterPlanTrace};
+use crate::filter_plan::{
+    Resolved, RowOutcome, materialize, materialize_residual, produce, resolve_adaptive,
+};
+use crate::planner::{
+    CostParams, ExecStats, FilterQuery, OrderPlan, PlanContext, PlanNode, ResidualPlan,
+    materialize_filter, plan_order,
+};
 use crate::segments::RowResolver;
-
-/// Materialized `RowSet` cardinality at or below which `query_ordered` sorts in memory instead of
-/// streaming `cf_attr_postings`.
-const ORDER_BY_IN_MEMORY_THRESHOLD: u64 = 8_192;
 
 fn scalar_cmp(a: &ScalarValue, b: &ScalarValue) -> Ordering {
     match (a, b) {
@@ -76,13 +79,39 @@ fn cmp_keys(specs: &[OrderBySpec], a: &[ScalarValue], b: &[ScalarValue]) -> Orde
     Ordering::Equal
 }
 
-pub(crate) enum OrderPopulation {
+/// The rows an ordered stream may emit, borrowed from the executed filter.
+///
+/// ```text
+/// OrderPopulation::Lazy { seed: Some(&tenant_rows), residual: &price_below_90 }
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OrderPopulation<'o> {
+    /// Every live row.
     AllLive,
-    RowSet(RowSet),
+    /// Exactly these rows.
+    RowSet(&'o RowSet),
+    /// Rows of the seed that pass the residual, checked one value group at a time.
     Lazy {
-        seed: Option<RowSet>,
-        residual: Filter,
+        /// Candidate rows; every live row when `None`.
+        seed: Option<&'o RowSet>,
+        /// The predicate left to check.
+        residual: &'o ResidualPlan,
     },
+}
+
+impl<'o> OrderPopulation<'o> {
+    /// The population of an executed filter, or `None` when it matched nothing.
+    pub(crate) fn of(outcome: &'o RowOutcome) -> Option<Self> {
+        Some(match outcome {
+            RowOutcome::Empty => return None,
+            RowOutcome::All => Self::AllLive,
+            RowOutcome::Rows(rows) => Self::RowSet(rows),
+            RowOutcome::Lazy { residual, seed, .. } => Self::Lazy {
+                seed: seed.as_ref(),
+                residual,
+            },
+        })
+    }
 }
 
 impl Collection {
@@ -97,69 +126,79 @@ impl Collection {
         top_k: usize,
     ) -> Result<Vec<OrderedResult>> {
         validate_order_by(&self.schema, order_by)?;
-        if let Some(f) = filter {
-            f.validate(&self.schema)?;
-        }
+        let ctx = self.plan_context()?;
+        let query = filter
+            .map(|f| FilterQuery::new(&ctx, CostParams::DEFAULT, f))
+            .transpose()?;
+        self.query_ordered_in(
+            &ctx,
+            order_by,
+            query.as_ref(),
+            top_k,
+            &mut ExecStats::default(),
+        )
+    }
+
+    /// Plan an `ORDER BY` against `ctx` and run the plan. `order_by` must be validated.
+    pub(crate) fn query_ordered_in(
+        &self,
+        ctx: &PlanContext<'_>,
+        order_by: &[OrderBySpec],
+        filter: Option<&FilterQuery>,
+        top_k: usize,
+        stats: &mut ExecStats,
+    ) -> Result<Vec<OrderedResult>> {
         if top_k == 0 || self.is_empty() {
             return Ok(Vec::new());
         }
-
-        let pop = match filter {
-            None => OrderPopulation::AllLive,
-            Some(f) => {
-                let mut trace = FilterPlanTrace::default();
-                match filter_plan::plan_filter_with_trace(
-                    &self.storage,
-                    &self.schema,
-                    f,
-                    &self.fts_index,
-                    &mut trace,
-                )? {
-                    FilterPlan::Empty => return Ok(Vec::new()),
-                    FilterPlan::All => OrderPopulation::AllLive,
-                    FilterPlan::Materialized(rs) => {
-                        if rs.is_empty() {
-                            return Ok(Vec::new());
-                        }
-                        if rs.len() <= ORDER_BY_IN_MEMORY_THRESHOLD {
-                            let rows: Vec<RowId> = rs.iter().collect();
-                            return Ok(to_results(self.sort_rows(order_by, &rows, top_k)?));
-                        }
-                        OrderPopulation::RowSet(rs)
-                    }
-                    FilterPlan::Lazy { residual, seed } => {
-                        if let Some(ref s) = seed
-                            && s.len() <= ORDER_BY_IN_MEMORY_THRESHOLD
-                        {
-                            let snap = self.storage.segment_snapshot();
-                            let rs = filter_plan::materialize_lazy(
-                                &self.storage,
-                                &self.schema,
-                                &self.fts_index,
-                                &snap,
-                                &residual,
-                                Some(s),
-                            )?;
-                            let rows: Vec<RowId> = rs.iter().collect();
-                            return Ok(to_results(self.sort_rows(order_by, &rows, top_k)?));
-                        }
-                        OrderPopulation::Lazy { seed, residual }
-                    }
-                }
+        let plan = plan_order(ctx, &CostParams::DEFAULT, filter)?;
+        let Resolved { node, input } = resolve_adaptive(ctx, &plan, filter, stats, |_| true)?;
+        let order = match node {
+            PlanNode::Empty => return Ok(Vec::new()),
+            PlanNode::OrderBy(order) => order,
+            other => {
+                return Err(TreeError::InvariantViolation(format!(
+                    "ORDER BY cannot run plan {other:?}"
+                )));
             }
         };
+        match order {
+            OrderPlan::InMemorySort { population } => {
+                let outcome = produce(ctx, population, input, filter, stats)?;
+                let rows: Vec<RowId> = materialize(ctx, &outcome)?.iter().collect();
+                Ok(to_results(self.sort_rows(ctx, order_by, &rows, top_k)?))
+            }
+            OrderPlan::StreamPostings { population } => {
+                let outcome = produce(ctx, population, input, filter, stats)?;
+                let Some(population) = OrderPopulation::of(&outcome) else {
+                    return Ok(Vec::new());
+                };
+                self.stream_ordered(ctx, order_by, filter, population, top_k)
+            }
+        }
+    }
 
+    /// The first `top_k` rows of `population` in key order, from attribute postings.
+    fn stream_ordered(
+        &self,
+        ctx: &PlanContext<'_>,
+        order_by: &[OrderBySpec],
+        filter: Option<&FilterQuery>,
+        population: OrderPopulation<'_>,
+        top_k: usize,
+    ) -> Result<Vec<OrderedResult>> {
+        let filter = filter.map(FilterQuery::filter);
         let primary = &order_by[0];
         let mut results: Vec<(DocId, Vec<ScalarValue>)> = Vec::new();
 
         if primary.nulls == NullsOrder::First {
-            let null_rows = self.null_primary_rows(primary, filter)?;
-            results.extend(self.sort_rows(order_by, &null_rows, top_k)?);
+            let null_rows = null_primary_rows(ctx, primary, filter)?;
+            results.extend(self.sort_rows(ctx, order_by, &null_rows, top_k)?);
         }
 
         if results.len() < top_k {
-            let reader = ColumnReader::new(&self.storage, &self.schema)?;
-            self.stream_value_groups(primary, &pop, &mut |value, group_rows| {
+            let reader = ColumnReader::new(ctx);
+            self.stream_value_groups(ctx, primary, population, &mut |value, group_rows| {
                 let remaining = top_k - results.len();
                 if order_by.len() == 1 {
                     let doc_ids = RowResolver::resolve_all(&self.storage, &group_rows)?;
@@ -189,8 +228,8 @@ impl Collection {
         }
 
         if results.len() < top_k && primary.nulls == NullsOrder::Last {
-            let null_rows = self.null_primary_rows(primary, filter)?;
-            results.extend(self.sort_rows(order_by, &null_rows, top_k - results.len())?);
+            let null_rows = null_primary_rows(ctx, primary, filter)?;
+            results.extend(self.sort_rows(ctx, order_by, &null_rows, top_k - results.len())?);
         }
         results.truncate(top_k);
         Ok(to_results(results))
@@ -205,14 +244,20 @@ impl Collection {
         facets: &[FacetSpec],
     ) -> Result<FacetedSearchResponse<OrderedResult>> {
         validate_order_by(&self.schema, order_by)?;
-        let hits = self.query_ordered(order_by, filter, top_k)?;
+        let ctx = self.plan_context()?;
+        let query = filter
+            .map(|f| FilterQuery::new(&ctx, CostParams::DEFAULT, f))
+            .transpose()?;
+        let mut stats = ExecStats::default();
+        let hits = self.query_ordered_in(&ctx, order_by, query.as_ref(), top_k, &mut stats)?;
         let (facets, total_hits) = crate::facet::compute_facets(
-            &self.facet_env(),
+            &ctx,
             facets,
             Population::Query {
                 filter,
                 rank_bm: None,
             },
+            &mut stats,
         )?;
         Ok(FacetedSearchResponse {
             hits,
@@ -221,28 +266,14 @@ impl Collection {
         })
     }
 
-    fn null_primary_rows(&self, primary: &OrderBySpec, filter: Option<&Filter>) -> Result<Vec<RowId>> {
-        let is_null = Filter::IsNull(primary.attr.clone());
-        let combined = match filter {
-            Some(f) => Filter::And(vec![is_null, f.clone()]),
-            None => is_null,
-        };
-        let rs = filter_plan::materialize_filter(
-            &self.storage,
-            &self.schema,
-            &combined,
-            &self.fts_index,
-        )?;
-        Ok(rs.iter().collect())
-    }
-
     fn sort_rows(
         &self,
+        ctx: &PlanContext<'_>,
         order_by: &[OrderBySpec],
         rows: &[RowId],
         limit: usize,
     ) -> Result<Vec<(DocId, Vec<ScalarValue>)>> {
-        let reader = ColumnReader::new(&self.storage, &self.schema)?;
+        let reader = ColumnReader::new(ctx);
         sort_rows_with_reader(&self.storage, &self.schema, &reader, order_by, rows, limit)
     }
 
@@ -250,8 +281,9 @@ impl Collection {
     /// by walking `cf_attr_postings` (`reverse` for `Desc`). `f` returns `false` to stop.
     pub(crate) fn stream_value_groups(
         &self,
+        ctx: &PlanContext<'_>,
         spec: &OrderBySpec,
-        pop: &OrderPopulation,
+        pop: OrderPopulation<'_>,
         f: &mut dyn FnMut(ScalarValue, Vec<RowId>) -> Result<bool>,
     ) -> Result<()> {
         let entry = self.schema.get_by_name(&spec.attr).ok_or_else(|| {
@@ -259,7 +291,7 @@ impl Collection {
         })?;
         let tag = ordered_type_tag(entry.attr_type)?;
         let reverse = spec.direction == SortDirection::Desc;
-        let snap = self.storage.segment_snapshot();
+        let snap = Arc::clone(&ctx.snap);
 
         let mut cur_val: Option<Vec<u8>> = None;
         let mut cur_segs: BTreeMap<SegmentId, RoaringBitmap> = BTreeMap::new();
@@ -280,14 +312,7 @@ impl Collection {
                         rs = rs.and(s);
                     }
                     if !rs.is_empty() {
-                        rs = filter_plan::materialize_lazy(
-                            &self.storage,
-                            &self.schema,
-                            &self.fts_index,
-                            snap,
-                            residual,
-                            Some(&rs),
-                        )?;
+                        rs = materialize_residual(ctx, residual, Some(&rs))?;
                     }
                 }
             }
@@ -300,7 +325,7 @@ impl Collection {
         };
 
         if entry.storage == ColumnStorage::Detached {
-            let col_gen = crate::detached::current_detached_gen(&self.storage, entry.id)?;
+            let col_gen = ctx.detached_gen(entry.id);
             let (ow_live_by_seg, mut ow_true_vals) =
                 crate::detached::collect_overwritten_true_values(
                     &self.storage,
@@ -456,6 +481,20 @@ impl Collection {
         }
         Ok(())
     }
+}
+
+/// Rows matching `filter` that have no value for the primary sort key.
+fn null_primary_rows(
+    ctx: &PlanContext<'_>,
+    primary: &OrderBySpec,
+    filter: Option<&Filter>,
+) -> Result<Vec<RowId>> {
+    let is_null = Filter::IsNull(primary.attr.clone());
+    let combined = match filter {
+        Some(f) => Filter::And(vec![is_null, f.clone()]),
+        None => is_null,
+    };
+    Ok(materialize_filter(ctx, &combined)?.iter().collect())
 }
 
 fn sort_rows_with_reader(
