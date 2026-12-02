@@ -12,7 +12,7 @@ use izzydb_storage::column::ColumnBlockView;
 use izzydb_storage::{SegmentTableSnapshot, Storage};
 
 use crate::columns::force_row_fallback_enabled;
-use crate::detached::all_detached_gens;
+use crate::planner::PlanContext;
 
 const READER_CHUNK_SIZE: usize = 1024;
 
@@ -105,27 +105,39 @@ impl AttrReader for RowStoreReader<'_> {
 
 /// Phase 7 & 8 `AttrReader`: reads sealed segments with `SEG_FLAG_HAS_COLUMNS` from `cf_columns`
 /// and detached attributes from `cf_detached` at `current_gen`, automatically falling back to
-/// `cf_rows` for open or un-columnarized inline segments.
+/// `cf_rows` for open or un-columnarized inline segments. It reads through the query's
+/// [`PlanContext`], so it sees the same segments and detached generations as the plan.
+///
+/// ```text
+/// let reader = ColumnReader::new(&ctx);
+/// reader.read_scalars(price, &sorted_rows, &mut values)?;
+/// ```
 pub(crate) struct ColumnReader<'a> {
+    /// Storage the column, detached and row blocks are read from.
     storage: &'a Storage,
+    /// Schema deciding which attributes are columnar or detached.
     schema: &'a CollectionSchema,
+    /// The query's segment snapshot, deciding which segments have columns.
     snap: Arc<SegmentTableSnapshot>,
+    /// Reader for rows whose segment cannot serve the attribute from columns.
     row_fallback: RowStoreReader<'a>,
+    /// The query's current generation per detached attribute.
     detached_gens: HashMap<AttrId, ColumnGen>,
+    /// Read inline attributes from rows even where columns exist (testing and benchmarks).
     force_rows: bool,
 }
 
 impl<'a> ColumnReader<'a> {
-    pub(crate) fn new(storage: &'a Storage, schema: &'a CollectionSchema) -> Result<Self> {
-        let detached_gens = all_detached_gens(storage)?;
-        Ok(Self {
-            storage,
-            schema,
-            snap: storage.segment_snapshot(),
-            row_fallback: RowStoreReader::new(storage),
-            detached_gens,
+    /// A reader over the query's snapshot and detached generations.
+    pub(crate) fn new(ctx: &PlanContext<'a>) -> Self {
+        Self {
+            storage: ctx.storage,
+            schema: ctx.schema,
+            snap: Arc::clone(&ctx.snap),
+            row_fallback: RowStoreReader::new(ctx.storage),
+            detached_gens: ctx.detached_gens.clone(),
             force_rows: force_row_fallback_enabled(),
-        })
+        }
     }
 
     #[inline]

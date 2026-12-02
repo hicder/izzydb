@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use izzydb::facet::{
     FacetFilterMode, FacetKind, FacetRange, FacetResult, FacetResults, FacetSort, FacetSpec,
-    HybridFacetScope, VectorFacetScope, cmp_scalar_value, take_strategy_trace,
+    HybridFacetScope, VectorFacetScope, cmp_scalar_value,
 };
 use izzydb::{
     AttributeType, AttributeValue, Attributes, Bm25Overrides, Collection, CollectionConfig,
     DistanceMetric, DocId, DocumentPatch, Filter, FullTextSearchConfig, HybridSearchOptions,
-    RankBy, ScalarValue, SearchOptions, SegmentConfig, TreeConfig, TreeError,
+    QueryOutput, QueryRequest, RankBy, ScalarValue, SearchOptions, SegmentConfig, TreeConfig, TreeError,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -50,6 +50,19 @@ fn config(tree: TreeConfig) -> CollectionConfig {
         .with_attribute("uints", AttributeType::UintArray, true)
         .with_attribute("note", AttributeType::String, false)
         .with_fts_attribute("body", AttributeType::String, false, FullTextSearchConfig::default())
+}
+
+/// `facet` plus the strategies its plan ran, one per facet group.
+fn facet_traced(
+    col: &Collection,
+    filter: Option<&Filter>,
+    facets: &[FacetSpec],
+) -> (FacetResults, Vec<&'static str>) {
+    let request = QueryRequest::Facet { filter, facets };
+    let (QueryOutput::Facet(results), trace) = col.run_with_trace(&request).unwrap() else {
+        panic!("facet request must return facet results");
+    };
+    (results, trace.stats.facet_strategies)
 }
 
 fn small_config() -> CollectionConfig {
@@ -496,10 +509,9 @@ fn test_facet_unfiltered_all_kinds_parity() {
     let model = populate(&mut col, 400, 1);
     col.verify_ann_invariants().unwrap();
 
-    take_strategy_trace();
     let specs = without_array_ranges(all_specs());
-    let got = col.facet(None, &specs).unwrap();
-    assert_eq!(take_strategy_trace(), vec!["global"], "unfiltered must use global counts");
+    let (got, strategies) = facet_traced(&col, None, &specs);
+    assert_eq!(strategies, vec!["global"], "unfiltered must use global counts");
     let pop = pop_by_filter(&model, None);
     assert_facets_eq(&got, &oracle(&specs, |_| pop.clone()), "unfiltered/global");
 
@@ -573,13 +585,11 @@ fn test_facet_filtered_strategies_parity_and_crossover() {
         ),
     ];
     for (name, f, expected_strategy) in cases {
-        take_strategy_trace();
         let specs = all_specs();
         // Array-range facets force a leaf/doc pass for complement filters; check the strategy on
         // a request without them, then full parity with them.
         let simple = without_array_ranges(specs);
-        let got = col.facet(Some(&f), &simple).unwrap();
-        let trace = take_strategy_trace();
+        let (got, trace) = facet_traced(&col, Some(&f), &simple);
         if !expected_strategy.is_empty() {
             assert!(
                 trace.contains(&expected_strategy),
@@ -614,19 +624,17 @@ fn test_facet_crossover_beyond_forward_pass_limit() {
         FacetSpec::ranges("nums", vec![FacetRange::between(0i64, 5i64), FacetRange::from_value(3i64)]),
     ];
     // > 2048 matching docs.
-    take_strategy_trace();
     let f = eq("category", "many");
-    let got = col.facet(Some(&f), &specs).unwrap();
-    assert_eq!(take_strategy_trace(), vec!["leaf_masks_no_views"]);
+    let (got, strategies) = facet_traced(&col, Some(&f), &specs);
+    assert_eq!(strategies, vec!["leaf_masks_no_views"]);
     let pop = pop_by_filter(&model, Some(&f));
     assert!(pop.len() > 2048);
     assert_facets_eq(&got, &oracle(&specs, |_| pop.clone()), "over 2048");
 
     // <= 2048 matching docs in few leaves -> forward pass.
-    take_strategy_trace();
     let f2 = eq("category", "few");
-    let got2 = col.facet(Some(&f2), &specs).unwrap();
-    assert_eq!(take_strategy_trace(), vec!["docs"]);
+    let (got2, strategies) = facet_traced(&col, Some(&f2), &specs);
+    assert_eq!(strategies, vec!["docs"]);
     let pop2 = pop_by_filter(&model, Some(&f2));
     assert_facets_eq(&got2, &oracle(&specs, |_| pop2.clone()), "under 2048");
     col.verify_ann_invariants().unwrap();
@@ -670,9 +678,7 @@ fn test_facet_disjunctive_modes() {
         // Non-self attribute with ExcludeSelf drops nothing referencing other attributes.
         FacetSpec::terms("active").with_alias("active_self").exclude_self(),
     ];
-    take_strategy_trace();
-    let got = col.facet(Some(&query), &specs).unwrap();
-    let trace = take_strategy_trace();
+    let (got, trace) = facet_traced(&col, Some(&query), &specs);
     assert!(trace.contains(&"global"), "Custom(None) facet should use global counts: {trace:?}");
 
     let both = Filter::And(vec![f_rank.clone(), f_tag.clone()]);

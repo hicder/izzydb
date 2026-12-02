@@ -41,13 +41,32 @@ impl BlockMaskProvider for LivenessMaskProvider<'_> {
 }
 
 /// RocksDB-backed [`FtsPostingSource`] adapter over [`Storage`].
+///
+/// Segment sharding follows the query's segment snapshot when one is given, so parallel
+/// shards cover the same segments as the liveness mask.
+///
+/// ```text
+/// let source = StorageFtsSource::new(&storage).with_snapshot(&ctx.snap);
+/// ```
 pub struct StorageFtsSource<'a> {
+    /// Storage holding the postings, term records and document lengths.
     storage: &'a Storage,
+    /// Segment snapshot to shard by; `None` takes the current one.
+    snap: Option<&'a SegmentTableSnapshot>,
 }
 
 impl<'a> StorageFtsSource<'a> {
     pub fn new(storage: &'a Storage) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            snap: None,
+        }
+    }
+
+    /// Shard by `snap` instead of the current segment table.
+    pub fn with_snapshot(mut self, snap: &'a SegmentTableSnapshot) -> Self {
+        self.snap = Some(snap);
+        self
     }
 }
 
@@ -207,7 +226,14 @@ impl FtsPostingSource for StorageFtsSource<'_> {
         if max_shards <= 1 {
             return None;
         }
-        let snap = self.storage.segment_snapshot();
+        let current;
+        let snap = match self.snap {
+            Some(snap) => snap,
+            None => {
+                current = self.storage.segment_snapshot();
+                &*current
+            }
+        };
         let visible: Vec<SegmentId> = snap
             .segments
             .iter()

@@ -9,12 +9,15 @@ use izzydb_core::rank::RankBy;
 use izzydb_core::rowset::RowSet;
 use izzydb_core::schema::{AttributeType, ColumnStorage, ScalarValue};
 use izzydb_fts::{Bm25Result, RankModifier};
-use izzydb_storage::SegmentTableSnapshot;
 use izzydb_storage::codec::{RowView, decode_scalar_val_bytes, ordered_type_tag};
 
 use crate::collection::Collection;
-use crate::filter_plan::{self, FilterPlan, FilterPlanTrace};
-use crate::fts_index::LivenessMaskProvider;
+use crate::filter_plan::{RowOutcome, materialize};
+use crate::fts_index::{LivenessMaskProvider, StorageFtsSource};
+use crate::planner::{
+    CostParams, ExecStats, FilterQuery, LeafResolution, PlanContext, PlanNode, RankShape,
+    materialize_filter, plan_lexical, plan_rank_leaf, rank_shape,
+};
 
 
 // ------------------------------------------------------------------------------------------
@@ -25,7 +28,11 @@ use super::*;
 
 impl Collection {
     /// Sound upper bound of a numeric `filterable` attribute using live counts in `default[0x06]`.
-    pub(super) fn attr_max_numeric(&self, attr_id: AttrId) -> Result<Option<f32>> {
+    pub(super) fn attr_max_numeric(
+        &self,
+        ctx: &PlanContext<'_>,
+        attr_id: AttrId,
+    ) -> Result<Option<f32>> {
         let Some(entry) = self.schema.get_by_id(attr_id) else {
             return Ok(None);
         };
@@ -39,7 +46,7 @@ impl Collection {
         }
         let tag = ordered_type_tag(entry.attr_type)?;
         let vbytes_opt = if entry.storage == ColumnStorage::Detached {
-            let col_gen = crate::detached::current_detached_gen(&self.storage, attr_id)?;
+            let col_gen = ctx.detached_gen(attr_id);
             self.storage.max_detached_count_key(attr_id, col_gen, tag)?
         } else {
             self.storage.max_attr_count_key(attr_id, tag)?
@@ -57,29 +64,31 @@ impl Collection {
         Ok(ub.is_finite().then_some(ub))
     }
 
-    pub(super) fn resolve_filter_sets(&self, node: &mut Node) -> Result<()> {
-        const MAX_ROW_SET: u64 = 1 << 20;
+    /// Replace `Filter` leaves with constants or row sets where the plan allows.
+    pub(super) fn resolve_filter_sets(&self, ctx: &PlanContext<'_>, node: &mut Node) -> Result<()> {
         match node {
             Node::Filter(f) => {
-                let mut trace = FilterPlanTrace::default();
-                match filter_plan::plan_filter_with_trace(
-                    &self.storage,
-                    &self.schema,
-                    f,
-                    &self.fts_index,
-                    &mut trace,
-                )? {
-                    FilterPlan::Empty => *node = Node::Const(0.0),
-                    FilterPlan::All => *node = Node::Const(1.0),
-                    FilterPlan::Materialized(rs) if rs.len() <= MAX_ROW_SET => {
-                        *node = Node::RowSet(Arc::new(rs));
+                let params = CostParams::DEFAULT;
+                let query = FilterQuery::new(ctx, params, f)?;
+                match plan_rank_leaf(ctx, &params, &query)? {
+                    LeafResolution::Const(c) => *node = Node::Const(c),
+                    LeafResolution::PerRow => {}
+                    LeafResolution::RowSet { max_rows, .. } => {
+                        let mut stats = ExecStats::default();
+                        match query.execute(ctx, &mut stats)? {
+                            RowOutcome::All => *node = Node::Const(1.0),
+                            RowOutcome::Empty => *node = Node::Const(0.0),
+                            RowOutcome::Rows(rows) if rows.len() <= max_rows => {
+                                *node = Node::RowSet(Arc::new(rows.clone()));
+                            }
+                            RowOutcome::Rows(_) | RowOutcome::Lazy { .. } => {}
+                        }
                     }
-                    _ => {}
                 }
             }
             Node::Sum(c) | Node::Max(c) | Node::Product(c) => {
                 for n in c {
-                    self.resolve_filter_sets(n)?;
+                    self.resolve_filter_sets(ctx, n)?;
                 }
             }
             _ => {}
@@ -96,9 +105,28 @@ impl Collection {
         top_k: usize,
     ) -> Result<Vec<Bm25Result>> {
         rank_by.validate(&self.schema)?;
-        if let Some(f) = filter {
-            f.validate(&self.schema)?;
-        }
+        let ctx = self.plan_context()?;
+        let query = filter
+            .map(|f| FilterQuery::new(&ctx, CostParams::DEFAULT, f))
+            .transpose()?;
+        self.rank_query_in(
+            &ctx,
+            rank_by,
+            query.as_ref(),
+            top_k,
+            &mut ExecStats::default(),
+        )
+    }
+
+    /// Run a rank query against `ctx`. `rank_by` must be validated.
+    pub(crate) fn rank_query_in(
+        &self,
+        ctx: &PlanContext<'_>,
+        rank_by: &RankBy,
+        filter: Option<&FilterQuery>,
+        top_k: usize,
+        stats: &mut ExecStats,
+    ) -> Result<Vec<Bm25Result>> {
         if top_k == 0 || self.is_empty() {
             return Ok(Vec::new());
         }
@@ -106,128 +134,114 @@ impl Collection {
         if matches!(norm, RankBy::Const(c) if c <= 0.0) {
             return Ok(Vec::new());
         }
-        match classify(&norm) {
-            Plan::Lexical => self.lexical_query(&norm, filter, top_k, None),
-            Plan::Rescored { lex, mult, add } => {
-                self.rescored_query(&norm, lex, mult, add, filter, top_k)
+        match rank_shape(&self.schema, &norm) {
+            RankShape::Lexical => self.lexical_query(ctx, &norm, filter, top_k, None, stats),
+            RankShape::Rescored { lex, mult, add } => {
+                self.rescored_query(ctx, &norm, lex, mult, add, filter, top_k, stats)
             }
-            Plan::General => {
-                if !norm.has_bm25()
-                    && let Some(res) = self.monotone_rank_query(&norm, filter, top_k)?
-                {
-                    return Ok(res);
-                }
+            RankShape::Monotone { attr, descending } => {
+                self.monotone_rank_query(ctx, &norm, &attr, descending, filter, top_k, stats)
+            }
+            RankShape::General => {
                 let mut topk = TopK::new(top_k);
-                self.general_eval(&norm, filter, &mut |_row, doc_id, s| topk.push(doc_id, s))?;
+                self.general_eval(ctx, &norm, filter, stats, &mut |_row, doc_id, s| {
+                    topk.push(doc_id, s)
+                })?;
                 Ok(topk.into_sorted())
             }
         }
     }
 
-    /// Exact [`RowSet`] of all live rows with score `> 0` that match `filter` (used for faceting).
+    /// Exact [`RowSet`] of all live rows with score `> 0` (used for faceting).
     pub(crate) fn rank_matching_rowset(
         &self,
+        ctx: &PlanContext<'_>,
         rank_by: &RankBy,
-        filter: Option<&Filter>,
     ) -> Result<RowSet> {
         rank_by.validate(&self.schema)?;
-        if let Some(f) = filter {
-            f.validate(&self.schema)?;
-        }
         if self.is_empty() {
             return Ok(RowSet::empty());
         }
         let norm = rank_by.normalize();
         if norm.is_pure_lexical() {
-            let lex_rs = self.fts_index.eval_rank_by_match_rowset(
+            return self.fts_index.eval_rank_by_match_rowset_at(
                 &self.storage,
+                &ctx.snap,
                 &self.schema,
                 &norm,
-            )?;
-            if lex_rs.is_empty() {
-                return Ok(RowSet::empty());
-            }
-            return match filter {
-                Some(f) => {
-                    let f_rs = filter_plan::materialize_filter(
-                        &self.storage,
-                        &self.schema,
-                        f,
-                        &self.fts_index,
-                    )?;
-                    Ok(lex_rs.and(&f_rs))
-                }
-                None => Ok(lex_rs),
-            };
+            );
         }
         let mut rows = Vec::new();
-        self.general_eval(&norm, filter, &mut |row, _doc_id, _s| rows.push(row))?;
+        let mut stats = ExecStats::default();
+        self.general_eval(ctx, &norm, None, &mut stats, &mut |row, _doc_id, _s| {
+            rows.push(row)
+        })?;
         Ok(RowSet::from_rows(rows))
     }
 
-    /// Run a pure lexical `rank_by` through MAXSCORE using `LivenessMaskProvider` + optional
-    /// [`FilterPlan`] pushdown and [`LexModifier`].
+    /// Run a pure lexical `rank_by` through MAXSCORE using the planned row mask and
+    /// post-filter, with an optional [`LexModifier`].
     pub(crate) fn lexical_query(
         &self,
+        ctx: &PlanContext<'_>,
         rank_by: &RankBy,
-        filter: Option<&Filter>,
+        filter: Option<&FilterQuery>,
         top_k: usize,
         modifier: Option<&LexModifier>,
+        stats: &mut ExecStats,
     ) -> Result<Vec<Bm25Result>> {
-        let snap = self.storage.segment_snapshot();
-        match filter {
-            None => self.run_lexical(rank_by, top_k, &snap, None, None, modifier),
-            Some(f) => {
-                let mut trace = FilterPlanTrace::default();
-                match filter_plan::plan_filter_with_trace(
-                    &self.storage,
-                    &self.schema,
-                    f,
-                    &self.fts_index,
-                    &mut trace,
-                )? {
-                    FilterPlan::Empty => Ok(Vec::new()),
-                    FilterPlan::All => self.run_lexical(rank_by, top_k, &snap, None, None, modifier),
-                    FilterPlan::Materialized(rs) => {
-                        if rs.is_empty() {
-                            return Ok(Vec::new());
-                        }
-                        self.run_lexical(rank_by, top_k, &snap, Some(&rs), None, modifier)
-                    }
-                    FilterPlan::Lazy { residual, seed } => self.run_lexical(
-                        rank_by,
-                        top_k,
-                        &snap,
-                        seed.as_ref(),
-                        Some(&residual),
-                        modifier,
-                    ),
-                }
+        match plan_lexical(ctx, filter)? {
+            PlanNode::Empty => return Ok(Vec::new()),
+            PlanNode::Lexical {
+                mask: None,
+                post_filter: None,
+            } => return self.run_lexical(ctx, rank_by, top_k, None, None, modifier),
+            _ => {}
+        }
+        let Some(filter) = filter else {
+            return self.run_lexical(ctx, rank_by, top_k, None, None, modifier);
+        };
+        // The plan's mask and post-filter are the filter's own rows and residual.
+        match filter.execute(ctx, stats)? {
+            RowOutcome::Empty => Ok(Vec::new()),
+            RowOutcome::All => self.run_lexical(ctx, rank_by, top_k, None, None, modifier),
+            RowOutcome::Rows(rows) => {
+                self.run_lexical(ctx, rank_by, top_k, Some(rows), None, modifier)
             }
+            RowOutcome::Lazy { residual, seed, .. } => self.run_lexical(
+                ctx,
+                rank_by,
+                top_k,
+                seed.as_ref(),
+                Some(&residual.filter),
+                modifier,
+            ),
         }
     }
 
     pub(super) fn run_lexical(
         &self,
+        ctx: &PlanContext<'_>,
         rank_by: &RankBy,
         top_k: usize,
-        snap: &SegmentTableSnapshot,
         filter_rs: Option<&RowSet>,
         post_filter: Option<&Filter>,
         modifier: Option<&LexModifier>,
     ) -> Result<Vec<Bm25Result>> {
         let mask = LivenessMaskProvider {
-            snap,
+            snap: &ctx.snap,
             filter: filter_rs,
         };
+        let source = StorageFtsSource::new(&self.storage).with_snapshot(&ctx.snap);
         let Some(m) = modifier else {
             return match post_filter {
-                None => self.fts_index.query_bm25(
-                    &self.storage,
+                None => self.fts_index.query_bm25_from(
+                    &source,
                     &self.schema,
                     rank_by,
                     top_k,
                     Some(&mask),
+                    None,
                     None,
                 ),
                 Some(f) => {
@@ -238,13 +252,14 @@ impl Collection {
                         let view = RowView::parse(&slice)?;
                         RowCtx::new(self, row, view).filter_matches(f)
                     };
-                    self.fts_index.query_bm25(
-                        &self.storage,
+                    self.fts_index.query_bm25_from(
+                        &source,
                         &self.schema,
                         rank_by,
                         top_k,
                         Some(&mask),
                         Some(&mut lazy),
+                        None,
                     )
                 }
             };
@@ -281,8 +296,8 @@ impl Collection {
                 total.min(f32::MAX)
             })
         };
-        self.fts_index.query_bm25_with(
-            &self.storage,
+        self.fts_index.query_bm25_from(
+            &source,
             &self.schema,
             rank_by,
             top_k,
@@ -296,14 +311,17 @@ impl Collection {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn rescored_query(
         &self,
+        ctx: &PlanContext<'_>,
         norm: &RankBy,
         lex: RankBy,
         mult: Vec<RankBy>,
         add: Vec<RankBy>,
-        filter: Option<&Filter>,
+        filter: Option<&FilterQuery>,
         top_k: usize,
+        stats: &mut ExecStats,
     ) -> Result<Vec<Bm25Result>> {
         let mut no_lex = Vec::new();
         let mut mult_node = (!mult.is_empty())
@@ -313,22 +331,24 @@ impl Collection {
             .as_ref()
             .map(|e| Node::compile(e, &self.schema, &mut no_lex));
         if let Some(n) = mult_node.as_mut() {
-            self.resolve_filter_sets(n)?;
+            self.resolve_filter_sets(ctx, n)?;
         }
         if let Some(n) = add_node.as_mut() {
-            self.resolve_filter_sets(n)?;
+            self.resolve_filter_sets(ctx, n)?;
         }
         let mult_ub = match &mult_node {
-            Some(n) => n.upper_bound(self)?,
+            Some(n) => n.upper_bound(self, ctx)?,
             None => 1.0,
         };
         let add_ub = match &add_node {
-            Some(n) => n.upper_bound(self)?,
+            Some(n) => n.upper_bound(self, ctx)?,
             None => 0.0,
         };
         if !(mult_ub.is_finite() && mult_ub > 0.0 && add_ub.is_finite()) {
             let mut topk = TopK::new(top_k);
-            self.general_eval(norm, filter, &mut |_row, doc_id, s| topk.push(doc_id, s))?;
+            self.general_eval(ctx, norm, filter, stats, &mut |_row, doc_id, s| {
+                topk.push(doc_id, s)
+            })?;
             return Ok(topk.into_sorted());
         }
         let modifier = LexModifier {
@@ -337,7 +357,8 @@ impl Collection {
             mult_ub,
             add_ub,
         };
-        let mut results = self.lexical_query(&lex, filter, top_k, Some(&modifier))?;
+        let mut results =
+            self.lexical_query(ctx, &lex, filter, top_k, Some(&modifier), stats)?;
 
         if let Some(add_node) = modifier.add.as_ref()
             && add_ub > 0.0
@@ -345,36 +366,26 @@ impl Collection {
             let covered =
                 results.len() == top_k && results.last().is_some_and(|r| r.score > add_ub);
             if !covered {
-                let lex_rs =
-                    self.fts_index
-                        .eval_rank_by_match_rowset(&self.storage, &self.schema, &lex)?;
+                let lex_rs = self.fts_index.eval_rank_by_match_rowset_at(
+                    &self.storage,
+                    &ctx.snap,
+                    &self.schema,
+                    &lex,
+                )?;
                 let support = add_expr.as_ref().and_then(positive_support);
-                let snap = self.storage.segment_snapshot();
                 let cand_rs = match (support, filter) {
-                    (Some(sup), Some(f)) => filter_plan::materialize_filter(
-                        &self.storage,
-                        &self.schema,
-                        &Filter::And(vec![f.clone(), sup]),
-                        &self.fts_index,
+                    (Some(sup), Some(f)) => materialize_filter(
+                        ctx,
+                        &Filter::And(vec![f.filter().clone(), sup]),
                     )?,
-                    (Some(sup), None) => filter_plan::materialize_filter(
-                        &self.storage,
-                        &self.schema,
-                        &sup,
-                        &self.fts_index,
-                    )?,
-                    (None, Some(f)) => filter_plan::materialize_filter(
-                        &self.storage,
-                        &self.schema,
-                        f,
-                        &self.fts_index,
-                    )?,
-                    (None, None) => RowSet::from_all_live(&*snap),
+                    (Some(sup), None) => materialize_filter(ctx, &sup)?,
+                    (None, Some(f)) => materialize(ctx, f.execute(ctx, stats)?)?.into_owned(),
+                    (None, None) => RowSet::from_all_live(&*ctx.snap),
                 }
                 .and_not(&lex_rs);
 
                 let mut topk = TopK::new(top_k);
-                self.scan_rowset(add_node, &cand_rs, &[], &mut |_row, doc_id, s| {
+                self.scan_rowset(ctx, add_node, &cand_rs, &[], &mut |_row, doc_id, s| {
                     topk.push(doc_id, s)
                 })?;
                 results.extend(topk.into_sorted());

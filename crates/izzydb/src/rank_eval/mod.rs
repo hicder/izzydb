@@ -1,4 +1,5 @@
-//! Generalized [`RankBy`] execution on v3 `RowId` / `RowSet` / [`FilterPlan`].
+//! Generalized [`RankBy`] execution on v3 `RowId` / `RowSet`. The query planner chooses the
+//! strategy from the normalized shape:
 //!
 //! | normalized shape                                    | strategy                                              |
 //! |-----------------------------------------------------|-------------------------------------------------------|

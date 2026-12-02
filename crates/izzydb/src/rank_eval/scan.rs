@@ -4,7 +4,6 @@ use std::collections::HashMap;
 
 use izzydb_core::config::{AttrId, DocId, ROW_BLOCK_SIZE, RowId, SegmentId, for_each_set_bit_256};
 use izzydb_core::error::Result;
-use izzydb_core::filter::Filter;
 use izzydb_core::rank::{DecayMode, RankBy, eval_decay, eval_saturate};
 use izzydb_core::rowset::RowSet;
 use izzydb_core::schema::ColumnStorage;
@@ -13,8 +12,9 @@ use izzydb_storage::column::ColumnBlockView;
 
 use crate::attr_reader::{AttrReader, ColumnReader, RowStoreReader};
 use crate::collection::Collection;
-use crate::filter_plan::{self};
-use crate::fts_index::LivenessMaskProvider;
+use crate::filter_plan::materialize;
+use crate::fts_index::{LivenessMaskProvider, StorageFtsSource};
+use crate::planner::{ExecStats, FilterQuery, PlanContext};
 use crate::segments::RowResolver;
 
 
@@ -27,6 +27,7 @@ use super::*;
 impl Collection {
     pub(super) fn scan_rowset(
         &self,
+        ctx: &PlanContext<'_>,
         node: &Node,
         rowset: &RowSet,
         lex_maps: &[HashMap<DocId, f32>],
@@ -35,7 +36,7 @@ impl Collection {
         if rowset.is_empty() {
             return Ok(());
         }
-        let col_reader = ColumnReader::new(&self.storage, &self.schema)?;
+        let col_reader = ColumnReader::new(ctx);
         let row_reader = RowStoreReader::new(&self.storage);
         let mut lex_scores = vec![0.0f32; lex_maps.len()];
         let mut batch: Vec<RowId> = Vec::with_capacity(SCAN_BATCH);
@@ -53,7 +54,7 @@ impl Collection {
                 && lex_maps.is_empty()
                 && let Some(block_eval) = Self::as_single_block_simd_leaf(node)
             {
-                self.scan_segment_simd_blocks(seg, bm, block_eval, sink)?;
+                self.scan_segment_simd_blocks(ctx, seg, bm, block_eval, sink)?;
                 continue;
             }
             if seg_columnar && !ref_attrs.is_empty() {
@@ -186,6 +187,7 @@ impl Collection {
 
     pub(super) fn scan_segment_simd_blocks(
         &self,
+        ctx: &PlanContext<'_>,
         seg: SegmentId,
         bm: &roaring::RoaringBitmap,
         (attr_id, op): (AttrId, SimdLeafOp),
@@ -210,7 +212,7 @@ impl Collection {
             .get_by_id(attr_id)
             .is_some_and(|e| e.storage == ColumnStorage::Detached)
         {
-            let col_gen = crate::detached::current_detached_gen(&self.storage, attr_id)?;
+            let col_gen = ctx.detached_gen(attr_id);
             let det_keys: Vec<(AttrId, izzydb_core::config::ColumnGen, SegmentId, u32)> = by_block
                 .iter()
                 .map(|&(blk, _)| (attr_id, col_gen, seg, blk))
@@ -355,46 +357,45 @@ impl Collection {
 
     pub(super) fn general_eval(
         &self,
+        ctx: &PlanContext<'_>,
         norm: &RankBy,
-        filter: Option<&Filter>,
+        filter: Option<&FilterQuery>,
+        stats: &mut ExecStats,
         sink: &mut dyn FnMut(RowId, DocId, f32),
     ) -> Result<()> {
         let mut lex = Vec::new();
         let mut node = Node::compile(norm, &self.schema, &mut lex);
-        self.resolve_filter_sets(&mut node)?;
+        self.resolve_filter_sets(ctx, &mut node)?;
         let lex_sets: Vec<RowSet> = lex
             .iter()
             .map(|e| {
-                self.fts_index
-                    .eval_rank_by_match_rowset(&self.storage, &self.schema, e)
+                self.fts_index.eval_rank_by_match_rowset_at(
+                    &self.storage,
+                    &ctx.snap,
+                    &self.schema,
+                    e,
+                )
             })
             .collect::<Result<_>>()?;
 
-        let snap = self.storage.segment_snapshot();
+        let mut filter_rows = || -> Result<Option<RowSet>> {
+            filter
+                .map(|f| Ok(materialize(ctx, f.execute(ctx, stats)?)?.into_owned()))
+                .transpose()
+        };
         let cand_rs = match node.positive_universe(&lex_sets) {
-            Some(mut rs) => {
+            Some(rs) => {
                 if rs.is_empty() {
                     return Ok(());
                 }
-                if let Some(f) = filter {
-                    let f_rs = filter_plan::materialize_filter(
-                        &self.storage,
-                        &self.schema,
-                        f,
-                        &self.fts_index,
-                    )?;
-                    rs = rs.and(&f_rs);
+                match filter_rows()? {
+                    Some(filtered) => rs.and(&filtered),
+                    None => rs,
                 }
-                rs
             }
-            None => match filter {
-                Some(f) => filter_plan::materialize_filter(
-                    &self.storage,
-                    &self.schema,
-                    f,
-                    &self.fts_index,
-                )?,
-                None => RowSet::from_all_live(&*snap),
+            None => match filter_rows()? {
+                Some(filtered) => filtered,
+                None => RowSet::from_all_live(&*ctx.snap),
             },
         };
         if cand_rs.is_empty() {
@@ -404,23 +405,25 @@ impl Collection {
         let mut lex_maps = Vec::with_capacity(lex.len());
         if !lex.is_empty() {
             let mask = LivenessMaskProvider {
-                snap: &snap,
+                snap: &ctx.snap,
                 filter: Some(&cand_rs),
             };
+            let source = StorageFtsSource::new(&self.storage).with_snapshot(&ctx.snap);
             let k = (cand_rs.len() as usize).max(1);
             for expr in &lex {
-                let hits = self.fts_index.query_bm25(
-                    &self.storage,
+                let hits = self.fts_index.query_bm25_from(
+                    &source,
                     &self.schema,
                     expr,
                     k,
                     Some(&mask),
                     None,
+                    None,
                 )?;
                 lex_maps.push(hits.into_iter().map(|h| (h.id, h.score)).collect());
             }
         }
-        self.scan_rowset(&node, &cand_rs, &lex_maps, sink)
+        self.scan_rowset(ctx, &node, &cand_rs, &lex_maps, sink)
     }
 }
 

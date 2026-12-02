@@ -55,10 +55,32 @@ impl FtsIndex {
         lazy_filter: Option<&mut dyn FnMut(RowId) -> Result<bool>>,
         modifier: Option<RankModifier<'_>>,
     ) -> Result<Vec<Bm25Result>> {
-        let source = StorageFtsSource::new(storage);
+        self.query_bm25_from(
+            &StorageFtsSource::new(storage),
+            schema,
+            rank_by,
+            top_k,
+            block_mask,
+            lazy_filter,
+            modifier,
+        )
+    }
+
+    /// [`FtsIndex::query_bm25_with`] reading through `source`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn query_bm25_from(
+        &self,
+        source: &StorageFtsSource<'_>,
+        schema: &CollectionSchema,
+        rank_by: &RankBy,
+        top_k: usize,
+        block_mask: Option<&dyn BlockMaskProvider>,
+        lazy_filter: Option<&mut dyn FnMut(RowId) -> Result<bool>>,
+        modifier: Option<RankModifier<'_>>,
+    ) -> Result<Vec<Bm25Result>> {
         let mut buf = self.acquire_buffer();
         execute_rank_by_with_shards(
-            &source,
+            source,
             schema,
             rank_by,
             top_k,
@@ -163,6 +185,22 @@ impl FtsIndex {
         query: &TokenQuery,
         last_as_prefix: bool,
     ) -> Result<RowSet> {
+        let snap = storage.segment_snapshot();
+        self.eval_fts_predicate_at(storage, &snap, schema, kind, attr, query, last_as_prefix)
+    }
+
+    /// [`FtsIndex::eval_fts_predicate`] with liveness from `snap`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_fts_predicate_at(
+        &self,
+        storage: &Storage,
+        snap: &SegmentTableSnapshot,
+        schema: &CollectionSchema,
+        kind: FtsPredicateKind,
+        attr: &str,
+        query: &TokenQuery,
+        last_as_prefix: bool,
+    ) -> Result<RowSet> {
         let entry = schema
             .get_by_name(attr)
             .ok_or_else(|| TreeError::InvalidFilter(format!("unknown attribute '{attr}'")))?;
@@ -179,7 +217,6 @@ impl FtsIndex {
             return Ok(RowSet::empty());
         }
 
-        let snap = storage.segment_snapshot();
         let source = StorageFtsSource::new(storage);
         let prefix_expansions = if last_as_prefix {
             let prefix = &qtokens.last().unwrap().text;
@@ -191,7 +228,7 @@ impl FtsIndex {
         match kind {
             FtsPredicateKind::AnyToken => eval_any_token_predicate(
                 storage,
-                &snap,
+                snap,
                 &source,
                 entry.id,
                 &qtokens,
@@ -199,7 +236,7 @@ impl FtsIndex {
             ),
             FtsPredicateKind::AllTokens => eval_all_tokens_predicate(
                 storage,
-                &snap,
+                snap,
                 &source,
                 entry.id,
                 &qtokens,
@@ -207,7 +244,7 @@ impl FtsIndex {
             ),
             FtsPredicateKind::TokenSequence => eval_token_sequence_predicate(
                 storage,
-                &snap,
+                snap,
                 &source,
                 entry.id,
                 &qtokens,
@@ -224,8 +261,19 @@ impl FtsIndex {
         rank_by: &RankBy,
     ) -> Result<RowSet> {
         let snap = storage.segment_snapshot();
+        self.eval_rank_by_match_rowset_at(storage, &snap, schema, rank_by)
+    }
+
+    /// [`FtsIndex::eval_rank_by_match_rowset`] with liveness from `snap`.
+    pub(crate) fn eval_rank_by_match_rowset_at(
+        &self,
+        storage: &Storage,
+        snap: &SegmentTableSnapshot,
+        schema: &CollectionSchema,
+        rank_by: &RankBy,
+    ) -> Result<RowSet> {
         let source = StorageFtsSource::new(storage);
-        self.rank_by_match(storage, &snap, &source, schema, rank_by, 1.0)
+        self.rank_by_match(storage, snap, &source, schema, rank_by, 1.0)
     }
 
     fn rank_by_match(

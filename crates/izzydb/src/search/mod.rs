@@ -11,5 +11,7 @@ pub use ann::*;
 pub use filtered::*;
 pub use options::*;
 pub use route::*;
+pub(crate) use postings::PostingMembership;
 pub(crate) use score::*;
+pub(crate) use filtered::{VectorIndex, search_planned};
 

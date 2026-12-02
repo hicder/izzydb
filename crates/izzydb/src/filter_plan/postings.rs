@@ -1,55 +1,35 @@
-//! Posting and range loading for plan evaluation.
+//! Posting and range loading.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use roaring::RoaringBitmap;
 
 use izzydb_core::config::{AttrId, SegmentId};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::rowset::{Liveness, RowSet};
-use izzydb_core::schema::{CollectionSchema, ColumnStorage, ScalarValue, SchemaEntry};
-use izzydb_storage::codec::{
-    SegBitsetAccum, SegPostingView, ZoneEntry, encode_f64_ordered, encode_i64_ordered,
-    encode_str_ordered, ordered_type_tag,
-};
+use izzydb_core::schema::{ColumnStorage, SchemaEntry};
+use izzydb_storage::codec::{SegBitsetAccum, SegPostingView};
 use izzydb_storage::bsi::{
     BSI_BASE_PLANE, BSI_CHUNK_ROWS, BSI_PRESENT_PLANE, BSI_WORDS, BsiChunk, decode_base,
     decode_plane,
 };
 use izzydb_storage::{SegmentTableSnapshot, Storage};
 
-use crate::detached::{
-    apply_overwritten_correction_for_filter, block_slot_matches_any_encoded, current_detached_gen,
-};
-
-use super::*;
-
-#[inline]
-pub(super) fn get_attr_or_detached_count(
-    storage: &Storage,
-    entry: &SchemaEntry,
-    attr_key: &[u8],
-) -> Result<u64> {
-    if entry.storage == ColumnStorage::Detached {
-        let col_gen = current_detached_gen(storage, entry.id)?;
-        storage.get_detached_count(col_gen, attr_key)
-    } else {
-        storage.get_attr_count(attr_key)
-    }
-}
+use crate::detached::{apply_overwritten_correction_for_filter, block_slot_matches_any_encoded};
+use crate::planner::{EncodedRange, ExecStats, PlanContext, RangeAccess, RangeAccessPlan};
 
 pub(super) fn load_postings_for_keys(
-    storage: &Storage,
-    snap: &SegmentTableSnapshot,
+    ctx: &PlanContext<'_>,
     entry: &SchemaEntry,
     attr_keys: &[Vec<u8>],
 ) -> Result<RowSet> {
+    let (storage, snap): (&Storage, &SegmentTableSnapshot) = (ctx.storage, &ctx.snap);
     let mut by_seg: BTreeMap<SegmentId, RoaringBitmap> = BTreeMap::new();
     if entry.storage == ColumnStorage::Detached {
         if attr_keys.is_empty() {
             return Ok(RowSet::empty());
         }
-        let col_gen = current_detached_gen(storage, entry.id)?;
+        let col_gen = ctx.detached_gen(entry.id);
         let is_present_only = attr_keys.iter().any(|k| k.len() == 3);
         let mut enc_targets: Vec<Vec<u8>> = if is_present_only {
             Vec::new()
@@ -110,7 +90,7 @@ pub(super) fn load_postings_for_keys(
     }
 }
 
-pub(super) fn merge_postings_for_key(
+fn merge_postings_for_key(
     storage: &Storage,
     snap: &SegmentTableSnapshot,
     attr_key: &[u8],
@@ -127,7 +107,7 @@ pub(super) fn merge_postings_for_key(
     })
 }
 
-pub(super) fn finalize_seg_map(
+fn finalize_seg_map(
     snap: &SegmentTableSnapshot,
     by_seg: BTreeMap<SegmentId, RoaringBitmap>,
 ) -> RowSet {
@@ -135,7 +115,7 @@ pub(super) fn finalize_seg_map(
     RowSet::from_sorted_segs(pairs).into_live(snap)
 }
 
-pub(super) fn finalize_accum_map(
+fn finalize_accum_map(
     snap: &SegmentTableSnapshot,
     by_seg: BTreeMap<SegmentId, SegBitsetAccum>,
 ) -> RowSet {
@@ -146,119 +126,37 @@ pub(super) fn finalize_accum_map(
     RowSet::from_sorted_segs(pairs).into_live(snap)
 }
 
-pub(super) type EncodedBounds = (AttrId, u8, Option<(Vec<u8>, bool)>, Option<(Vec<u8>, bool)>);
-
-pub(super) fn encode_range_bounds(
-    schema: &CollectionSchema,
-    attr: &str,
-    lo: Option<&(ScalarValue, bool)>,
-    hi: Option<&(ScalarValue, bool)>,
-) -> Result<EncodedBounds> {
-    let entry = schema
-        .get_by_name(attr)
-        .ok_or_else(|| TreeError::InvalidFilter(format!("unknown attribute '{attr}'")))?;
-    let tag = ordered_type_tag(entry.attr_type)?;
-    let enc = |v: &ScalarValue| -> Result<Vec<u8>> {
-        match v {
-            ScalarValue::Int(x) => Ok(encode_i64_ordered(*x).to_vec()),
-            ScalarValue::Uint(x) => Ok(x.to_be_bytes().to_vec()),
-            ScalarValue::Float(x) => Ok(encode_f64_ordered(*x)?.to_vec()),
-            ScalarValue::String(s) => {
-                let mut out = Vec::with_capacity(s.len() + 2);
-                encode_str_ordered(s.as_bytes(), &mut out);
-                Ok(out)
-            }
-            other => Err(TreeError::InvalidFilter(format!(
-                "invalid range bound value {other:?}"
-            ))),
-        }
-    };
-    let lo_b = lo
-        .map(|(v, incl)| Ok::<_, TreeError>((enc(v)?, *incl)))
-        .transpose()?;
-    let hi_b = hi
-        .map(|(v, incl)| Ok::<_, TreeError>((enc(v)?, *incl)))
-        .transpose()?;
-    Ok((entry.id, tag, lo_b, hi_b))
-}
-
-pub(super) fn range_is_empty(lo: Option<&(Vec<u8>, bool)>, hi: Option<&(Vec<u8>, bool)>) -> bool {
-    if let (Some((lo_b, lo_incl)), Some((hi_b, hi_incl))) = (lo, hi) {
-        match lo_b.cmp(hi_b) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => !(*lo_incl && *hi_incl),
-            std::cmp::Ordering::Less => false,
-        }
-    } else {
-        false
-    }
-}
-
-pub(super) fn zone_overlaps(
-    zone: &ZoneEntry,
-    lo: Option<&(Vec<u8>, bool)>,
-    hi: Option<&(Vec<u8>, bool)>,
-) -> bool {
-    if let Some((lo_b, lo_incl)) = lo {
-        match zone.max.as_slice().cmp(lo_b.as_slice()) {
-            std::cmp::Ordering::Less => return false,
-            std::cmp::Ordering::Equal if !*lo_incl => return false,
-            _ => {}
-        }
-    }
-    if let Some((hi_b, hi_incl)) = hi {
-        match zone.min.as_slice().cmp(hi_b.as_slice()) {
-            std::cmp::Ordering::Greater => return false,
-            std::cmp::Ordering::Equal if !*hi_incl => return false,
-            _ => {}
-        }
-    }
-    true
-}
-
+/// Union the postings of every value inside `range`, reading each eligible segment through the
+/// access path the plan chose for its class.
 pub(super) fn load_postings_range(
-    ctx: &mut PlanCtx<'_>,
-    entry: &SchemaEntry,
-    attr_id: AttrId,
-    tag: u8,
-    lo: Option<&(Vec<u8>, bool)>,
-    hi: Option<&(Vec<u8>, bool)>,
+    ctx: &PlanContext<'_>,
+    range: &EncodedRange,
+    access: &RangeAccessPlan,
+    stats: &mut ExecStats,
 ) -> Result<RowSet> {
-    let seg_zones: Option<&HashMap<SegmentId, ZoneEntry>> = ctx.zones.get(&(attr_id, tag));
-    let mut eligible_segs = RoaringBitmap::new();
-    for seg in ctx.snap.visible_segments() {
-        ctx.trace.range_zones_checked += 1;
-        let overlaps = seg_zones
-            .and_then(|m| m.get(&seg))
-            .is_some_and(|z| zone_overlaps(z, lo, hi));
-        if overlaps {
-            eligible_segs.insert(seg);
-        } else {
-            ctx.trace.range_segments_pruned += 1;
-        }
-    }
+    let entry = ctx.schema.get_by_id(range.attr).ok_or_else(|| {
+        TreeError::InvariantViolation(format!("planned attribute {} is not in schema", range.attr))
+    })?;
+    let (attr_id, tag) = (range.attr, range.tag);
+    stats.range_zones_checked += access.checked as usize;
+    stats.range_segments_pruned += access.pruned as usize;
+    let eligible_segs = &access.eligible;
     if eligible_segs.is_empty() {
         return Ok(RowSet::empty());
     }
 
     let mut by_seg: BTreeMap<SegmentId, RoaringBitmap> = BTreeMap::new();
-
-    // Bit-sliced index fast path: only worthwhile when the range spans enough distinct
-    // values that unioning value-major postings would dominate the plane reads.
     let mut resolved_segs = RoaringBitmap::new();
-    if entry.storage == ColumnStorage::Inline
-        && matches!(
-            entry.attr_type,
-            izzydb_core::schema::AttributeType::Int
-                | izzydb_core::schema::AttributeType::Uint
-                | izzydb_core::schema::AttributeType::Float
-        )
-        && bsi_worth_using(ctx, attr_id, tag, lo, hi)?
-    {
-        for seg in eligible_segs.iter() {
-            if let Some(bm) = load_bsi_segment(ctx.storage, ctx.snap, seg, attr_id, lo, hi)? {
+    let classes = ctx.seg_classes();
+    for (id, class, members) in classes.iter() {
+        if access.by_class.get(id) != Some(&RangeAccess::Bsi) {
+            continue;
+        }
+        debug_assert!(class.sealed && entry.storage == ColumnStorage::Inline);
+        for seg in eligible_segs & members {
+            if let Some(bm) = load_bsi_segment(ctx.storage, &ctx.snap, seg, attr_id, range)? {
                 resolved_segs.insert(seg);
-                ctx.trace.bsi_segments_evaluated += 1;
+                stats.bsi_segments_evaluated += 1;
                 if !bm.is_empty() {
                     by_seg.insert(seg, bm);
                 }
@@ -266,30 +164,21 @@ pub(super) fn load_postings_range(
         }
     }
 
-    let start_val = lo.map_or(&[][..], |(b, _)| b.as_slice());
-    let mut visited_segs = RoaringBitmap::new();
-    for seg in resolved_segs.iter() {
-        visited_segs.insert(seg);
-    }
-    // Every eligible segment was answered by the BSI: no value-major posting scan is needed.
-    let bsi_resolved_all = entry.storage != ColumnStorage::Detached && resolved_segs == eligible_segs;
+    let start_val = range.start();
+    let mut visited_segs = resolved_segs.clone();
 
     if entry.storage == ColumnStorage::Detached {
-        let col_gen = current_detached_gen(ctx.storage, attr_id)?;
+        let col_gen = ctx.detached_gen(attr_id);
         ctx.storage.visit_detached_postings_range(
             attr_id,
             col_gen,
             tag,
             start_val,
             |val_bytes, seg, bytes| {
-                if let Some((lo_b, lo_incl)) = lo
-                    && (val_bytes < lo_b.as_slice() || (!*lo_incl && val_bytes == lo_b.as_slice()))
-                {
+                if range.before(val_bytes) {
                     return Ok(true);
                 }
-                if let Some((hi_b, hi_incl)) = hi
-                    && (val_bytes > hi_b.as_slice() || (!*hi_incl && val_bytes == hi_b.as_slice()))
-                {
+                if range.past(val_bytes) {
                     return Ok(false);
                 }
                 if !eligible_segs.contains(seg) {
@@ -304,55 +193,44 @@ pub(super) fn load_postings_range(
         let mut buf = Vec::new();
         apply_overwritten_correction_for_filter(
             ctx.storage,
-            ctx.snap,
+            &ctx.snap,
             entry,
             col_gen,
             &mut by_seg,
             |view, slot| {
                 let mut matched = false;
                 view.for_each_encoded_value(slot, &mut buf, |val_bytes| {
-                    let ok_lo = lo.is_none_or(|(lo_b, incl)| {
-                        val_bytes > lo_b.as_slice() || (*incl && val_bytes == lo_b.as_slice())
-                    });
-                    let ok_hi = hi.is_none_or(|(hi_b, incl)| {
-                        val_bytes < hi_b.as_slice() || (*incl && val_bytes == hi_b.as_slice())
-                    });
-                    if ok_lo && ok_hi {
+                    if !range.before(val_bytes) && !range.past(val_bytes) {
                         matched = true;
                     }
                 })?;
                 Ok(matched)
             },
         )?;
-    } else {
+    } else if resolved_segs != *eligible_segs {
+        // Skipped entirely when the bit-sliced index answered every eligible segment.
         let mut accum: BTreeMap<SegmentId, SegBitsetAccum> = BTreeMap::new();
-        if !bsi_resolved_all {
-            ctx.storage.visit_attr_postings_range(
-                attr_id,
-                tag,
-                start_val,
-                |val_bytes, seg, bytes| {
-                    if let Some((lo_b, lo_incl)) = lo
-                        && (val_bytes < lo_b.as_slice() || (!*lo_incl && val_bytes == lo_b.as_slice()))
-                    {
-                        return Ok(true);
-                    }
-                    if let Some((hi_b, hi_incl)) = hi
-                        && (val_bytes > hi_b.as_slice() || (!*hi_incl && val_bytes == hi_b.as_slice()))
-                    {
-                        return Ok(false);
-                    }
-                    if !eligible_segs.contains(seg) || resolved_segs.contains(seg) {
-                        return Ok(true);
-                    }
-                    visited_segs.insert(seg);
-                    let view = SegPostingView::parse(bytes)?;
-                    let acc = accum.entry(seg).or_default();
-                    view.or_into_accum(acc)?;
-                    Ok(true)
-                },
-            )?;
-        }
+        ctx.storage.visit_attr_postings_range(
+            attr_id,
+            tag,
+            start_val,
+            |val_bytes, seg, bytes| {
+                if range.before(val_bytes) {
+                    return Ok(true);
+                }
+                if range.past(val_bytes) {
+                    return Ok(false);
+                }
+                if !eligible_segs.contains(seg) || resolved_segs.contains(seg) {
+                    return Ok(true);
+                }
+                visited_segs.insert(seg);
+                let view = SegPostingView::parse(bytes)?;
+                let acc = accum.entry(seg).or_default();
+                view.or_into_accum(acc)?;
+                Ok(true)
+            },
+        )?;
         for (seg, acc) in accum {
             let rb = acc.into_roaring();
             let entry = by_seg.entry(seg).or_default();
@@ -360,46 +238,9 @@ pub(super) fn load_postings_range(
         }
     }
 
-    ctx.trace.range_segments_visited += visited_segs.len() as usize;
+    stats.range_segments_visited += visited_segs.len() as usize;
     let pairs: Vec<(SegmentId, RoaringBitmap)> = by_seg.into_iter().collect();
-    Ok(RowSet::from_sorted_segs(pairs).into_live(ctx.snap))
-}
-
-/// Minimum number of distinct values a range must span before BSI plane reads beat a
-/// value-major posting union.
-const BSI_MIN_DISTINCT_VALUES: usize = 1_024;
-
-/// Probe the value counts cheaply and decide whether the bit-sliced index is worthwhile.
-fn bsi_worth_using(
-    ctx: &PlanCtx<'_>,
-    attr_id: AttrId,
-    tag: u8,
-    lo: Option<&(Vec<u8>, bool)>,
-    hi: Option<&(Vec<u8>, bool)>,
-) -> Result<bool> {
-    let start_val = lo.map_or(&[][..], |(b, _)| b.as_slice());
-    let mut distinct = 0usize;
-    let mut reached_threshold = false;
-    ctx.storage
-        .visit_attr_counts(attr_id, tag, start_val, |val_bytes, _cnt| -> Result<bool> {
-            if let Some((lo_b, lo_incl)) = lo
-                && (val_bytes < lo_b.as_slice() || (!*lo_incl && val_bytes == lo_b.as_slice()))
-            {
-                return Ok(true);
-            }
-            if let Some((hi_b, hi_incl)) = hi
-                && (val_bytes > hi_b.as_slice() || (!*hi_incl && val_bytes == hi_b.as_slice()))
-            {
-                return Ok(false);
-            }
-            distinct += 1;
-            if distinct >= BSI_MIN_DISTINCT_VALUES {
-                reached_threshold = true;
-                return Ok(false);
-            }
-            Ok(true)
-        })?;
-    Ok(reached_threshold)
+    Ok(RowSet::from_sorted_segs(pairs).into_live(&*ctx.snap))
 }
 
 /// Load and evaluate the bit-sliced index for one segment.
@@ -411,8 +252,7 @@ fn load_bsi_segment(
     snap: &SegmentTableSnapshot,
     seg: SegmentId,
     attr_id: AttrId,
-    lo: Option<&(Vec<u8>, bool)>,
-    hi: Option<&(Vec<u8>, bool)>,
+    range: &EncodedRange,
 ) -> Result<Option<RoaringBitmap>> {
     let ordered_bound = |bound: &Option<&(Vec<u8>, bool)>| -> Option<Option<(u64, bool)>> {
         match bound {
@@ -423,10 +263,10 @@ fn load_bsi_segment(
             Some(_) => None,
         }
     };
-    let Some(lo_bound) = ordered_bound(&lo) else {
+    let Some(lo_bound) = ordered_bound(&range.lo.as_ref()) else {
         return Ok(None);
     };
-    let Some(hi_bound) = ordered_bound(&hi) else {
+    let Some(hi_bound) = ordered_bound(&range.hi.as_ref()) else {
         return Ok(None);
     };
     let row_count = snap.segment_row_count(seg).unwrap_or(0);

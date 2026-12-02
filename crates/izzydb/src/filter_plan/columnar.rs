@@ -8,9 +8,8 @@ use izzydb_core::config::{AttrId, RowId, SegmentId, for_each_set_bit_256};
 use izzydb_core::error::Result;
 use izzydb_core::filter::Filter;
 use izzydb_core::schema::{AttributeType, CollectionSchema, ColumnStorage, ScalarValue};
-use izzydb_storage::codec::{SEG_FLAG_HAS_COLUMNS, SegmentState};
 use izzydb_storage::column::ColumnBlockView;
-use izzydb_storage::{SegmentTableSnapshot, Storage};
+use izzydb_storage::Storage;
 
 use crate::columns::force_row_fallback_enabled;
 
@@ -66,7 +65,7 @@ impl CompiledColumnFilter {
 ///
 /// ```text
 /// let filter = ColumnFilter::new(&schema, &Filter::Gte("score", 60.0.into())).unwrap();
-/// let hits = filter.match_candidates(&storage, &snap, &sorted_rows)?;
+/// let hits = filter.match_candidates(&storage, |seg| columnized.contains(seg), &sorted_rows)?;
 /// ```
 pub(crate) struct ColumnFilter<'a> {
     /// Compiled predicate evaluated against `cf_columns` blocks.
@@ -92,11 +91,12 @@ impl<'a> ColumnFilter<'a> {
         self.compiled.eval(views, slot)
     }
 
-    /// Evaluate candidates sorted by RowId. Missing results need row-store verification.
+    /// Evaluate candidates sorted by RowId, reading columns only from the segments the plan
+    /// says have them. Missing results need row-store verification.
     pub(crate) fn match_candidates(
         &self,
         storage: &Storage,
-        snap: &SegmentTableSnapshot,
+        has_columns: impl Fn(SegmentId) -> bool,
         rows: &[RowId],
     ) -> Result<Option<Vec<Option<bool>>>> {
         let mut blocks: Vec<(SegmentId, u32, Range<usize>)> = Vec::new();
@@ -106,12 +106,7 @@ impl<'a> ColumnFilter<'a> {
             let seg = segment_rows[0].seg();
             let mut start = offset;
             offset += segment_rows.len();
-            let Some(entry) = snap.get(seg) else {
-                continue;
-            };
-            if entry.meta.state != SegmentState::Sealed
-                || entry.meta.flags & SEG_FLAG_HAS_COLUMNS == 0
-            {
+            if !has_columns(seg) {
                 continue;
             }
             column_rows += segment_rows.len();
@@ -380,7 +375,7 @@ fn rhs_cmp(
     }
 }
 
-pub(super) fn filter_is_columnar_scalar_only(schema: &CollectionSchema, filter: &Filter) -> bool {
+pub(crate) fn filter_is_columnar_scalar_only(schema: &CollectionSchema, filter: &Filter) -> bool {
     let is_col_scalar = |attr: &str| {
         schema.get_by_name(attr).is_some_and(|e| {
             e.storage == ColumnStorage::Inline && e.is_columnar() && !e.attr_type.is_array()
@@ -438,29 +433,13 @@ pub(super) fn collect_filter_attr_ids(
     }
 }
 
-pub(super) fn try_eval_column_filter_segment(
+/// Evaluate `compiled` over the candidate locals of one columnized segment.
+pub(super) fn eval_column_filter_segment(
     storage: &Storage,
-    schema: &CollectionSchema,
-    snap: &SegmentTableSnapshot,
+    compiled: &CompiledColumnFilter,
     seg: SegmentId,
     cand_bm: &RoaringBitmap,
-    filter: &Filter,
-) -> Result<Option<RoaringBitmap>> {
-    if force_row_fallback_enabled() {
-        return Ok(None);
-    }
-    let Some(entry) = snap.get(seg) else {
-        return Ok(Some(RoaringBitmap::new()));
-    };
-    if entry.meta.state != SegmentState::Sealed
-        || (entry.meta.flags & SEG_FLAG_HAS_COLUMNS) == 0
-        || !filter_is_columnar_scalar_only(schema, filter)
-    {
-        return Ok(None);
-    }
-    let Some(compiled) = CompiledColumnFilter::compile(schema, filter) else {
-        return Ok(None);
-    };
+) -> Result<RoaringBitmap> {
     let attrs = compiled.attrs();
 
     let mut by_block: Vec<(u32, [u64; 4])> = Vec::new();
@@ -507,7 +486,7 @@ pub(super) fn try_eval_column_filter_segment(
         });
     }
 
-    Ok(Some(out))
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -546,6 +525,12 @@ mod tests {
         ]);
         let column_filter = ColumnFilter::new(&collection.schema, &filter).unwrap();
         let snap = collection.segment_snapshot();
+        let columnized = |seg| {
+            snap.get(seg).is_some_and(|e| {
+                e.meta.state == izzydb_storage::codec::SegmentState::Sealed
+                    && e.meta.flags & izzydb_storage::codec::SEG_FLAG_HAS_COLUMNS != 0
+            })
+        };
         let rows = [
             RowId::new(0, 0),
             RowId::new(0, 100),
@@ -555,14 +540,14 @@ mod tests {
         ];
         assert_eq!(
             column_filter
-                .match_candidates(&collection.storage, &snap, &rows)
+                .match_candidates(&collection.storage, columnized, &rows)
                 .unwrap(),
             Some(vec![Some(true), Some(false), Some(true), Some(false), None]),
         );
         let sparse_rows = [rows[0], rows[2]];
         assert_eq!(
             column_filter
-                .match_candidates(&collection.storage, &snap, &sparse_rows)
+                .match_candidates(&collection.storage, columnized, &sparse_rows)
                 .unwrap(),
             None,
         );

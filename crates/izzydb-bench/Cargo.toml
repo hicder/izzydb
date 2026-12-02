@@ -14,6 +14,6 @@ arrow-array = "55.2"
 arrow-schema = "55.2"
 izzydb.workspace = true
 izzydb-bulk = { path = "../izzydb-bulk" }
-parquet = { version = "55.2", default-features = false, features = ["arrow"] }
+parquet = { version = "55.2", default-features = false, features = ["arrow", "zstd"] }
 rand.workspace = true
 tempfile.workspace = true

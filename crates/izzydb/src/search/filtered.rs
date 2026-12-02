@@ -1,7 +1,12 @@
 //! Filtered ANN search regimes.
 
 use crate::filter_plan::{
-    self, ColumnFilter, FilterPlan, FilterPlanTrace, FilteredSearchRegime, LeafAttrFilter,
+    ColumnFilter, FilterPlanTrace, FilteredSearchRegime, LeafAttrFilter, Resolved, RowOutcome,
+    materialize, produce, resolve_adaptive,
+};
+use crate::planner::{
+    AnnShape, CostParams, ExecStats, FilterQuery, PlanContext, PlanNode, ResidualEval,
+    ResidualPlan, Selectivity, TraversalMask, VectorPlan, Verifier, plan_vector,
 };
 use crate::fts_index::FtsIndex;
 use crate::simd::LeafCandidate;
@@ -21,14 +26,16 @@ use izzydb_storage::{LeafAttrView, SegmentTableSnapshot, Storage};
 use rayon::prelude::*;
 use std::collections::{BinaryHeap, HashMap};
 
-use super::postings::PostingMembership;
+use super::PostingMembership;
+use super::ann::search_at;
 use super::score::{RabitqScanQuery, RoutingQuery};
 use super::*;
 
-/// Filtered approximate nearest neighbor search using the v3 `RowSet` planner:
+/// Filtered approximate nearest neighbor search. The query planner (`planner`) chooses the regime:
 /// - **Exact scan**: materialized sets with `<= exact_scan_threshold` rows
-/// - **Masked traversal**: materialized sets with selectivity `<= 0.5`
-/// - **Post-filter**: `Lazy` plans or high-selectivity (`> 0.5`) filters
+/// - **RaBitQ scan**: bounded, selective materialized sets
+/// - **Masked traversal**: sets or leaf-column filters with selectivity `<= 0.5`
+/// - **Post-filter**: lazy filters or broad ones
 #[allow(clippy::too_many_arguments)]
 pub fn search_filtered(
     storage: &Storage,
@@ -60,6 +67,7 @@ pub fn search_filtered(
     )
 }
 
+/// [`search_filtered`] with planner and regime diagnostics.
 #[allow(clippy::too_many_arguments)]
 pub fn search_filtered_with_trace(
     storage: &Storage,
@@ -75,214 +83,242 @@ pub fn search_filtered_with_trace(
     config: &TreeConfig,
     trace: &mut FilterPlanTrace,
 ) -> Result<Vec<(RowId, f32)>> {
-    if opts.beam_width == 0 {
-        return Err(TreeError::InvalidConfig("beam_width must be >= 1".into()));
-    }
-    filter.validate(schema)?;
-    let q = prepare_vector_cow(query, config.dim, config.metric)?;
-    if opts.k == 0 || meta.num_vectors == 0 {
-        trace.regime = Some(FilteredSearchRegime::Empty);
-        return Ok(Vec::new());
+    let index = VectorIndex {
+        internal_cache,
+        leaf_parent,
+        meta,
+        quantizer,
+        config,
+    };
+    let ctx = index.context(storage, schema, fts_index)?;
+    let filter = FilterQuery::new(&ctx, CostParams::for_search(&opts), filter)?;
+    let mut stats = ExecStats::default();
+    let hits = search_planned(&ctx, &index, query, opts, Some(&filter), &mut stats);
+    *trace = stats.filter_trace();
+    hits
+}
+
+/// The resident ANN index a vector query runs against.
+///
+/// ```text
+/// let index = VectorIndex { internal_cache, leaf_parent, meta, quantizer, config };
+/// let ctx = index.context(&storage, &schema, &fts)?;
+/// let hits = search_planned(&ctx, &index, &query, opts, Some(&filter), &mut stats)?;
+/// ```
+pub(crate) struct VectorIndex<'a> {
+    /// Internal tree nodes held in memory.
+    pub internal_cache: &'a HashMap<NodeId, PackedInternalNode>,
+    /// Parent of every leaf; its size is the leaf count.
+    pub leaf_parent: &'a HashMap<NodeId, NodeId>,
+    /// Tree root and vector counts.
+    pub meta: &'a AnnMeta,
+    /// Quantizer for leaf and routing codes.
+    pub quantizer: &'a RabitqQuantizer,
+    /// Tree dimensions and metric.
+    pub config: &'a TreeConfig,
+}
+
+impl VectorIndex<'_> {
+    /// A planning context that includes this index's shape.
+    pub(crate) fn context<'c>(
+        &self,
+        storage: &'c Storage,
+        schema: &'c CollectionSchema,
+        fts: &'c FtsIndex,
+    ) -> Result<PlanContext<'c>> {
+        let mut ctx = PlanContext::capture(storage, schema, fts)?;
+        ctx.ann = Some(self.shape());
+        Ok(ctx)
     }
 
-    let total_leaves = leaf_parent.len().max(1);
+    /// The statistics the planner needs about this index.
+    pub(crate) fn shape(&self) -> AnnShape {
+        AnnShape {
+            num_vectors: self.meta.num_vectors,
+            leaves: self.leaf_parent.len().max(1),
+        }
+    }
+}
 
-    // Fixed-width inline scalar filters no longer need `cf_columns` or value-major postings on
-    // the traversal path: evaluate the compiled predicate over each leaf's colocated columns and
-    // prune subtrees whose in-memory summaries cannot match.
-    let specs = storage.leaf_attr_specs();
-    if let Some(leaf_filter) = LeafAttrFilter::new(schema, specs, filter) {
-        let est = filter_plan::estimate_filter_with_trace(storage, schema, filter, fts_index, trace)?;
-        let est_s = (est as f64 / meta.num_vectors.max(1) as f64).clamp(1e-6, 1.0);
-        let check_materialized_scan = (est as usize) <= opts.exact_scan_threshold
-            || (opts.rabitq_scan_threshold > opts.exact_scan_threshold
-                && (est as usize) <= opts.rabitq_scan_threshold
-                && est_s <= opts.rabitq_scan_max_selectivity);
-        if check_materialized_scan {
-            match filter_plan::plan_filter_with_trace(storage, schema, filter, fts_index, trace)? {
-                FilterPlan::Empty => {
-                    trace.regime = Some(FilteredSearchRegime::Empty);
-                    return Ok(Vec::new());
-                }
-                FilterPlan::Materialized(rowset) => {
-                    if let Some(res) = try_scan_materialized_rowset(
-                        storage,
-                        quantizer,
-                        &q,
-                        &rowset,
-                        opts,
-                        meta.num_vectors,
-                        config,
-                        trace,
-                    ) {
-                        return res;
-                    }
-                }
-                FilterPlan::All => {
-                    trace.regime = Some(FilteredSearchRegime::Unfiltered);
-                    return search(
-                        storage,
-                        internal_cache,
-                        meta,
-                        quantizer,
-                        query,
-                        opts,
-                        config,
-                    );
-                }
-                FilterPlan::Lazy { .. } => {}
-            }
+/// Plan a vector search and run the plan.
+pub(crate) fn search_planned(
+    ctx: &PlanContext<'_>,
+    index: &VectorIndex<'_>,
+    query: &[f32],
+    opts: SearchOptions,
+    filter: Option<&FilterQuery>,
+    stats: &mut ExecStats,
+) -> Result<Vec<(RowId, f32)>> {
+    let config = index.config;
+    if filter.is_some() {
+        if opts.beam_width == 0 {
+            return Err(TreeError::InvalidConfig("beam_width must be >= 1".into()));
         }
-        let s = (est as f64 / meta.num_vectors.max(1) as f64).clamp(1e-4, 1.0);
-        if s <= 0.5 {
-            trace.regime = Some(FilteredSearchRegime::MaskedTraversal);
-            return search_masked_traversal(
-                storage,
-                internal_cache,
-                meta,
-                quantizer,
-                &q,
-                opts,
-                None,
-                Some(&leaf_filter),
-                s,
-                total_leaves,
-                config,
-            );
-        }
-        trace.regime = Some(FilteredSearchRegime::PostFilter);
-        return search_post_filter(
-            storage,
-            internal_cache,
-            meta,
-            quantizer,
-            schema,
-            fts_index,
-            &q,
+    } else {
+        stats.regime = Some(FilteredSearchRegime::Unfiltered);
+        return search_at(
+            ctx.storage,
+            &ctx.snap,
+            index.internal_cache,
+            index.meta,
+            index.quantizer,
+            query,
             opts,
-            None,
-            None,
-            Some(&leaf_filter),
-            s,
-            total_leaves,
             config,
         );
     }
+    let q = prepare_vector_cow(query, config.dim, config.metric)?;
+    let params = CostParams::for_search(&opts);
+    let plan = plan_vector(ctx, &params, &opts, filter)?;
+    exec_vector_plan(ctx, index, query, &q, opts, &plan, filter, stats)
+}
 
-    let plan = filter_plan::plan_filter_with_trace(storage, schema, filter, fts_index, trace)?;
+/// Run a planned vector search.
+#[allow(clippy::too_many_arguments)]
+fn exec_vector_plan(
+    ctx: &PlanContext<'_>,
+    index: &VectorIndex<'_>,
+    raw_query: &[f32],
+    q: &[f32],
+    opts: SearchOptions,
+    plan: &PlanNode,
+    filter: Option<&FilterQuery>,
+    stats: &mut ExecStats,
+) -> Result<Vec<(RowId, f32)>> {
+    let storage = ctx.storage;
+    let config = index.config;
+    // The only resource the plan cannot check up front: global-mean RaBitQ codes.
+    let mut scan_query = None;
+    let Resolved { node, mut input } =
+        resolve_adaptive(ctx, plan, filter, stats, |arm| {
+            if !matches!(arm, PlanNode::Vector(VectorPlan::RabitqScan { .. })) {
+                return true;
+            }
+            scan_query = RabitqScanQuery::prepare(storage, index.quantizer, q, config.metric);
+            scan_query.is_some()
+        })?;
 
-    match plan {
-        FilterPlan::All => {
-            trace.regime = Some(FilteredSearchRegime::Unfiltered);
-            search(
+    // A plan that never produced the filter's rows still reports what it knows about them.
+    if input.is_none()
+        && let Some(filter) = filter
+        && opts.k > 0
+        && index.meta.num_vectors > 0
+    {
+        let leaf_only = matches!(
+            node,
+            PlanNode::Vector(VectorPlan::MaskedTraversal {
+                mask: TraversalMask::Leaf(_),
+                ..
+            }) | PlanNode::Vector(VectorPlan::PostFilter {
+                verifier: Verifier::Leaf(_),
+                ..
+            })
+        );
+        if leaf_only {
+            filter.record_estimate(ctx, stats)?;
+        } else {
+            filter.execute(ctx, stats)?;
+        }
+    }
+
+    let vector = match node {
+        PlanNode::Empty => {
+            stats.regime = Some(FilteredSearchRegime::Empty);
+            return Ok(Vec::new());
+        }
+        PlanNode::Vector(vector) => vector,
+        other => {
+            return Err(TreeError::InvariantViolation(format!(
+                "vector search cannot run plan {other:?}"
+            )));
+        }
+    };
+    let num_vectors = index.meta.num_vectors.max(1) as f64;
+    let selectivity_of = |selectivity: &Selectivity, input: Option<&RowOutcome>| match selectivity {
+        Selectivity::Fixed(s) => *s,
+        Selectivity::Population => {
+            let rows = input.and_then(RowOutcome::rows).map_or(0, RowSet::len);
+            (rows as f64 / num_vectors).clamp(1e-6, 1.0)
+        }
+        Selectivity::LazyEstimate => {
+            let estimate = match input {
+                Some(RowOutcome::Lazy { estimate, .. }) => *estimate,
+                _ => 0,
+            };
+            (estimate.max(1) as f64 / num_vectors).clamp(1e-4, 1.0)
+        }
+    };
+
+    match vector {
+        VectorPlan::Unfiltered => {
+            stats.regime = Some(FilteredSearchRegime::Unfiltered);
+            search_at(
                 storage,
-                internal_cache,
-                meta,
-                quantizer,
-                query,
+                &ctx.snap,
+                index.internal_cache,
+                index.meta,
+                index.quantizer,
+                raw_query,
                 opts,
                 config,
             )
         }
-        FilterPlan::Empty => {
-            trace.regime = Some(FilteredSearchRegime::Empty);
-            Ok(Vec::new())
+        VectorPlan::ExactScan { population } => {
+            let outcome = produce(ctx, population, input, filter, stats)?;
+            let rows = materialize(ctx, &outcome)?;
+            if rows.is_empty() {
+                stats.regime = Some(FilteredSearchRegime::Empty);
+                return Ok(Vec::new());
+            }
+            stats.regime = Some(FilteredSearchRegime::ExactScan);
+            search_exact_rowset(storage, q, &rows, opts.k, config.dim, config.metric)
         }
-        FilterPlan::Materialized(rowset) => {
-            if let Some(res) = try_scan_materialized_rowset(
+        VectorPlan::RabitqScan { population, .. } => {
+            let outcome = produce(ctx, population, input, filter, stats)?;
+            let rows = materialize(ctx, &outcome)?;
+            let scan_query = scan_query.ok_or_else(|| {
+                TreeError::InvariantViolation("RaBitQ scan planned without scan codes".into())
+            })?;
+            stats.regime = Some(FilteredSearchRegime::RabitqScan);
+            search_rabitq_rowset(
                 storage,
-                quantizer,
-                &q,
-                &rowset,
+                &ctx.snap,
+                &scan_query,
+                q,
+                &rows,
                 opts,
-                meta.num_vectors,
-                config,
-                trace,
-            ) {
-                return res;
-            }
-            let s = (rowset.len() as f64 / meta.num_vectors.max(1) as f64).clamp(1e-6, 1.0);
-            if s <= 0.5 {
-                trace.regime = Some(FilteredSearchRegime::MaskedTraversal);
-                search_masked_traversal(
-                    storage,
-                    internal_cache,
-                    meta,
-                    quantizer,
-                    &q,
-                    opts,
-                    Some(&rowset),
-                    None,
-                    s,
-                    total_leaves,
-                    config,
-                )
-            } else {
-                trace.regime = Some(FilteredSearchRegime::PostFilter);
-                search_post_filter(
-                    storage,
-                    internal_cache,
-                    meta,
-                    quantizer,
-                    schema,
-                    fts_index,
-                    &q,
-                    opts,
-                    None,
-                    Some(&rowset),
-                    None,
-                    s,
-                    total_leaves,
-                    config,
-                )
-            }
+                config.dim,
+                config.metric,
+            )
         }
-        FilterPlan::Lazy { residual, seed } => {
-            if let Some(ref seed_rs) = seed
-                && seed_rs.len() as usize <= opts.exact_scan_threshold
-            {
-                let snap = storage.segment_snapshot();
-                let exact_rs = filter_plan::materialize_lazy(
-                    storage,
-                    schema,
-                    fts_index,
-                    &snap,
-                    &residual,
-                    Some(seed_rs),
-                )?;
-                if exact_rs.is_empty() {
-                    trace.regime = Some(FilteredSearchRegime::Empty);
-                    return Ok(Vec::new());
+        VectorPlan::MaskedTraversal {
+            mask, selectivity, ..
+        } => {
+            let s = selectivity_of(selectivity, input.as_deref());
+            let produced;
+            let (rowset, leaf_filter) = match mask {
+                TraversalMask::Leaf(leaf) => (None, Some(&**leaf)),
+                TraversalMask::Rows(source) => {
+                    produced = produce(ctx, source, input.take(), filter, stats)?;
+                    (produced.rows(), None)
                 }
-                trace.regime = Some(FilteredSearchRegime::ExactScan);
-                return search_exact_rowset(
-                    storage,
-                    &q,
-                    &exact_rs,
-                    opts.k,
-                    config.dim,
-                    config.metric,
-                );
-            }
-            let est = trace.estimated_cardinality.max(1) as f64;
-            let s = (est / meta.num_vectors.max(1) as f64).clamp(1e-4, 1.0);
-            trace.regime = Some(FilteredSearchRegime::PostFilter);
-            search_post_filter(
-                storage,
-                internal_cache,
-                meta,
-                quantizer,
-                schema,
-                fts_index,
-                &q,
-                opts,
-                Some(&residual),
-                seed.as_ref(),
-                None,
-                s,
-                total_leaves,
-                config,
-            )
+            };
+            stats.regime = Some(FilteredSearchRegime::MaskedTraversal);
+            search_masked_traversal(ctx, index, q, opts, rowset, leaf_filter, s)
+        }
+        VectorPlan::PostFilter {
+            seed,
+            verifier,
+            selectivity,
+        } => {
+            let s = selectivity_of(selectivity, input.as_deref());
+            let produced = match seed {
+                Some(source) => Some(produce(ctx, source, input.take(), filter, stats)?),
+                None => None,
+            };
+            let seed = produced.as_deref().and_then(RowOutcome::rows);
+            stats.regime = Some(FilteredSearchRegime::PostFilter);
+            search_post_filter(ctx, index, q, opts, verifier, seed, s)
         }
     }
 }
@@ -334,53 +370,6 @@ pub(super) fn search_exact_rowset(
     }
     select_top_k(&mut exact, k, cmp_dist_row);
     Ok(exact)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_scan_materialized_rowset(
-    storage: &Storage,
-    quantizer: &RabitqQuantizer,
-    q: &[f32],
-    rowset: &RowSet,
-    opts: SearchOptions,
-    num_vectors: u64,
-    config: &TreeConfig,
-    trace: &mut FilterPlanTrace,
-) -> Option<Result<Vec<(RowId, f32)>>> {
-    if rowset.is_empty() {
-        trace.regime = Some(FilteredSearchRegime::Empty);
-        return Some(Ok(Vec::new()));
-    }
-    let count = rowset.len() as usize;
-    if count <= opts.exact_scan_threshold {
-        trace.regime = Some(FilteredSearchRegime::ExactScan);
-        return Some(search_exact_rowset(
-            storage,
-            q,
-            rowset,
-            opts.k,
-            config.dim,
-            config.metric,
-        ));
-    }
-    let s = (rowset.len() as f64 / num_vectors.max(1) as f64).clamp(1e-6, 1.0);
-    if opts.rabitq_scan_threshold > opts.exact_scan_threshold
-        && count <= opts.rabitq_scan_threshold
-        && s <= opts.rabitq_scan_max_selectivity
-        && let Some(scan_q) = RabitqScanQuery::prepare(storage, quantizer, q, config.metric)
-    {
-        trace.regime = Some(FilteredSearchRegime::RabitqScan);
-        return Some(search_rabitq_rowset(
-            storage,
-            &scan_q,
-            q,
-            rowset,
-            opts,
-            config.dim,
-            config.metric,
-        ));
-    }
-    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -442,6 +431,7 @@ fn push_bounded_rabitq_hit(
 #[allow(clippy::too_many_arguments)]
 fn search_rabitq_rowset(
     storage: &Storage,
+    seg_snap: &SegmentTableSnapshot,
     scan_q: &RabitqScanQuery,
     q: &[f32],
     rowset: &RowSet,
@@ -455,7 +445,6 @@ fn search_rabitq_rowset(
     let rerank_cap = opts
         .rerank_candidates
         .map_or(opts.k, |r| r.max(opts.k));
-    let seg_snap = storage.segment_snapshot();
 
     // Ensure every touched sealed segment has its flat slab cached before scanning.
     let mut missing_segs: Vec<izzydb_core::config::SegmentId> = Vec::new();
@@ -476,7 +465,7 @@ fn search_rabitq_rowset(
     let overflow = if missing_segs.is_empty() {
         HashMap::new()
     } else {
-        storage.ensure_rabitq_segments_cached(&missing_segs, &seg_snap)?
+        storage.ensure_rabitq_segments_cached(&missing_segs, seg_snap)?
     };
 
     let mut heap: BinaryHeap<WorstRabitqHit> = BinaryHeap::with_capacity(rerank_cap);
@@ -654,20 +643,25 @@ fn search_rabitq_rowset(
     Ok(results)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn search_masked_traversal(
-    storage: &Storage,
-    internal_cache: &HashMap<NodeId, PackedInternalNode>,
-    meta: &AnnMeta,
-    quantizer: &RabitqQuantizer,
+    ctx: &PlanContext<'_>,
+    index: &VectorIndex<'_>,
     q: &[f32],
     opts: SearchOptions,
     rowset: Option<&RowSet>,
     leaf_filter: Option<&LeafAttrFilter>,
     selectivity: f64,
-    total_leaves: usize,
-    config: &TreeConfig,
 ) -> Result<Vec<(RowId, f32)>> {
+    let VectorIndex {
+        internal_cache,
+        meta,
+        quantizer,
+        config,
+        ..
+    } = *index;
+    let storage = ctx.storage;
+    let seg_snap = &*ctx.snap;
+    let total_leaves = index.shape().leaves;
     let dim = config.dim;
     let padded_dim = quantizer.padded_dim();
     let rabitq_words = quantizer.num_words();
@@ -697,7 +691,6 @@ pub(super) fn search_masked_traversal(
         .unwrap_or(default_max)
         .max(opts.beam_width);
 
-    let seg_snap = storage.segment_snapshot();
     let dropped = storage.dropped_segments_snapshot();
     let need_liveness_resolve =
         !seg_snap.has_deletes_or_forwarding.is_empty() || !dropped.is_empty();
@@ -764,7 +757,7 @@ pub(super) fn search_masked_traversal(
             }
             let (any_live, leaf_forwarded) = build_effective_mask_with_rowset(
                 &view,
-                &seg_snap,
+                seg_snap,
                 &dropped,
                 need_liveness_resolve,
                 row_lookup.as_ref(),
@@ -797,7 +790,7 @@ pub(super) fn search_masked_traversal(
     }
 
     if any_forwarded {
-        resolve_and_dedup_forwarded(&seg_snap, &dropped, &mut candidates);
+        resolve_and_dedup_forwarded(seg_snap, &dropped, &mut candidates);
     }
     finalize_candidates(
         storage,
@@ -810,26 +803,33 @@ pub(super) fn search_masked_traversal(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn search_post_filter(
-    storage: &Storage,
-    internal_cache: &HashMap<NodeId, PackedInternalNode>,
-    meta: &AnnMeta,
-    quantizer: &RabitqQuantizer,
-    schema: &CollectionSchema,
-    fts_index: &FtsIndex,
+    ctx: &PlanContext<'_>,
+    index: &VectorIndex<'_>,
     q: &[f32],
     opts: SearchOptions,
-    residual: Option<&Filter>,
+    verifier: &Verifier,
     seed: Option<&RowSet>,
-    leaf_filter: Option<&LeafAttrFilter>,
     selectivity: f64,
-    total_leaves: usize,
-    config: &TreeConfig,
 ) -> Result<Vec<(RowId, f32)>> {
-    let residual = residual.filter(|_| leaf_filter.is_none());
-    let mut posting_membership = match residual {
-        Some(filter) => PostingMembership::for_filter(schema, filter)?,
+    let VectorIndex {
+        internal_cache,
+        meta,
+        quantizer,
+        config,
+        ..
+    } = *index;
+    let storage = ctx.storage;
+    let seg_snap = &*ctx.snap;
+    let total_leaves = index.shape().leaves;
+    let (leaf_filter, residual) = match verifier {
+        Verifier::SeedOnly => (None, None),
+        Verifier::Leaf(leaf) => (Some(&**leaf), None),
+        Verifier::Residual(residual) => (None, Some(&**residual)),
+    };
+    let by_postings = |r: &&ResidualPlan| r.eval.contains(&ResidualEval::PostingMembership);
+    let mut posting_membership = match residual.filter(by_postings) {
+        Some(residual) => PostingMembership::for_filter(ctx.schema, &residual.filter)?,
         None => None,
     };
     let dim = config.dim;
@@ -861,7 +861,6 @@ pub(super) fn search_post_filter(
         .unwrap_or(default_max)
         .max(opts.beam_width);
 
-    let seg_snap = storage.segment_snapshot();
     let dropped = storage.dropped_segments_snapshot();
     let need_liveness = !seg_snap.has_deletes_or_forwarding.is_empty() || !dropped.is_empty();
     let seed_lookup = seed.map(FastRowSetLookup::new);
@@ -874,11 +873,9 @@ pub(super) fn search_post_filter(
     let mut batch_leaves: Vec<NodeId> = Vec::new();
     let mut batch_cands: Vec<LeafCandidate> = Vec::new();
     let mut mask_buf: Vec<u64> = Vec::new();
-    let column_filter = if posting_membership.is_none() {
-        residual.and_then(|filter| ColumnFilter::new(schema, filter))
-    } else {
-        None
-    };
+    let column_filter = residual
+        .filter(|r| r.eval.contains(&ResidualEval::ColumnBlocks))
+        .and_then(|r| ColumnFilter::new(ctx.schema, &r.filter));
     let routing_query =
         RoutingQuery::prepare(storage, quantizer, q, config.metric, meta.root_level);
     let mut traversal = StagedTraversal::new(
@@ -944,7 +941,7 @@ pub(super) fn search_post_filter(
             } else {
                 let (any_live, leaf_forwarded) = build_effective_mask_with_rowset(
                     &view,
-                    &seg_snap,
+                    seg_snap,
                     &dropped,
                     need_liveness,
                     seed_lookup.as_ref(),
@@ -969,13 +966,13 @@ pub(super) fn search_post_filter(
         }
 
         if batch_forwarded {
-            resolve_and_dedup_forwarded(&seg_snap, &dropped, &mut batch_cands);
+            resolve_and_dedup_forwarded(seg_snap, &dropped, &mut batch_cands);
         }
 
         if let Some(postings) = &mut posting_membership {
-            postings.retain_matches(storage, &mut batch_cands)?;
+            postings.retain_matches(storage, seg_snap, &mut batch_cands)?;
             verified.extend_from_slice(&batch_cands);
-        } else if let Some(res_filter) = residual {
+        } else if let Some(residual) = residual {
             batch_cands.sort_unstable_by(cmp_cand_dist_id);
             let mut chunk_buf: Vec<(RowId, LeafCandidate)> = Vec::new();
             let mut rows_buf: Vec<RowId> = Vec::new();
@@ -1008,7 +1005,11 @@ pub(super) fn search_post_filter(
                 rows_buf.extend(chunk_buf.iter().map(|&(r, _)| r));
 
                 if let Some(filter) = &column_filter
-                    && let Some(matches) = filter.match_candidates(storage, &seg_snap, &rows_buf)?
+                    && let Some(matches) = filter.match_candidates(
+                        storage,
+                        |seg| residual.uses_columns(ctx.seg_classes().class_of(seg)),
+                        &rows_buf,
+                    )?
                 {
                     let mut matches = matches.into_iter();
                     chunk_buf.retain(|&(_, candidate)| match matches.next().unwrap() {
@@ -1024,10 +1025,8 @@ pub(super) fn search_post_filter(
                 }
                 if !chunk_buf.is_empty() {
                     verify_chunk(
-                        storage,
-                        schema,
-                        fts_index,
-                        res_filter,
+                        ctx,
+                        residual,
                         &chunk_buf,
                         &rows_buf,
                         &mut verified,
@@ -1066,15 +1065,15 @@ pub(super) fn search_post_filter(
 }
 
 fn verify_chunk(
-    storage: &Storage,
-    schema: &CollectionSchema,
-    fts_index: &FtsIndex,
-    res_filter: &Filter,
+    ctx: &PlanContext<'_>,
+    residual: &ResidualPlan,
     chunk: &[(RowId, LeafCandidate)],
     rows: &[RowId],
     verified: &mut Vec<LeafCandidate>,
 ) -> Result<()> {
-    if crate::detached::filter_mentions_detached(schema, res_filter) {
+    let (storage, schema, fts_index) = (ctx.storage, ctx.schema, ctx.fts);
+    let res_filter = &residual.filter;
+    if residual.eval.contains(&ResidualEval::MixedDetached) {
         let flags =
             crate::detached::filter_rows_mixed_batch(storage, schema, fts_index, res_filter, rows)?;
         for (&(_, cand), ok) in chunk.iter().zip(flags) {

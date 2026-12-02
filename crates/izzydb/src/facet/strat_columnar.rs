@@ -13,11 +13,11 @@ use super::*;
 impl AttrAccs {
     // ---- Strategy 3: forward `ColumnReader` (sealed) + `RowStoreReader` fallback pass ----
 
-    pub(super) fn accumulate_rows(&mut self, env: &FacetEnv<'_>, sorted_rows: &[RowId]) -> Result<()> {
+    pub(super) fn accumulate_rows(&mut self, env: &PlanContext<'_>, sorted_rows: &[RowId]) -> Result<()> {
         if self.accs.is_empty() || sorted_rows.is_empty() {
             return Ok(());
         }
-        let col_reader = ColumnReader::new(env.storage, env.schema)?;
+        let col_reader = ColumnReader::new(env);
         let mut key_buf: Vec<u8> = Vec::with_capacity(32);
         let mut elems: Vec<Vec<u8>> = Vec::new();
         let mut need_row_store = vec![false; sorted_rows.len()];

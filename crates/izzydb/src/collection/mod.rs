@@ -1,6 +1,7 @@
 //! High-level `Collection` API coordinating the RocksDB [`Storage`],
 //! [`SegmentStore`], and secondary indexes (ANN, attribute index, FTS).
 
+mod explain;
 mod facets;
 mod maintenance;
 mod query;
@@ -29,6 +30,7 @@ use crate::detached::{
     self, DetachedIngestBuilder, DetachedJob, DetachedPublishStats,
 };
 use crate::fts_index::FtsIndex;
+use crate::planner::PlanContext;
 use crate::segments::SegmentStore;
 use crate::tree::{
     AnnIndex,
@@ -150,6 +152,11 @@ impl Collection {
 
     pub fn segment_snapshot(&self) -> Arc<SegmentTableSnapshot> {
         self.storage.segment_snapshot()
+    }
+
+    /// Capture the catalog state one query plans and executes against.
+    pub(crate) fn plan_context(&self) -> Result<PlanContext<'_>> {
+        PlanContext::capture(&self.storage, &self.schema, &self.fts_index)
     }
 
     fn prepare_optional_vector(&self, embedding: Option<&[f32]>) -> Result<Option<Vec<f32>>> {

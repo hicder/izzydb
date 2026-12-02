@@ -58,6 +58,38 @@ Single-call mutations (`upsert`, `patch`, `patch_batch`, `delete`, `delete_batch
 
 ---
 
+## Explaining a query
+
+`explain` shows the plan a request would run, without reading postings, rows or vectors. `run_with_trace` runs it and also returns what happened. Both take a `QueryRequest` (`Search`, `Rank`, `OrderBy`, `Hybrid`, `Facet` or `Filter`). They are debugging tools: the methods are hidden from generated docs and the report format may change.
+
+```rust
+use izzydb::{Filter, QueryRequest, SearchOptions};
+
+let filter = Filter::Eq("tenant".into(), "t7".into());
+let request = QueryRequest::Search {
+    vector: &query,
+    options: SearchOptions::new(10, 16),
+    filter: Some(&filter),
+};
+println!("{}", col.explain(&request)?);
+
+let (_results, trace) = col.run_with_trace(&request)?;
+println!("regime: {:?}", trace.stats.regime);
+for node in &trace.stats.nodes {
+    println!("{}: estimated {} actual {}", node.node, node.estimated, node.actual);
+}
+```
+
+How to read a report:
+
+- `Adaptive` is a switch on an actual row count: `source` is produced first, then the first arm whose rule accepts its size runs.
+- `Postings`, `Range` and `Fts` read indexes. `Residual` is checked against rows or columns; each segment class (`open`, `sealed+cols`, …) lists its evaluator.
+- A large gap between `estimated` and `actual` usually comes from an `And` of correlated predicates or a prefix text query.
+
+The `SearchOptions` threshold overrides (`exact_scan_threshold`, `rabitq_scan_threshold`, `rabitq_scan_max_selectivity`) are advanced settings that change which arm accepts a query. See [Query Planner](../architecture/query-planner.md).
+
+---
+
 ## Verifying invariants
 
 ```rust
@@ -76,12 +108,15 @@ cargo test --workspace
 cargo run --release -p izzydb-bench --bin recall_bench
 cargo run --release -p izzydb-bench --bin filtered_bench
 cargo run --release -p izzydb-bench --bin fts_bench
+cargo run --release -p izzydb-bench --bin fts_ranked_bench
 cargo run --release -p izzydb-bench --bin rank_bench
 cargo run --release -p izzydb-bench --bin facet_bench
 cargo run --release -p izzydb-bench --bin bulk_import_bench
 cargo run --release -p izzydb-bench --bin churn_bench
 cargo run --release -p izzydb-bench --bin detached_bench
 ```
+
+`fts_ranked_bench` measures full-text matches on popular and rare terms, returning the top 250 by an integer attribute (`comment_count DESC`) over 10M vectorless documents. The first run generates `target/bench-data/fts_ranked_10000000.parquet`; later runs reuse it and load it with `bulk_import`. Each case is checked against a brute-force scan of the Parquet file. `--db-dir <path>` also keeps the imported collection between runs, `--rows <n>` changes the dataset size (one Parquet file per size), `--runs <n>` sets the number of timed queries per case, and `--case <label>` runs a single case (for example `--case popular`). To profile only the timed search loops, run it under `perf record -D -1 --control fifo:<ctl>,<ack>` with `PERF_CTL_FIFO=<ctl>` and `PERF_ACK_FIFO=<ack>` set, as with `fts_bench`.
 
 See [Segmented Storage v3 Performance Report](../perf/2026-11-23-segmented-storage-v3.md) for v3 baseline measurements.
 

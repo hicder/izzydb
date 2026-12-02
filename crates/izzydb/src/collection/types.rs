@@ -78,6 +78,12 @@ impl HybridSearchOptions {
         }
     }
 
+    /// Lexical candidates fused: `bm25_candidates`, or `max(2k, 20)`.
+    pub(crate) fn bm25_candidates_or_default(&self) -> usize {
+        self.bm25_candidates
+            .unwrap_or_else(|| self.k.saturating_mul(2).max(20))
+    }
+
     pub fn with_bm25_candidates(mut self, bm25_candidates: usize) -> Self {
         self.bm25_candidates = Some(bm25_candidates);
         self

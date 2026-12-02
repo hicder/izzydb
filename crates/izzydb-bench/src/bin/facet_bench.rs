@@ -5,12 +5,10 @@
 
 use std::time::Instant;
 
-use izzydb::facet::{
-    FacetRange, FacetSpec, HybridFacetScope, VectorFacetScope, take_strategy_trace,
-};
+use izzydb::facet::{FacetRange, FacetSpec, HybridFacetScope, VectorFacetScope};
 use izzydb::{
     AttributeType, Attributes, Collection, CollectionConfig, DistanceMetric, DocId, Filter,
-    FullTextSearchConfig, HybridSearchOptions, RankBy, ScalarValue, SearchOptions, TreeConfig,
+    FullTextSearchConfig, HybridSearchOptions, QueryRequest, RankBy, ScalarValue, SearchOptions, TreeConfig,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -115,10 +113,13 @@ fn main() {
         ("broad filter in_stock (inverted leaf masks)", Some(&broad), &facets_no_self),
         ("broad filter + disjunctive ExcludeSelf(brand)", Some(&broad), &facets),
     ] {
-        take_strategy_trace();
         let res = time(label, 20, || col.facet(filter, specs).unwrap());
-        let strategies = take_strategy_trace();
-        let mut uniq: Vec<_> = strategies.clone();
+        let request = QueryRequest::Facet {
+            filter,
+            facets: specs,
+        };
+        let (_, trace) = col.run_with_trace(&request).unwrap();
+        let mut uniq = trace.stats.facet_strategies;
         uniq.sort_unstable();
         uniq.dedup();
         println!("{:<52} {:?}  ({} facets)", "", uniq, res.facets.len());

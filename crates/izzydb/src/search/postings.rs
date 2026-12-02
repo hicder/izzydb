@@ -4,7 +4,7 @@ use izzydb_core::config::{RowId, SegmentId};
 use izzydb_core::error::Result;
 use izzydb_core::filter::Filter;
 use izzydb_core::schema::{CollectionSchema, ColumnStorage, ScalarValue};
-use izzydb_storage::Storage;
+use izzydb_storage::{SegmentTableSnapshot, Storage};
 use izzydb_storage::codec::{
     SegPostingView, SegmentState, encode_present_attr_key, encode_scalar_attr_key, make_posting_key,
 };
@@ -20,9 +20,9 @@ use crate::simd::LeafCandidate;
 ///
 /// ```text
 /// let mut membership = PostingMembership::for_filter(&schema, &Filter::Eq("tenant".into(), 7.into()))?.unwrap();
-/// membership.retain_matches(&storage, &mut candidates)?;
+/// membership.retain_matches(&storage, &snap, &mut candidates)?;
 /// ```
-pub(super) struct PostingMembership {
+pub(crate) struct PostingMembership {
     /// Encoded `cf_attr_postings` attribute key shared by every segment lookup.
     key: Vec<u8>,
     /// Whether membership is inverted (matches rows absent from the posting).
@@ -32,7 +32,7 @@ pub(super) struct PostingMembership {
 }
 
 impl PostingMembership {
-    pub(super) fn for_filter(schema: &CollectionSchema, filter: &Filter) -> Result<Option<Self>> {
+    pub(crate) fn for_filter(schema: &CollectionSchema, filter: &Filter) -> Result<Option<Self>> {
         let (attr, value, negated) = match filter {
             Filter::Eq(attr, value) => (attr, value, false),
             Filter::NotEq(attr, value) => (attr, value, true),
@@ -63,6 +63,7 @@ impl PostingMembership {
     pub(super) fn retain_matches(
         &mut self,
         storage: &Storage,
+        snap: &SegmentTableSnapshot,
         candidates: &mut Vec<LeafCandidate>,
     ) -> Result<()> {
         let mut max_seg = 0usize;
@@ -85,7 +86,6 @@ impl PostingMembership {
             if self.by_segment.len() < max_seg + 1 {
                 self.by_segment.resize(max_seg + 1, None);
             }
-            let snap = storage.segment_snapshot();
 
             // Serve immutable sealed-segment postings from the bounded cache.
             let mut uncached: Vec<SegmentId> = Vec::new();
