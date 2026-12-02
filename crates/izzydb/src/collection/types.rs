@@ -1,4 +1,6 @@
 
+use std::collections::HashMap;
+
 use izzydb_core::config::DocId;
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{AttributeValue, Attributes};
@@ -98,6 +100,44 @@ impl HybridSearchOptions {
         self.vector_weight = vector_weight;
         self.bm25_weight = bm25_weight;
         self
+    }
+
+    /// Fuse the two candidate lists by reciprocal rank and return the best `limit`, ordered by
+    /// `score DESC, DocId ASC`. Each list is in rank order.
+    pub(crate) fn fuse(
+        &self,
+        vec_hits: &[SearchResult],
+        bm25_hits: &[izzydb_fts::Bm25Result],
+        limit: usize,
+    ) -> Vec<HybridSearchResult> {
+        let mut by_doc: HashMap<DocId, (f32, Option<usize>, Option<usize>)> =
+            HashMap::with_capacity(vec_hits.len() + bm25_hits.len());
+        for (idx, hit) in vec_hits.iter().enumerate() {
+            let rank = idx + 1;
+            let contrib = self.vector_weight / (self.rrf_k + rank as f32);
+            let entry = by_doc.entry(hit.id).or_insert((0.0, None, None));
+            entry.0 += contrib;
+            entry.1 = Some(rank);
+        }
+        for (idx, hit) in bm25_hits.iter().enumerate() {
+            let rank = idx + 1;
+            let contrib = self.bm25_weight / (self.rrf_k + rank as f32);
+            let entry = by_doc.entry(hit.id).or_insert((0.0, None, None));
+            entry.0 += contrib;
+            entry.2 = Some(rank);
+        }
+        let mut results: Vec<HybridSearchResult> = by_doc
+            .into_iter()
+            .map(|(id, (score, vector_rank, bm25_rank))| HybridSearchResult {
+                id,
+                score,
+                vector_rank,
+                bm25_rank,
+            })
+            .collect();
+        results.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        results.truncate(limit);
+        results
     }
 
     pub fn validate(&self) -> Result<()> {

@@ -4,13 +4,16 @@ use std::fmt;
 
 use izzydb_core::facet::FacetSpec;
 use izzydb_core::filter::{Filter, TokenQuery};
+use izzydb_core::group_by::{
+    AggregateScope, GroupAggregateSpec, GroupBySpec, GroupedAggregateResponse, GroupedSearchResponse,
+};
 use izzydb_core::rank::{OrderBySpec, RankBy};
 use izzydb_core::schema::ScalarValue;
 use izzydb_fts::Bm25Result;
 
 use super::context::PlanContext;
 use super::physical::{
-    FacetGroupPlan, LeafResolution, OrderPlan, PlanNode, RangeAccess, ResidualEval, ResidualPlan,
+    FacetGroupPlan, GroupAggPlan, GroupByStrategy, LeafResolution, OrderPlan, PlanNode, RangeAccess, ResidualEval, ResidualPlan,
     RowSource, Selectivity, SizeRule, TraversalMask, VectorPlan, Verifier,
 };
 use super::stats::ExecStats;
@@ -74,6 +77,55 @@ pub enum QueryRequest<'a> {
         /// Facets to compute.
         facets: &'a [FacetSpec],
     },
+    /// [`crate::Collection::search_grouped`].
+    SearchGrouped {
+        /// Query vector.
+        vector: &'a [f32],
+        /// Search options, including any threshold overrides.
+        options: SearchOptions,
+        /// Optional filter.
+        filter: Option<&'a Filter>,
+        /// Grouping.
+        group_by: &'a GroupBySpec,
+    },
+    /// [`crate::Collection::query_grouped`].
+    RankGrouped {
+        /// Rank expression.
+        rank_by: &'a RankBy,
+        /// Optional filter.
+        filter: Option<&'a Filter>,
+        /// Grouping.
+        group_by: &'a GroupBySpec,
+    },
+    /// [`crate::Collection::order_by_grouped`].
+    OrderByGrouped {
+        /// Sort keys.
+        order_by: &'a [OrderBySpec],
+        /// Optional filter.
+        filter: Option<&'a Filter>,
+        /// Grouping.
+        group_by: &'a GroupBySpec,
+    },
+    /// [`crate::Collection::hybrid_search_grouped`].
+    HybridGrouped {
+        /// Query vector.
+        vector: &'a [f32],
+        /// Rank expression of the lexical leg.
+        rank_by: &'a RankBy,
+        /// Fusion and vector options.
+        options: HybridSearchOptions,
+        /// Optional filter shared by both legs.
+        filter: Option<&'a Filter>,
+        /// Grouping.
+        group_by: &'a GroupBySpec,
+    },
+    /// [`crate::Collection::group_by`].
+    GroupAggregate {
+        /// Optional filter.
+        filter: Option<&'a Filter>,
+        /// Grouping and aggregations.
+        spec: &'a GroupAggregateSpec,
+    },
     /// [`crate::Collection::resolve_filter_doc_ids`], which `update_by_filter` and
     /// `delete_by_filter` use to find their targets.
     Filter {
@@ -101,6 +153,16 @@ pub enum QueryOutput {
     Facet(FacetResults),
     /// Matching document ids, ascending.
     Filter(Vec<DocId>),
+    /// Grouped vector search hits.
+    SearchGrouped(GroupedSearchResponse<SearchResult>),
+    /// Grouped ranked hits.
+    RankGrouped(GroupedSearchResponse<Bm25Result>),
+    /// Grouped ordered hits.
+    OrderByGrouped(GroupedSearchResponse<OrderedResult>),
+    /// Grouped fused hits.
+    HybridGrouped(GroupedSearchResponse<HybridSearchResult>),
+    /// Standalone grouped aggregation.
+    GroupAggregate(GroupedAggregateResponse),
 }
 
 /// One line of a rendered plan and the lines nested under it.
@@ -303,6 +365,61 @@ impl<'c, 'a> Renderer<'c, 'a> {
                     })
                     .collect(),
             ),
+            PlanNode::GroupAgg(group) => {
+                let population = match group {
+                    GroupAggPlan::GlobalCounts => None,
+                    GroupAggPlan::PostingIntersect { population }
+                    | GroupAggPlan::HashAggregate { population } => {
+                        Some(self.source(population).prefixed("population: "))
+                    }
+                };
+                ReportNode::with(
+                    format!("GroupAgg {}", group.name()),
+                    population.into_iter().collect(),
+                )
+            }
+            PlanNode::GroupBy {
+                inner,
+                group,
+                aggregates,
+            } => {
+                let strategy = match group.strategy {
+                    GroupByStrategy::Stream { aligned: true } => {
+                        "exact stream, key is the sort key".to_string()
+                    }
+                    GroupByStrategy::Stream { aligned: false } => "exact stream".to_string(),
+                    GroupByStrategy::Exact { oversample } => {
+                        format!("exact prefix x{oversample}")
+                    }
+                    GroupByStrategy::Oversample { factor, max_rounds } => {
+                        format!("oversample x{factor} rounds<={max_rounds}")
+                    }
+                };
+                let mut children = vec![self.node(inner).prefixed("inner: ")];
+                if let Some(attach) = aggregates {
+                    let how = match attach.scope {
+                        AggregateScope::GroupHits => "group hits",
+                        AggregateScope::MatchedPopulation if attach.key_filter => {
+                            "matched population via key filter"
+                        }
+                        AggregateScope::MatchedPopulation => "matched population scan",
+                    };
+                    children.push(ReportNode::leaf(format!(
+                        "aggregates [{}] over {how}",
+                        attach.aggregates.join(", ")
+                    )));
+                }
+                ReportNode::with(
+                    format!(
+                        "GroupBy [{}] max_groups={} group_size={} null={:?} {strategy}",
+                        group.attrs.join(", "),
+                        group.max_groups,
+                        group.group_size,
+                        group.null_policy
+                    ),
+                    children,
+                )
+            }
             PlanNode::Hybrid {
                 shared_filter,
                 vector,

@@ -55,6 +55,12 @@ pub struct ExecStats {
     pub regime: Option<FilteredSearchRegime>,
     /// Facet strategies that ran, in order.
     pub facet_strategies: Vec<&'static str>,
+    /// Grouped-aggregation or grouped-search strategy that ran.
+    pub group_strategy: Option<&'static str>,
+    /// Candidate expansion rounds a grouped search ran after its first.
+    pub group_expansion_rounds: usize,
+    /// Candidate hits a grouped search read group keys for.
+    pub group_candidates_scanned: u64,
     /// Whether to collect `nodes`.
     pub(crate) detailed: bool,
 }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use izzydb_core::error::Result;
 use izzydb_core::facet::FacetSpec;
 use izzydb_core::filter::Filter;
+use izzydb_core::group_by::{AggregateKind, GroupAggregateSpec};
 use izzydb_core::rank::RankBy;
 use izzydb_core::rowset::RowSet;
 
@@ -17,7 +18,7 @@ use super::cost::CostParams;
 use super::estimate::Estimator;
 use super::logical::LogicalFilter;
 use super::physical::{
-    Arm, FacetGroupPlan, LeafResolution, OrderPlan, PlanNode, ResidualEval, RowSource, Selectivity,
+    Arm, FacetGroupPlan, GroupAggPlan, LeafResolution, OrderPlan, PlanNode, ResidualEval, RowSource, Selectivity,
     SizeRule, TraversalMask, VectorPlan, Verifier,
 };
 use super::rank::{RankShape, rank_shape};
@@ -697,6 +698,79 @@ fn plan_rank_leaves(
         _ => {}
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Grouped aggregation
+// ---------------------------------------------------------------------------
+
+/// Whether `spec` can be answered from value counts alone: one filterable group attribute and
+/// aggregations that are functions of the group's row count and key.
+pub(crate) fn group_counts_only(ctx: &PlanContext<'_>, spec: &GroupAggregateSpec) -> bool {
+    let [attr] = spec.attrs.as_slice() else {
+        return false;
+    };
+    ctx.schema.get_by_name(attr).is_some_and(|e| e.filterable)
+        && spec.aggregates.iter().all(|a| match &a.kind {
+            AggregateKind::Count => true,
+            AggregateKind::CountPresent(x) | AggregateKind::Min(x) | AggregateKind::Max(x) => {
+                x == attr
+            }
+            AggregateKind::Sum(_) | AggregateKind::Avg(_) => false,
+        })
+}
+
+/// Plan a standalone grouped aggregation.
+///
+/// Count-only aggregations over one filterable attribute read global value counts when there
+/// is no filter, and intersect each value's postings with a large filtered population. Every
+/// other query hashes the population row by row.
+pub(crate) fn plan_group_aggregate(
+    ctx: &PlanContext<'_>,
+    params: &CostParams,
+    filter: Option<&FilterQuery>,
+    spec: &GroupAggregateSpec,
+) -> Result<PlanNode> {
+    let agg = PlanNode::GroupAgg;
+    if ctx.live_rows() == 0 {
+        return Ok(PlanNode::Empty);
+    }
+    let counts_only = group_counts_only(ctx, spec);
+    let unfiltered = || {
+        if counts_only {
+            agg(GroupAggPlan::GlobalCounts)
+        } else {
+            agg(GroupAggPlan::HashAggregate {
+                population: RowSource::AllLive,
+            })
+        }
+    };
+    let Some(query) = filter else {
+        return Ok(unfiltered());
+    };
+    let source = query.source(ctx)?;
+    Ok(match &**source {
+        RowSource::Empty => PlanNode::Empty,
+        RowSource::AllLive => unfiltered(),
+        _ if !counts_only => agg(GroupAggPlan::HashAggregate {
+            population: query.as_source(ctx)?,
+        }),
+        _ => {
+            let hash = Arm {
+                rule: SizeRule::rows(params.group_forward_max as u64),
+                plan: agg(GroupAggPlan::HashAggregate {
+                    population: RowSource::Input,
+                }),
+            };
+            let postings = agg(GroupAggPlan::PostingIntersect {
+                population: RowSource::Materialize(Box::new(RowSource::Input)),
+            });
+            with_on_all(
+                adaptive(query.as_source(ctx)?, vec![hash], postings),
+                unfiltered(),
+            )
+        }
+    })
 }
 
 /// Exact live rows matching `filter`, planned and executed against `ctx`.

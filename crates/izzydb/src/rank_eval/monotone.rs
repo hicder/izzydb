@@ -30,7 +30,32 @@ impl Collection {
         filter: Option<&FilterQuery>,
         top_k: usize,
         stats: &mut ExecStats,
-    ) -> Result<Vec<Bm25Result>> {
+    ) -> Result<Vec<RankedRow>> {
+        let mut collected: Vec<RankedRow> = Vec::new();
+        self.monotone_batches(ctx, norm, attr, descending, filter, stats, &mut |batch| {
+            collected.extend(batch);
+            Ok(collected.len() < top_k)
+        })?;
+        collected.truncate(top_k);
+        Ok(collected)
+    }
+
+    /// Stream a monotone rank expression over `attr` as batches of equal score, best first.
+    ///
+    /// Each batch holds every matching document with one score, sorted by `DocId`, so the
+    /// batches concatenate into the exact ranking (`score DESC, DocId ASC`) even when different
+    /// attribute values tie on score. `f` returns `false` to stop reading the index.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn monotone_batches(
+        &self,
+        ctx: &PlanContext<'_>,
+        norm: &RankBy,
+        attr: &str,
+        descending: bool,
+        filter: Option<&FilterQuery>,
+        stats: &mut ExecStats,
+        f: &mut dyn FnMut(Vec<RankedRow>) -> Result<bool>,
+    ) -> Result<()> {
         let leaf = match norm {
             RankBy::Product(c) if c.len() == 2 => &c[1],
             leaf => leaf,
@@ -43,7 +68,7 @@ impl Collection {
             None => OrderPopulation::AllLive,
             Some(outcome) => match OrderPopulation::of(outcome) {
                 Some(pop) => pop,
-                None => return Ok(Vec::new()),
+                None => return Ok(()),
             },
         };
 
@@ -62,8 +87,15 @@ impl Collection {
             Some(eval_value(&node, &leaf_node, v))
         };
 
-        let mut collected: Vec<Bm25Result> = Vec::new();
-        let mut boundary: Option<f32> = None;
+        let flush = |mut batch: Vec<RankedRow>,
+                     f: &mut dyn FnMut(Vec<RankedRow>) -> Result<bool>|
+         -> Result<bool> {
+            batch.sort_unstable_by_key(|(_, hit)| hit.id);
+            f(batch)
+        };
+        // Value groups with the same score are merged before they are emitted.
+        let mut pending: Option<(f32, Vec<RankedRow>)> = None;
+        let mut stopped = false;
         self.stream_value_groups(ctx, &spec, pop, &mut |value, group_rows| {
             let Some(score) = score_of(&value) else {
                 return Ok(true);
@@ -71,20 +103,28 @@ impl Collection {
             if score <= 0.0 || score.is_nan() {
                 return Ok(false);
             }
-            if let Some(b) = boundary
-                && score < b
-            {
-                return Ok(false);
-            }
             let doc_ids = RowResolver::resolve_all(&self.storage, &group_rows)?;
-            collected.extend(doc_ids.into_iter().map(|id| Bm25Result { id, score }));
-            if boundary.is_none() && collected.len() >= top_k {
-                boundary = Some(score);
+            let rows = group_rows
+                .into_iter()
+                .zip(doc_ids)
+                .map(|(row, id)| (row, Bm25Result { id, score }));
+            match &mut pending {
+                Some((pending_score, batch)) if *pending_score == score => batch.extend(rows),
+                _ => {
+                    if let Some((_, batch)) = pending.take()
+                        && !flush(batch, f)?
+                    {
+                        stopped = true;
+                        return Ok(false);
+                    }
+                    pending = Some((score, rows.collect()));
+                }
             }
             Ok(true)
         })?;
-        sort_results(&mut collected);
-        collected.truncate(top_k);
-        Ok(collected)
+        if !stopped && let Some((_, batch)) = pending.take() {
+            flush(batch, f)?;
+        }
+        Ok(())
     }
 }

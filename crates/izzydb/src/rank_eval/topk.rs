@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use izzydb_core::config::DocId;
+use izzydb_core::config::{DocId, RowId};
 use izzydb_fts::Bm25Result;
 
 
@@ -17,6 +17,8 @@ use izzydb_fts::Bm25Result;
 pub(super) struct Ranked {
     pub(super) score: f32,
     pub(super) id: DocId,
+    /// The hit's row; not part of the ordering.
+    pub(super) row: RowId,
 }
 
 impl PartialEq for Ranked {
@@ -53,8 +55,8 @@ impl TopK {
         }
     }
 
-    pub(super) fn push(&mut self, id: DocId, score: f32) {
-        let r = Ranked { score, id };
+    pub(super) fn push(&mut self, row: RowId, id: DocId, score: f32) {
+        let r = Ranked { score, id, row };
         if self.heap.len() < self.k {
             self.heap.push(r);
         } else if let Some(worst) = self.heap.peek()
@@ -65,20 +67,32 @@ impl TopK {
         }
     }
 
-    pub(super) fn into_sorted(self) -> Vec<Bm25Result> {
+    pub(super) fn into_sorted(self) -> Vec<RankedRow> {
         let mut v = self.heap.into_vec();
         v.sort_unstable();
         v.into_iter()
-            .map(|r| Bm25Result {
-                id: r.id,
-                score: r.score,
+            .map(|r| {
+                (
+                    r.row,
+                    Bm25Result {
+                        id: r.id,
+                        score: r.score,
+                    },
+                )
             })
             .collect()
     }
 }
 
-pub(super) fn sort_results(v: &mut [Bm25Result]) {
-    v.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+/// A rank hit with its row, so grouped search can read group keys without an id lookup.
+///
+/// ```text
+/// (RowId(0x0000_0001_0000_0007), Bm25Result { id: DocId(42), score: 3.1 })
+/// ```
+pub(crate) type RankedRow = (RowId, Bm25Result);
+
+pub(super) fn sort_results(v: &mut [RankedRow]) {
+    v.sort_by(|(_, a), (_, b)| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
 }
 
 // ------------------------------------------------------------------------------------------

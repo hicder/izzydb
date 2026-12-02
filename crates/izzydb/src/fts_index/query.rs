@@ -10,7 +10,7 @@ use izzydb_core::rowset::RowSet;
 use izzydb_core::schema::{AttributeValue, Attributes, CollectionSchema};
 use izzydb_fts::{
     BlockMaskProvider, Bm25Result, DEFAULT_MAX_PREFIX_EXPANSIONS,
-    FtsAnalyzer, FtsPostingSource, RankModifier, TermRecord, execute_rank_by_with_shards,
+    FtsAnalyzer, FtsPostingSource, RankModifier, TermRecord, execute_rank_by_rows_with_shards,
 };
 use izzydb_storage::{
     SegmentTableSnapshot, Storage,
@@ -78,8 +78,35 @@ impl FtsIndex {
         lazy_filter: Option<&mut dyn FnMut(RowId) -> Result<bool>>,
         modifier: Option<RankModifier<'_>>,
     ) -> Result<Vec<Bm25Result>> {
+        Ok(self
+            .query_bm25_rows_from(
+                source,
+                schema,
+                rank_by,
+                top_k,
+                block_mask,
+                lazy_filter,
+                modifier,
+            )?
+            .into_iter()
+            .map(|(_, hit)| hit)
+            .collect())
+    }
+
+    /// [`FtsIndex::query_bm25_from`] returning each hit's row with it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn query_bm25_rows_from(
+        &self,
+        source: &StorageFtsSource<'_>,
+        schema: &CollectionSchema,
+        rank_by: &RankBy,
+        top_k: usize,
+        block_mask: Option<&dyn BlockMaskProvider>,
+        lazy_filter: Option<&mut dyn FnMut(RowId) -> Result<bool>>,
+        modifier: Option<RankModifier<'_>>,
+    ) -> Result<Vec<(RowId, Bm25Result)>> {
         let mut buf = self.acquire_buffer();
-        execute_rank_by_with_shards(
+        execute_rank_by_rows_with_shards(
             source,
             schema,
             rank_by,
