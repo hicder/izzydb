@@ -76,11 +76,43 @@ pub fn execute_rank_by_with_shards<S: FtsPostingSource>(
     rank_by: &RankBy,
     top_k: usize,
     block_mask: Option<&dyn BlockMaskProvider>,
-    mut lazy_filter: Option<&mut dyn FnMut(RowId) -> Result<bool>>,
+    lazy_filter: Option<&mut dyn FnMut(RowId) -> Result<bool>>,
     modifier: Option<RankModifier<'_>>,
     max_shards: Option<usize>,
     buffer: &mut ReusableBuffer,
 ) -> Result<Vec<Bm25Result>> {
+    Ok(execute_rank_by_rows_with_shards(
+        source,
+        schema,
+        rank_by,
+        top_k,
+        block_mask,
+        lazy_filter,
+        modifier,
+        max_shards,
+        buffer,
+    )?
+    .into_iter()
+    .map(|(_, hit)| hit)
+    .collect())
+}
+
+/// [`execute_rank_by_with_shards`] returning each hit's [`RowId`] with it, best first.
+///
+/// The heap already holds the row of every hit, so callers that need rows (grouped search)
+/// avoid a `DocId -> RowId` lookup per hit.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_rank_by_rows_with_shards<S: FtsPostingSource>(
+    source: &S,
+    schema: &CollectionSchema,
+    rank_by: &RankBy,
+    top_k: usize,
+    block_mask: Option<&dyn BlockMaskProvider>,
+    mut lazy_filter: Option<&mut dyn FnMut(RowId) -> Result<bool>>,
+    modifier: Option<RankModifier<'_>>,
+    max_shards: Option<usize>,
+    buffer: &mut ReusableBuffer,
+) -> Result<Vec<(RowId, Bm25Result)>> {
     rank_by.validate(schema)?;
     let rank_by = rank_by.normalize();
     if !rank_by.is_pure_lexical() {
@@ -1022,7 +1054,7 @@ pub(super) fn insert_candidates_into_heap<'r, S: FtsPostingSource>(
 pub(super) fn resolve_and_sort_results<S: FtsPostingSource>(
     source: &S,
     heap: BinaryHeap<TopKEntry>,
-) -> Result<Vec<Bm25Result>> {
+) -> Result<Vec<(RowId, Bm25Result)>> {
     if heap.is_empty() {
         return Ok(Vec::new());
     }
@@ -1055,9 +1087,14 @@ pub(super) fn resolve_and_sort_results<S: FtsPostingSource>(
 
     Ok(entries
         .into_iter()
-        .map(|e| Bm25Result {
-            id: e.doc_id.unwrap(),
-            score: e.score,
+        .map(|e| {
+            (
+                e.row_id,
+                Bm25Result {
+                    id: e.doc_id.unwrap(),
+                    score: e.score,
+                },
+            )
         })
         .collect())
 }

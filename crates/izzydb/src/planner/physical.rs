@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use izzydb_core::config::AttrId;
 use izzydb_core::filter::{Filter, FtsPredicateKind, TokenQuery};
+use izzydb_core::group_by::{AggregateScope, GroupNullPolicy};
 use izzydb_core::rowset::RowSet;
 use roaring::RoaringBitmap;
 
@@ -250,6 +251,101 @@ impl FacetGroupPlan {
     }
 }
 
+/// A strategy for standalone grouped aggregation (`Collection::group_by`).
+///
+/// ```text
+/// GroupAggPlan::PostingIntersect { population: RowSource::Input }
+/// ```
+#[derive(Debug, Clone)]
+pub(crate) enum GroupAggPlan {
+    /// Live global value counts (`default[0x06]`); no rows are read.
+    GlobalCounts,
+    /// Intersect each value's postings with the population (counts only).
+    PostingIntersect { population: RowSource },
+    /// Stream the population in `RowId` order and fold every row into a hash table.
+    HashAggregate { population: RowSource },
+}
+
+impl GroupAggPlan {
+    /// Strategy name reported in query traces.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::GlobalCounts => "global_counts",
+            Self::PostingIntersect { .. } => "posting_intersect",
+            Self::HashAggregate { .. } => "hash_aggregate",
+        }
+    }
+}
+
+/// How a grouped search turns a ranked candidate list into groups.
+///
+/// ```text
+/// GroupByStrategy::Stream { aligned: false }
+/// GroupByStrategy::Exact { oversample: 4.0 }
+/// GroupByStrategy::Oversample { factor: 4.0, max_rounds: 3 }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum GroupByStrategy {
+    /// The inner query yields its ranking in order (`ORDER BY`, a monotone `RankBy`), so it is
+    /// read once and stops the moment the groups are complete. Exact.
+    Stream {
+        /// Whether the group key is the primary sort key, so each value of it is one whole
+        /// group and no group key is read.
+        aligned: bool,
+    },
+    /// The inner query is exact, so the candidate prefix doubles from `max_groups * group_size
+    /// * oversample` until the groups are provably complete.
+    Exact {
+        /// Initial candidate multiplier.
+        oversample: f32,
+    },
+    /// The inner query is approximate (ANN or fused): oversample, then expand a bounded number
+    /// of rounds while groups are missing. An exact inner regime (`ExactScan`) keeps expanding
+    /// until complete.
+    Oversample {
+        /// Initial candidate multiplier.
+        factor: f32,
+        /// Expansion rounds allowed after the first.
+        max_rounds: usize,
+    },
+}
+
+/// What a [`PlanNode::GroupBy`] groups by and how many it keeps.
+///
+/// ```text
+/// GroupByPlan { attrs: ["doc_id"], max_groups: 10, group_size: 3,
+///               null_policy: Group, strategy: Oversample { factor: 4.0, max_rounds: 3 } }
+/// ```
+#[derive(Debug, Clone)]
+pub(crate) struct GroupByPlan {
+    /// Group key attributes.
+    pub attrs: Vec<String>,
+    /// Groups returned.
+    pub max_groups: usize,
+    /// Hits kept per group.
+    pub group_size: usize,
+    /// Handling of null-keyed documents.
+    pub null_policy: GroupNullPolicy,
+    /// How candidates are expanded.
+    pub strategy: GroupByStrategy,
+}
+
+/// Per-group aggregations attached to a grouped search.
+///
+/// ```text
+/// GroupAggAttach { scope: MatchedPopulation, aggregates: ["count", "avg(price)"], key_filter: true }
+/// ```
+#[derive(Debug, Clone)]
+pub(crate) struct GroupAggAttach {
+    /// Rows the aggregations cover.
+    pub scope: AggregateScope,
+    /// Aliases of the aggregations, in request order.
+    pub aggregates: Vec<String>,
+    /// Whether the population is narrowed to the winning keys with a key filter (every key
+    /// attribute is filterable) rather than scanned in full.
+    pub key_filter: bool,
+}
+
 /// How a `Filter` leaf of a rank expression is scored.
 #[derive(Debug, Clone)]
 pub(crate) enum LeafResolution {
@@ -339,6 +435,14 @@ pub(crate) enum PlanNode {
     },
     OrderBy(OrderPlan),
     FacetGroup(FacetGroupPlan),
+    /// Standalone grouped aggregation.
+    GroupAgg(GroupAggPlan),
+    /// Collapse the ranked hits of `inner` into groups, optionally with attached aggregations.
+    GroupBy {
+        inner: Box<PlanNode>,
+        group: GroupByPlan,
+        aggregates: Option<GroupAggAttach>,
+    },
     /// One plan per facet group, labelled by the facets it computes.
     Facets(Vec<(String, PlanNode)>),
     /// Vector and lexical legs fused by reciprocal rank.

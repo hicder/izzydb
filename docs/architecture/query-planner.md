@@ -25,11 +25,11 @@ Implementation sources:
 | `context.rs` | `PlanContext`, `SegmentClass`, `AnnShape` |
 | `logical.rs` | `LogicalFilter`, `FilterExpr` normalization |
 | `estimate.rs` | `Estimator`: cardinalities from `0x06`/`0x07` counts and FTS document frequencies |
-| `cost.rs` | `CostParams`: every threshold |
+| `cost.rs` | `CostParams`: every threshold, including the `GROUP BY` ones |
 | `rows.rs` | Row-source planning, zone pruning, range and residual access paths |
 | `query.rs` | `FilterQuery` and the vector, `ORDER BY`, lexical, rank and facet planners |
 | `rank.rs` | Rank-expression shape (`Lexical`, `Rescored`, `Monotone`, `General`) |
-| `physical.rs` | `RowSource`, `PlanNode` and the per-query-kind plans |
+| `physical.rs` | `RowSource`, `PlanNode` and the per-query-kind plans (including `GroupAgg` and `GroupBy`) |
 | `explain.rs` | `QueryRequest`, `QueryPlanReport`, `QueryTrace` |
 | `stats.rs` | `ExecStats` |
 
@@ -83,14 +83,43 @@ A lazy source is sized by its seed. Inside an arm, `Input` refers to the rows al
 | `ORDER BY` | size or seed size | `<= 8_192` in-memory sort; else stream postings |
 | Facet complement | excluded-set size | `<= 2_048` subtract from global counts; else general |
 | Facet general | population size | `<= 2_048` forward pass; else posting intersection |
+| `group_by` counts | population size | `<= 2_048` hash aggregate; else posting intersection |
 
 Rank `Filter` leaves keep a row set up to `1 << 20` rows and are otherwise evaluated per row.
 
 `SearchOptions::{exact_scan_threshold, rabitq_scan_threshold, rabitq_scan_max_selectivity}` override the matching `CostParams` fields for one query. All thresholds are fixed rules; calibrated cost formulas are not implemented.
 
-## 5. Explain and traces
+## 5. Group by
 
-`Collection::explain(&QueryRequest)` plans without executing. `Collection::run_with_trace` returns the results with a `QueryTrace`: the plan report plus `ExecStats` (regime, facet strategies, range and BSI counters, and estimated versus actual rows per filter node). `FilterPlanTrace` is a view of the same counters. Both methods are hidden from generated docs while the report format may still change.
+[Grouped aggregation](../guide/13-group-by.md) and grouped search are planned like any other request; executors live in [`crates/izzydb/src/group_by/`](../../crates/izzydb/src/group_by/mod.rs).
+
+**`Collection::group_by`** plans to `PlanNode::GroupAgg`:
+
+| Plan | Chosen when | Work |
+|---|---|---|
+| `GlobalCounts` | no filter, one `filterable` key, aggregates are `Count` or `CountPresent`/`Min`/`Max` of the key | Live value counts (`default[0x06]`) through the facet engine; no rows read |
+| `PostingIntersect` | same aggregates, filter matching `> group_forward_max` (`2_048`) rows | Each value's postings intersected with the materialized `RowSet`, again via the facet engine |
+| `HashAggregate` | everything else | `RowSet` streamed in `1_024`-row batches through `ColumnReader`; one hash entry per group |
+
+A filter that turns out to match every live row runs the unfiltered plan; an empty one returns nothing.
+
+**Grouped search** wraps the inner plan of the underlying query in `PlanNode::GroupBy { inner, group, aggregates }`. Every strategy feeds hits in rank order to a `GroupCollector` through a `GroupFeeder` that reads group keys in 256-row chunks, so once the first `max_groups` groups hold `group_size` hits no later hit can change the answer and the source stops:
+
+| Strategy | Inner queries | How |
+|---|---|---|
+| `Stream { aligned }` | `ORDER BY`; `RankBy` monotone over one attribute | The ordered source is read once, in batches (`Collection::walk_ordered`, `monotone_batches`), and abandoned when the collector is saturated. With `aligned` the group key is the primary sort key, each value batch is a whole group, and no key is read. Exact |
+| `Exact { oversample }` | lexical / rescored / general `RankBy` | The inner query returns its best `max_groups * group_size * oversample` hits (at least 32; 16,384 for general shapes) with their rows; the prefix doubles until saturated or every match is read. Exact |
+| `Oversample { factor, max_rounds }` | vector, hybrid | Same loop, ×4 for at most `group_max_expansion_rounds` (3) rounds, widening the beam to `raw_k / min_leaf_size` leaves; keeps going while the vector regime is an exact scan |
+
+Executors return `RowId`s with their hits (`rank_rows_in`, `resolve_search_rows`, `execute_rank_by_rows_with_shards`, and hybrid fusion keeps a `DocId -> RowId` map of its two legs), so grouping never looks rows up in `cf_id_map`.
+
+Attached aggregates under `MatchedPopulation` run once on the winning groups: with all-`filterable` keys the population is `filter AND (key = k1 OR key = k2 ...)`, materialized and scanned; otherwise the matching rows are scanned and folded into pre-allocated accumulators. `GroupHits` only reads the aggregate attributes of the returned hits.
+
+`ExecStats::{group_strategy, group_expansion_rounds, group_candidates_scanned}` record what ran.
+
+## 6. Explain and traces
+
+`Collection::explain(&QueryRequest)` plans without executing (including the grouped request variants). `Collection::run_with_trace` returns the results with a `QueryTrace`: the plan report plus `ExecStats` (regime, facet strategies, range and BSI counters, and estimated versus actual rows per filter node). `FilterPlanTrace` is a view of the same counters. Both methods are hidden from generated docs while the report format may still change.
 
 ```text
 Vector k=5 beam=4

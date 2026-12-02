@@ -11,7 +11,8 @@ use crate::SearchOptions;
 /// CostParams { exact_scan_max: 4_096, rabitq_scan_max: 200_000, rabitq_scan_max_sel: 0.015,
 ///              masked_max_sel: 0.5, materialize_min: 65_536, materialize_div: 8,
 ///              bsi_min_distinct: 1_024, facet_forward_max: 2_048, order_in_memory_max: 8_192,
-///              rank_rowset_max: 1 << 20 }
+///              rank_rowset_max: 1 << 20, group_forward_max: 2_048,
+///              group_oversample_factor: 4.0, group_max_expansion_rounds: 3 }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CostParams {
@@ -37,6 +38,13 @@ pub(crate) struct CostParams {
     pub order_in_memory_max: u64,
     /// Largest materialized set a rank filter leaf keeps; larger leaves are evaluated per row.
     pub rank_rowset_max: u64,
+    /// Largest grouped-aggregation population hashed row by row instead of intersected with
+    /// each value's postings.
+    pub group_forward_max: usize,
+    /// Default candidate multiplier of approximate grouped search.
+    pub group_oversample_factor: f32,
+    /// Expansion rounds approximate grouped search may add while groups are missing.
+    pub group_max_expansion_rounds: usize,
 }
 
 impl CostParams {
@@ -52,6 +60,9 @@ impl CostParams {
         facet_forward_max: 2_048,
         order_in_memory_max: 8_192,
         rank_rowset_max: 1 << 20,
+        group_forward_max: 2_048,
+        group_oversample_factor: 4.0,
+        group_max_expansion_rounds: 3,
     };
 
     /// Defaults with the vector-regime thresholds pinned by `opts`.

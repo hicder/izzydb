@@ -151,10 +151,34 @@ impl Collection {
         if top_k == 0 || self.is_empty() {
             return Ok(Vec::new());
         }
+        let mut results: Vec<SortedRow> = Vec::new();
+        self.walk_ordered(ctx, order_by, filter, stats, &mut |batch| {
+            let remaining = top_k - results.len();
+            results.extend(self.sort_batch(ctx, order_by, &batch, remaining)?);
+            Ok(results.len() < top_k)
+        })?;
+        results.truncate(top_k);
+        Ok(results.into_iter().map(SortedRow::into_result).collect())
+    }
+
+    /// Plan an `ORDER BY` against `ctx` and hand its rows to `f` in batches, in key order.
+    ///
+    /// Batches follow the primary key: documents with no primary value first or last per
+    /// [`NullsOrder`], and every other batch holds the matching documents of one primary value.
+    /// Rows inside a batch are unsorted; [`Collection::sort_batch`] orders them. `f` returns
+    /// `false` to stop. `order_by` must be validated.
+    pub(crate) fn walk_ordered(
+        &self,
+        ctx: &PlanContext<'_>,
+        order_by: &[OrderBySpec],
+        filter: Option<&FilterQuery>,
+        stats: &mut ExecStats,
+        f: &mut dyn FnMut(OrderBatch) -> Result<bool>,
+    ) -> Result<()> {
         let plan = plan_order(ctx, &CostParams::DEFAULT, filter)?;
         let Resolved { node, input } = resolve_adaptive(ctx, &plan, filter, stats, |_| true)?;
         let order = match node {
-            PlanNode::Empty => return Ok(Vec::new()),
+            PlanNode::Empty => return Ok(()),
             PlanNode::OrderBy(order) => order,
             other => {
                 return Err(TreeError::InvariantViolation(format!(
@@ -166,73 +190,69 @@ impl Collection {
             OrderPlan::InMemorySort { population } => {
                 let outcome = produce(ctx, population, input, filter, stats)?;
                 let rows: Vec<RowId> = materialize(ctx, &outcome)?.iter().collect();
-                Ok(to_results(self.sort_rows(ctx, order_by, &rows, top_k)?))
+                // The population is one batch the caller sorts: its primary key is read per row.
+                if !rows.is_empty() {
+                    f(OrderBatch {
+                        primary: PrimaryKey::PerRow,
+                        rows,
+                    })?;
+                }
+                Ok(())
             }
             OrderPlan::StreamPostings { population } => {
                 let outcome = produce(ctx, population, input, filter, stats)?;
                 let Some(population) = OrderPopulation::of(&outcome) else {
-                    return Ok(Vec::new());
+                    return Ok(());
                 };
-                self.stream_ordered(ctx, order_by, filter, population, top_k)
+                self.stream_ordered(ctx, order_by, filter, population, f)
             }
         }
     }
 
-    /// The first `top_k` rows of `population` in key order, from attribute postings.
+    /// Every batch of `population` in primary-key order, from attribute postings.
     fn stream_ordered(
         &self,
         ctx: &PlanContext<'_>,
         order_by: &[OrderBySpec],
         filter: Option<&FilterQuery>,
         population: OrderPopulation<'_>,
-        top_k: usize,
-    ) -> Result<Vec<OrderedResult>> {
+        f: &mut dyn FnMut(OrderBatch) -> Result<bool>,
+    ) -> Result<()> {
         let filter = filter.map(FilterQuery::filter);
         let primary = &order_by[0];
-        let mut results: Vec<(DocId, Vec<ScalarValue>)> = Vec::new();
 
         if primary.nulls == NullsOrder::First {
-            let null_rows = null_primary_rows(ctx, primary, filter)?;
-            results.extend(self.sort_rows(ctx, order_by, &null_rows, top_k)?);
+            let rows = null_primary_rows(ctx, primary, filter)?;
+            if !rows.is_empty()
+                && !f(OrderBatch {
+                    primary: PrimaryKey::Null,
+                    rows,
+                })?
+            {
+                return Ok(());
+            }
         }
 
-        if results.len() < top_k {
-            let reader = ColumnReader::new(ctx);
-            self.stream_value_groups(ctx, primary, population, &mut |value, group_rows| {
-                let remaining = top_k - results.len();
-                if order_by.len() == 1 {
-                    let doc_ids = RowResolver::resolve_all(&self.storage, &group_rows)?;
-                    let mut pairs: Vec<(DocId, Vec<ScalarValue>)> = doc_ids
-                        .into_iter()
-                        .map(|id| (id, vec![value.clone()]))
-                        .collect();
-                    if pairs.len() > remaining {
-                        pairs.select_nth_unstable_by(remaining - 1, |a, b| a.0.cmp(&b.0));
-                        pairs.truncate(remaining);
-                    }
-                    pairs.sort_unstable_by_key(|a| a.0);
-                    results.extend(pairs);
-                } else {
-                    let sorted = sort_rows_with_reader(
-                        &self.storage,
-                        &self.schema,
-                        &reader,
-                        order_by,
-                        &group_rows,
-                        remaining,
-                    )?;
-                    results.extend(sorted);
-                }
-                Ok(results.len() < top_k)
+        let mut stopped = false;
+        self.stream_value_groups(ctx, primary, population, &mut |value, rows| {
+            let keep_going = f(OrderBatch {
+                primary: PrimaryKey::Value(value),
+                rows,
             })?;
-        }
+            stopped = !keep_going;
+            Ok(keep_going)
+        })?;
 
-        if results.len() < top_k && primary.nulls == NullsOrder::Last {
-            let null_rows = null_primary_rows(ctx, primary, filter)?;
-            results.extend(self.sort_rows(ctx, order_by, &null_rows, top_k - results.len())?);
+        if !stopped && primary.nulls == NullsOrder::Last {
+            let rows = null_primary_rows(ctx, primary, filter)?;
+            if !rows.is_empty() {
+                f(OrderBatch {
+                    primary: PrimaryKey::Null,
+                    rows,
+                })?;
+            }
         }
-        results.truncate(top_k);
-        Ok(to_results(results))
+        Ok(())
     }
 
     /// [`Collection::query_ordered`] plus facets over every document matching `filter`.
@@ -266,15 +286,32 @@ impl Collection {
         })
     }
 
-    fn sort_rows(
+    /// The best `limit` rows of `batch` by `order_by` then `DocId`, best first.
+    ///
+    /// A [`PrimaryKey::Value`] batch already knows its primary key, so only the remaining
+    /// sort keys are read.
+    pub(crate) fn sort_batch(
         &self,
         ctx: &PlanContext<'_>,
         order_by: &[OrderBySpec],
-        rows: &[RowId],
+        batch: &OrderBatch,
         limit: usize,
-    ) -> Result<Vec<(DocId, Vec<ScalarValue>)>> {
+    ) -> Result<Vec<SortedRow>> {
         let reader = ColumnReader::new(ctx);
-        sort_rows_with_reader(&self.storage, &self.schema, &reader, order_by, rows, limit)
+        let known = match &batch.primary {
+            PrimaryKey::Value(v) => Some(v),
+            PrimaryKey::Null => Some(&ScalarValue::Null),
+            PrimaryKey::PerRow => None,
+        };
+        sort_rows_with_reader(
+            &self.storage,
+            &self.schema,
+            &reader,
+            order_by,
+            known,
+            &batch.rows,
+            limit,
+        )
     }
 
     /// Stream `(value, sorted RowIds)` groups of documents matching `pop` in the order of `spec`
@@ -497,14 +534,66 @@ fn null_primary_rows(
     Ok(materialize_filter(ctx, &combined)?.iter().collect())
 }
 
+/// How a batch of rows relates to the primary sort key.
+#[derive(Debug, Clone)]
+pub(crate) enum PrimaryKey {
+    /// Every row has this primary value.
+    Value(ScalarValue),
+    /// No row has a primary value.
+    Null,
+    /// Rows differ; the primary value is read per row.
+    PerRow,
+}
+
+/// Rows an ordered walk visits together.
+///
+/// ```text
+/// OrderBatch { primary: Value(Uint(7)), rows: [r4, r9, r2] }   // every row has price 7
+/// ```
+#[derive(Debug, Clone)]
+pub(crate) struct OrderBatch {
+    /// What the batch knows about its rows' primary key.
+    pub primary: PrimaryKey,
+    /// The rows, unsorted.
+    pub rows: Vec<RowId>,
+}
+
+/// A row with its document id and sort-key tuple.
+///
+/// ```text
+/// SortedRow { row: r4, doc: DocId(81), keys: [Uint(7), String("b")] }
+/// ```
+#[derive(Debug, Clone)]
+pub(crate) struct SortedRow {
+    /// The row.
+    pub row: RowId,
+    /// The row's document.
+    pub doc: DocId,
+    /// One value per `order_by` entry, `Null` where the row has none.
+    pub keys: Vec<ScalarValue>,
+}
+
+impl SortedRow {
+    /// The public result for this row.
+    pub(crate) fn into_result(self) -> OrderedResult {
+        OrderedResult {
+            id: self.doc,
+            sort_values: self.keys,
+        }
+    }
+}
+
+/// The best `limit` of `rows` by `order_by` then `DocId`. `known_primary` is the value every
+/// row has for `order_by[0]`, when the caller knows it, so that column is not read.
 fn sort_rows_with_reader(
     storage: &izzydb_storage::Storage,
     schema: &izzydb_core::schema::CollectionSchema,
     reader: &dyn AttrReader,
     order_by: &[OrderBySpec],
+    known_primary: Option<&ScalarValue>,
     rows: &[RowId],
     limit: usize,
-) -> Result<Vec<(DocId, Vec<ScalarValue>)>> {
+) -> Result<Vec<SortedRow>> {
     if limit == 0 || rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -513,7 +602,8 @@ fn sort_rows_with_reader(
     sorted_rows.dedup();
 
     let doc_ids = RowResolver::resolve_all(storage, &sorted_rows)?;
-    let attr_ids: Vec<AttrId> = order_by
+    let skip = usize::from(known_primary.is_some());
+    let attr_ids: Vec<AttrId> = order_by[skip..]
         .iter()
         .map(|s| schema.get_by_name(&s.attr).map(|e| e.id).unwrap_or_default())
         .collect();
@@ -524,17 +614,22 @@ fn sort_rows_with_reader(
         reader.read_scalars(attr_id, &sorted_rows, col_buf)?;
     }
 
-    let mut items: Vec<(DocId, Vec<ScalarValue>)> = Vec::with_capacity(sorted_rows.len());
-    for (idx, doc_id) in doc_ids.into_iter().enumerate() {
-        let keys = per_attr_vals
-            .iter()
-            .map(|col| col[idx].clone().unwrap_or(ScalarValue::Null))
+    let mut items: Vec<SortedRow> = Vec::with_capacity(sorted_rows.len());
+    for (idx, (doc, &row)) in doc_ids.into_iter().zip(&sorted_rows).enumerate() {
+        let keys = known_primary
+            .cloned()
+            .into_iter()
+            .chain(
+                per_attr_vals
+                    .iter()
+                    .map(|col| col[idx].clone().unwrap_or(ScalarValue::Null)),
+            )
             .collect();
-        items.push((doc_id, keys));
+        items.push(SortedRow { row, doc, keys });
     }
 
-    let cmp = |a: &(DocId, Vec<ScalarValue>), b: &(DocId, Vec<ScalarValue>)| {
-        cmp_keys(order_by, &a.1, &b.1).then_with(|| a.0.cmp(&b.0))
+    let cmp = |a: &SortedRow, b: &SortedRow| {
+        cmp_keys(order_by, &a.keys, &b.keys).then_with(|| a.doc.cmp(&b.doc))
     };
     if items.len() > limit {
         items.select_nth_unstable_by(limit - 1, cmp);
@@ -542,10 +637,4 @@ fn sort_rows_with_reader(
     }
     items.sort_by(cmp);
     Ok(items)
-}
-
-fn to_results(rows: Vec<(DocId, Vec<ScalarValue>)>) -> Vec<OrderedResult> {
-    rows.into_iter()
-        .map(|(id, sort_values)| OrderedResult { id, sort_values })
-        .collect()
 }

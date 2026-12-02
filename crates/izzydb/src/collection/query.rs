@@ -1,8 +1,5 @@
 //! Lexical, hybrid, and ordered queries.
 
-use std::collections::HashMap;
-
-use izzydb_core::config::DocId;
 use izzydb_core::error::Result;
 use izzydb_core::filter::Filter;
 use izzydb_core::rank::{OrderBySpec, OrderedResult, RankBy};
@@ -97,39 +94,7 @@ impl Collection {
             return Ok((Vec::new(), vec_hits, bm25_hits));
         }
 
-        let mut by_doc: HashMap<DocId, (f32, Option<usize>, Option<usize>)> =
-            HashMap::with_capacity(vec_hits.len() + bm25_hits.len());
-
-        for (idx, hit) in vec_hits.iter().enumerate() {
-            let rank = idx + 1;
-            let contrib = opts.vector_weight / (opts.rrf_k + rank as f32);
-            let entry = by_doc.entry(hit.id).or_insert((0.0, None, None));
-            entry.0 += contrib;
-            entry.1 = Some(rank);
-        }
-        for (idx, hit) in bm25_hits.iter().enumerate() {
-            let rank = idx + 1;
-            let contrib = opts.bm25_weight / (opts.rrf_k + rank as f32);
-            let entry = by_doc.entry(hit.id).or_insert((0.0, None, None));
-            entry.0 += contrib;
-            entry.2 = Some(rank);
-        }
-
-        let mut results: Vec<HybridSearchResult> = by_doc
-            .into_iter()
-            .map(|(id, (score, vector_rank, bm25_rank))| HybridSearchResult {
-                id,
-                score,
-                vector_rank,
-                bm25_rank,
-            })
-            .collect();
-        results.sort_unstable_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        results.truncate(opts.k);
+        let results = opts.fuse(&vec_hits, &bm25_hits, opts.k);
         Ok((results, vec_hits, bm25_hits))
     }
 

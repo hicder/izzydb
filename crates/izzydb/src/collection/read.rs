@@ -170,7 +170,19 @@ impl Collection {
         })
     }
 
-    pub(super) fn resolve_search_results(&self, row_hits: Vec<(RowId, f32)>) -> Result<Vec<SearchResult>> {
+    pub(crate) fn resolve_search_results(&self, row_hits: Vec<(RowId, f32)>) -> Result<Vec<SearchResult>> {
+        Ok(self
+            .resolve_search_rows(row_hits)?
+            .into_iter()
+            .map(|(_, hit)| hit)
+            .collect())
+    }
+
+    /// Like [`Collection::resolve_search_results`], keeping each hit's row.
+    pub(crate) fn resolve_search_rows(
+        &self,
+        row_hits: Vec<(RowId, f32)>,
+    ) -> Result<Vec<(RowId, SearchResult)>> {
         if row_hits.is_empty() {
             return Ok(Vec::new());
         }
@@ -178,12 +190,12 @@ impl Collection {
         sorted.sort_unstable_by_key(|&(row, _)| row);
         let rows: Vec<RowId> = sorted.iter().map(|&(r, _)| r).collect();
         let doc_ids = RowResolver::resolve_all(&self.storage, &rows)?;
-        let mut results: Vec<SearchResult> = doc_ids
+        let mut results: Vec<(RowId, SearchResult)> = doc_ids
             .into_iter()
             .zip(sorted)
-            .map(|(id, (_, distance))| SearchResult { id, distance })
+            .map(|(id, (row, distance))| (row, SearchResult { id, distance }))
             .collect();
-        results.sort_unstable_by(|a, b| {
+        results.sort_unstable_by(|(_, a), (_, b)| {
             a.distance
                 .total_cmp(&b.distance)
                 .then_with(|| a.id.cmp(&b.id))

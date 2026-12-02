@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod facet;
 pub mod filter;
+pub mod group_by;
 pub mod kmeans;
 pub mod metric;
 pub mod rank;
@@ -23,6 +24,11 @@ pub use facet::{
     RangeBucket, RangeFacetResult, StatsFacetResult, TermFacetResult, VectorFacetScope,
 };
 pub use filter::{Filter, FtsPredicateKind, TokenQuery};
+pub use group_by::{
+    AggregateGroup, AggregateKind, AggregateScope, AggregateSpec, AggregateValue, GroupAggregateSpec,
+    GroupBySpec, GroupNullPolicy, GroupSort, GroupedAggregateResponse, GroupedSearchResponse,
+    SearchGroup, cmp_aggregate_value,
+};
 pub use rank::{
     Bm25Overrides, DecayMode, NullsOrder, OrderBySpec, OrderedResult, RankBy, SortDirection,
     eval_decay, eval_saturate, validate_order_by,

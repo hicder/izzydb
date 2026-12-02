@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use izzydb_core::config::{DistanceMetric, TreeConfig};
 use izzydb_core::filter::Filter;
+use izzydb_core::group_by::{AggregateSpec, GroupAggregateSpec, GroupBySpec};
 use izzydb_core::rank::{OrderBySpec, RankBy};
 use izzydb_core::schema::{AttributeType, Attributes, CollectionConfig, ScalarValue};
 use izzydb_storage::TxContext;
@@ -114,8 +115,35 @@ fn seal_between_plan_and_execution_does_not_change_results() {
     let order = [OrderBySpec::asc("price")];
     let rank = RankBy::bm25("body", "alpha");
     let query = [1.0, 2.0, 3.0, 4.0];
+    let group = GroupBySpec::new("stock", 2)
+        .with_group_size(3)
+        .with_aggregates(vec![AggregateSpec::count(), AggregateSpec::avg("price")]);
+    let aggregate = GroupAggregateSpec::new(
+        vec!["stock".into()],
+        vec![AggregateSpec::count(), AggregateSpec::sum("price")],
+    );
     let requests = [
         QueryRequest::Filter { filter: &filter },
+        QueryRequest::SearchGrouped {
+            vector: &query,
+            options: SearchOptions::new(5, 4),
+            filter: Some(&filter),
+            group_by: &group,
+        },
+        QueryRequest::RankGrouped {
+            rank_by: &rank,
+            filter: Some(&filter),
+            group_by: &group,
+        },
+        QueryRequest::OrderByGrouped {
+            order_by: &order,
+            filter: Some(&filter),
+            group_by: &group,
+        },
+        QueryRequest::GroupAggregate {
+            filter: Some(&filter),
+            spec: &aggregate,
+        },
         QueryRequest::Search {
             vector: &query,
             options: SearchOptions::new(5, 4),
@@ -544,4 +572,163 @@ source
         .len();
     assert_eq!(rows, 72);
     assert_eq!(stats.bsi_segments_evaluated, 2);
+}
+
+#[test]
+fn golden_group_by_plans() {
+    let dir = TempDir::new().unwrap();
+    let collection = fixture(&dir);
+    let filter = eq_tenant(3);
+    let query = [1.0, 2.0, 3.0, 4.0];
+    let order = [OrderBySpec::desc("price")];
+    let rank = RankBy::bm25("body", "alpha");
+    let group = GroupBySpec::new("stock", 2)
+        .with_group_size(3)
+        .with_aggregates(vec![AggregateSpec::count(), AggregateSpec::avg("price")]);
+    let plain = GroupBySpec::new("tenant", 5);
+
+    assert_plan(
+        explain(
+            &collection,
+            QueryRequest::OrderByGrouped {
+                order_by: &order,
+                filter: Some(&filter),
+                group_by: &group,
+            },
+        ),
+        r#"
+OrderByGrouped [price Desc nulls Last]
+└─ GroupBy [stock] max_groups=2 group_size=3 null=Group exact stream
+   ├─ inner: Adaptive
+   │  ├─ source: Postings tenant = "t3"  est 60
+   │  ├─ rows <= 8192: InMemorySort
+   │  │  └─ population: (adaptive input)
+   │  ├─ all rows: StreamPostings
+   │  │  └─ population: AllLive  est 600
+   │  └─ otherwise: StreamPostings
+   │     └─ population: (adaptive input)
+   └─ aggregates [count, avg(price)] over matched population via key filter
+"#,
+    );
+    assert_plan(
+        explain(
+            &collection,
+            QueryRequest::RankGrouped {
+                rank_by: &rank,
+                filter: None,
+                group_by: &plain,
+            },
+        ),
+        r#"
+RankGrouped
+└─ GroupBy [tenant] max_groups=5 group_size=1 null=Group exact prefix x4
+   └─ inner: Lexical (MAXSCORE)
+"#,
+    );
+    assert_plan(
+        explain(
+            &collection,
+            QueryRequest::SearchGrouped {
+                vector: &query,
+                options: SearchOptions::new(10, 4),
+                filter: Some(&filter),
+                group_by: &group,
+            },
+        ),
+        r#"
+SearchGrouped k=10 beam=4
+└─ GroupBy [stock] max_groups=2 group_size=3 null=Group oversample x4 rounds<=3
+   ├─ inner: Adaptive
+   │  ├─ source: Postings tenant = "t3"  est 60
+   │  ├─ rows <= 4096: ExactScan
+   │  ├─ rows <= 200000, sel <= 0.015: RabitqScan
+   │  ├─ sel <= 0.5: MaskedTraversal sel=population mask=rows summary_pruning=off
+   │  ├─ all rows: Unfiltered
+   │  └─ otherwise: PostFilter sel=population verifier=seed
+   └─ aggregates [count, avg(price)] over matched population via key filter
+"#,
+    );
+    assert_plan(
+        explain(
+            &collection,
+            QueryRequest::HybridGrouped {
+                vector: &query,
+                rank_by: &rank,
+                options: HybridSearchOptions::new(5, SearchOptions::new(10, 4)),
+                filter: None,
+                group_by: &plain,
+            },
+        ),
+        r#"
+HybridGrouped vector_k=32 bm25_candidates=32
+└─ GroupBy [tenant] max_groups=5 group_size=1 null=Group oversample x4 rounds<=3
+   └─ inner: Hybrid
+      ├─ vector leg: Unfiltered
+      └─ lexical leg: Lexical (MAXSCORE)
+"#,
+    );
+    let counts = GroupAggregateSpec::new(vec!["tenant".into()], vec![AggregateSpec::count()]);
+    let sums = GroupAggregateSpec::new(
+        vec!["tenant".into(), "stock".into()],
+        vec![AggregateSpec::sum("price")],
+    );
+    assert_plan(
+        explain(
+            &collection,
+            QueryRequest::GroupAggregate {
+                filter: None,
+                spec: &counts,
+            },
+        ),
+        r#"
+GroupAggregate [tenant] aggregates=1
+└─ GroupAgg global_counts
+"#,
+    );
+    assert_plan(
+        explain(
+            &collection,
+            QueryRequest::GroupAggregate {
+                filter: Some(&filter),
+                spec: &counts,
+            },
+        ),
+        r#"
+GroupAggregate [tenant] aggregates=1
+└─ Adaptive
+   ├─ source: Postings tenant = "t3"  est 60
+   ├─ rows <= 2048: GroupAgg hash_aggregate
+   │  └─ population: (adaptive input)
+   ├─ all rows: GroupAgg global_counts
+   └─ otherwise: GroupAgg posting_intersect
+      └─ population: Materialize
+         └─ (adaptive input)
+"#,
+    );
+    assert_plan(
+        explain(
+            &collection,
+            QueryRequest::GroupAggregate {
+                filter: Some(&filter),
+                spec: &sums,
+            },
+        ),
+        r#"
+GroupAggregate [tenant, stock] aggregates=1
+└─ GroupAgg hash_aggregate
+   └─ population: Postings tenant = "t3"  est 60
+"#,
+    );
+    let zero = GroupBySpec::new("tenant", 0);
+    assert_plan(
+        explain(
+            &collection,
+            QueryRequest::RankGrouped {
+                rank_by: &rank,
+                filter: None,
+                group_by: &zero,
+            },
+        ),
+        "RankGrouped\n└─ Empty",
+    );
 }

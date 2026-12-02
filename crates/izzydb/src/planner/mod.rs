@@ -31,7 +31,8 @@ pub(crate) use keys::EncodedRange;
 pub(crate) use physical::*;
 pub(crate) use query::{
     FilterQuery, facet_groups, materialize_filter, plan_facet_group, plan_facet_rows,
-    plan_lexical, plan_order, plan_rank, plan_rank_leaf, plan_vector,
+    plan_group_aggregate, plan_lexical, plan_order, plan_rank, plan_rank_leaf,
+    plan_vector,
 };
 pub(crate) use rank::{RankShape, rank_shape};
 pub use stats::{ExecStats, NodeRows};

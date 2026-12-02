@@ -127,6 +127,22 @@ impl Collection {
         top_k: usize,
         stats: &mut ExecStats,
     ) -> Result<Vec<Bm25Result>> {
+        Ok(self
+            .rank_rows_in(ctx, rank_by, filter, top_k, stats)?
+            .into_iter()
+            .map(|(_, hit)| hit)
+            .collect())
+    }
+
+    /// [`Collection::rank_query_in`] returning each hit's row with it.
+    pub(crate) fn rank_rows_in(
+        &self,
+        ctx: &PlanContext<'_>,
+        rank_by: &RankBy,
+        filter: Option<&FilterQuery>,
+        top_k: usize,
+        stats: &mut ExecStats,
+    ) -> Result<Vec<RankedRow>> {
         if top_k == 0 || self.is_empty() {
             return Ok(Vec::new());
         }
@@ -144,8 +160,8 @@ impl Collection {
             }
             RankShape::General => {
                 let mut topk = TopK::new(top_k);
-                self.general_eval(ctx, &norm, filter, stats, &mut |_row, doc_id, s| {
-                    topk.push(doc_id, s)
+                self.general_eval(ctx, &norm, filter, stats, &mut |row, doc_id, s| {
+                    topk.push(row, doc_id, s)
                 })?;
                 Ok(topk.into_sorted())
             }
@@ -189,7 +205,7 @@ impl Collection {
         top_k: usize,
         modifier: Option<&LexModifier>,
         stats: &mut ExecStats,
-    ) -> Result<Vec<Bm25Result>> {
+    ) -> Result<Vec<RankedRow>> {
         match plan_lexical(ctx, filter)? {
             PlanNode::Empty => return Ok(Vec::new()),
             PlanNode::Lexical {
@@ -227,7 +243,7 @@ impl Collection {
         filter_rs: Option<&RowSet>,
         post_filter: Option<&Filter>,
         modifier: Option<&LexModifier>,
-    ) -> Result<Vec<Bm25Result>> {
+    ) -> Result<Vec<RankedRow>> {
         let mask = LivenessMaskProvider {
             snap: &ctx.snap,
             filter: filter_rs,
@@ -235,7 +251,7 @@ impl Collection {
         let source = StorageFtsSource::new(&self.storage).with_snapshot(&ctx.snap);
         let Some(m) = modifier else {
             return match post_filter {
-                None => self.fts_index.query_bm25_from(
+                None => self.fts_index.query_bm25_rows_from(
                     &source,
                     &self.schema,
                     rank_by,
@@ -252,7 +268,7 @@ impl Collection {
                         let view = RowView::parse(&slice)?;
                         RowCtx::new(self, row, view).filter_matches(f)
                     };
-                    self.fts_index.query_bm25_from(
+                    self.fts_index.query_bm25_rows_from(
                         &source,
                         &self.schema,
                         rank_by,
@@ -296,7 +312,7 @@ impl Collection {
                 total.min(f32::MAX)
             })
         };
-        self.fts_index.query_bm25_from(
+        self.fts_index.query_bm25_rows_from(
             &source,
             &self.schema,
             rank_by,
@@ -322,7 +338,7 @@ impl Collection {
         filter: Option<&FilterQuery>,
         top_k: usize,
         stats: &mut ExecStats,
-    ) -> Result<Vec<Bm25Result>> {
+    ) -> Result<Vec<RankedRow>> {
         let mut no_lex = Vec::new();
         let mut mult_node = (!mult.is_empty())
             .then(|| Node::compile(&RankBy::Product(mult).normalize(), &self.schema, &mut no_lex));
@@ -346,8 +362,8 @@ impl Collection {
         };
         if !(mult_ub.is_finite() && mult_ub > 0.0 && add_ub.is_finite()) {
             let mut topk = TopK::new(top_k);
-            self.general_eval(ctx, norm, filter, stats, &mut |_row, doc_id, s| {
-                topk.push(doc_id, s)
+            self.general_eval(ctx, norm, filter, stats, &mut |row, doc_id, s| {
+                topk.push(row, doc_id, s)
             })?;
             return Ok(topk.into_sorted());
         }
@@ -364,7 +380,7 @@ impl Collection {
             && add_ub > 0.0
         {
             let covered =
-                results.len() == top_k && results.last().is_some_and(|r| r.score > add_ub);
+                results.len() == top_k && results.last().is_some_and(|r| r.1.score > add_ub);
             if !covered {
                 let lex_rs = self.fts_index.eval_rank_by_match_rowset_at(
                     &self.storage,
@@ -385,8 +401,8 @@ impl Collection {
                 .and_not(&lex_rs);
 
                 let mut topk = TopK::new(top_k);
-                self.scan_rowset(ctx, add_node, &cand_rs, &[], &mut |_row, doc_id, s| {
-                    topk.push(doc_id, s)
+                self.scan_rowset(ctx, add_node, &cand_rs, &[], &mut |row, doc_id, s| {
+                    topk.push(row, doc_id, s)
                 })?;
                 results.extend(topk.into_sorted());
                 sort_results(&mut results);

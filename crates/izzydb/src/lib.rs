@@ -1,6 +1,9 @@
 //! Segmented storage engine with global ANN, inverted attribute filters, and Block-Max MAXSCORE FTS.
 
-pub use izzydb_core::{config, error, facet as facet_types, filter, kmeans, metric, rank, rowset, schema};
+pub use izzydb_core::{
+    config, error, facet as facet_types, filter, group_by as group_by_types, kmeans, metric, rank,
+    rowset, schema,
+};
 pub use izzydb_fts as fts;
 pub use izzydb_rabitq as rabitq;
 pub use izzydb_storage::bsi as bsi_codec;
@@ -28,6 +31,8 @@ pub mod detached;
 pub mod facet;
 /// Row-source execution: postings, bit-sliced index, and residual evaluation.
 pub mod filter_plan;
+/// Grouped search (result collapsing) and standalone grouped aggregation.
+pub mod group_by;
 /// Full-text inverted index and Block-Max MAXSCORE engine.
 pub mod fts_index;
 /// Query planner: physical plans, cardinality estimates, and `explain`.
@@ -73,6 +78,11 @@ pub use facet::{
     RangeBucket, RangeFacetResult, StatsFacetResult, TermFacetResult, VectorFacetScope,
 };
 pub use filter::{Filter, FtsPredicateKind, TokenQuery};
+pub use group_by::{
+    AggregateGroup, AggregateKind, AggregateScope, AggregateSpec, AggregateValue, GroupAggregateSpec,
+    GroupBySpec, GroupNullPolicy, GroupSort, GroupedAggregateResponse, GroupedSearchResponse,
+    SearchGroup, cmp_aggregate_value,
+};
 pub use izzydb_fts::Bm25Result;
 pub use rank::{
     Bm25Overrides, DecayMode, NullsOrder, OrderBySpec, OrderedResult, RankBy, SortDirection,
