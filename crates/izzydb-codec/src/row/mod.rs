@@ -1,11 +1,13 @@
 //! Packed row format v3 (`cf_rows`): writer, zero-copy view, raw scalar comparisons, decoding.
 
 mod decode;
+mod patch;
 mod scalar;
 mod view;
 mod writer;
 
 pub use decode::*;
+pub use patch::*;
 pub use scalar::*;
 pub use view::*;
 use decode::decode_payload_value;

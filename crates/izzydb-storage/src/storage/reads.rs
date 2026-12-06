@@ -32,7 +32,7 @@ type RabitqOverflowMap = std::collections::HashMap<SegmentId, Arc<[u8]>>;
 
 impl Storage {
     /// Take a point-in-time RocksDB snapshot and read `(Manifest, SegmentTableSnapshot, cf_id_map)`
-    /// at that exact snapshot (used by `DetachedIngest::build`).
+    /// at that exact snapshot (used by `Collection::column_ingest`).
     #[allow(clippy::type_complexity)]
     pub fn snapshot_id_map_and_state(
         &self,

@@ -78,6 +78,30 @@ impl AttrPostingCache {
         self.map.insert(key, bitmap);
     }
 
+    /// Evict every cached posting of `attr_id` (posting keys start with `attr_id` big-endian).
+    pub(crate) fn remove_attr(&mut self, attr_id: AttrId) {
+        let prefix = attr_id.to_be_bytes();
+        self.remove_where(|key| key.starts_with(&prefix));
+    }
+
+    /// Evict one cached posting by its full key.
+    pub(crate) fn remove_key(&mut self, key: &[u8]) {
+        if let Some(bm) = self.map.remove(key) {
+            self.used_bytes = self.used_bytes.saturating_sub(Self::entry_bytes(key, &bm));
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    fn remove_where(&mut self, pred: impl Fn(&[u8]) -> bool) {
+        let removed: Vec<Vec<u8>> = self.map.keys().filter(|k| pred(k)).cloned().collect();
+        for key in removed {
+            if let Some(bm) = self.map.remove(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(Self::entry_bytes(&key, &bm));
+            }
+        }
+        self.order.retain(|k| !pred(k));
+    }
+
     pub(crate) fn remove_segment(&mut self, seg: SegmentId) {
         let removed: Vec<Vec<u8>> = self
             .map
@@ -105,6 +129,28 @@ impl Storage {
             .read()
             .expect("attr_posting_cache poisoned")
             .get(posting_key)
+    }
+
+    /// Drop every cached posting of `attr_id`.
+    ///
+    /// In-place column updates patch sealed-segment postings, so cached bitmaps for the touched
+    /// attribute must be evicted after the write is visible.
+    pub fn invalidate_attr_postings(&self, attr_id: AttrId) {
+        self.attr_posting_cache
+            .write()
+            .expect("attr_posting_cache poisoned")
+            .remove_attr(attr_id);
+    }
+
+    /// Drop specific cached postings by full `cf_attr_postings` key.
+    pub fn invalidate_attr_posting_keys<'k>(&self, keys: impl IntoIterator<Item = &'k [u8]>) {
+        let mut cache = self
+            .attr_posting_cache
+            .write()
+            .expect("attr_posting_cache poisoned");
+        for key in keys {
+            cache.remove_key(key);
+        }
     }
 
     /// Insert a decoded posting into the bounded cache.

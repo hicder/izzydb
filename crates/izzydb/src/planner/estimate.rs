@@ -1,7 +1,7 @@
 //! Cardinality estimation from catalog statistics.
 
 use izzydb_core::error::Result;
-use izzydb_core::schema::{ColumnStorage, ScalarValue, SchemaEntry};
+use izzydb_core::schema::{ScalarValue, SchemaEntry};
 use izzydb_storage::codec::{encode_present_attr_key, encode_scalar_attr_key};
 
 use super::context::PlanContext;
@@ -71,14 +71,14 @@ impl Estimator {
                 }
                 let entry = lookup(ctx.schema, attr)?;
                 let key = encode_scalar_attr_key(entry.id, val)?;
-                Ok(value_count(ctx, entry, &key)?.min(live_rows))
+                Ok(value_count(ctx, &key)?.min(live_rows))
             }
             ExprKind::In { attr, vals } => {
                 let entry = lookup(ctx.schema, attr)?;
                 let (keys, has_null) = in_keys(entry, vals)?;
                 let mut sum = 0u64;
                 for key in keys {
-                    sum = sum.saturating_add(value_count(ctx, entry, &key)?);
+                    sum = sum.saturating_add(value_count(ctx, &key)?);
                 }
                 if has_null {
                     let present = present_count(ctx, entry)?;
@@ -99,7 +99,6 @@ impl Estimator {
                 if range.is_empty() {
                     return Ok(0);
                 }
-                let entry = lookup(ctx.schema, attr)?;
                 let mut sum = 0u64;
                 let cap = self.limit.saturating_add(1);
                 let visit = |val: &[u8], cnt: u64| -> Result<bool> {
@@ -112,18 +111,8 @@ impl Estimator {
                     sum = sum.saturating_add(cnt);
                     Ok(sum < cap)
                 };
-                if entry.storage == ColumnStorage::Detached {
-                    ctx.storage.visit_detached_counts(
-                        range.attr,
-                        ctx.detached_gen(range.attr),
-                        range.tag,
-                        range.start(),
-                        visit,
-                    )?;
-                } else {
-                    ctx.storage
-                        .visit_attr_counts(range.attr, range.tag, range.start(), visit)?;
-                }
+                ctx.storage
+                    .visit_attr_counts(range.attr, range.tag, range.start(), visit)?;
                 Ok(sum.min(live_rows))
             }
             ExprKind::And(children) => {
@@ -172,16 +161,11 @@ pub(crate) fn in_keys(entry: &SchemaEntry, vals: &[ScalarValue]) -> Result<(Vec<
 }
 
 /// Live rows holding the value behind `key`.
-fn value_count(ctx: &PlanContext<'_>, entry: &SchemaEntry, key: &[u8]) -> Result<u64> {
-    if entry.storage == ColumnStorage::Detached {
-        ctx.storage
-            .get_detached_count(ctx.detached_gen(entry.id), key)
-    } else {
-        ctx.storage.get_attr_count(key)
-    }
+fn value_count(ctx: &PlanContext<'_>, key: &[u8]) -> Result<u64> {
+    ctx.storage.get_attr_count(key)
 }
 
 /// Live rows with any value for `entry`.
 fn present_count(ctx: &PlanContext<'_>, entry: &SchemaEntry) -> Result<u64> {
-    value_count(ctx, entry, &encode_present_attr_key(entry.id))
+    value_count(ctx, &encode_present_attr_key(entry.id))
 }

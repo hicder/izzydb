@@ -1,6 +1,6 @@
 
 use izzydb_core::config::{
-    AttrId, ColumnGen, RowBlock, RowId, SegmentId, SkipChunk,
+    AttrId, RowBlock, RowId, SegmentId, SkipChunk,
     TermId,
 };
 use izzydb_core::error::{Result, TreeError};
@@ -160,73 +160,6 @@ pub fn split_posting_key_parts(key: &[u8]) -> Result<(AttrId, u8, &[u8], Segment
     Ok((attr_id, type_tag, &prefix[3..], seg))
 }
 
-/// 7-byte prefix (`attr_id BE || gen BE || type_tag`) for `cf_detached_postings`.
-#[inline]
-pub fn detached_posting_prefix(attr_id: AttrId, col_gen: ColumnGen, type_tag: u8) -> [u8; 7] {
-    let a = attr_id.to_be_bytes();
-    let g = col_gen.to_be_bytes();
-    [a[0], a[1], g[0], g[1], g[2], g[3], type_tag]
-}
-
-/// Build a `cf_detached_postings` key: `attr_id BE || gen BE || tag || encoded_val || seg BE`.
-#[inline]
-pub fn detached_posting_key(
-    attr_id: AttrId,
-    col_gen: ColumnGen,
-    type_tag: u8,
-    encoded_val: &[u8],
-    seg: SegmentId,
-) -> Vec<u8> {
-    let mut key = Vec::with_capacity(11 + encoded_val.len());
-    key.extend_from_slice(&detached_posting_prefix(attr_id, col_gen, type_tag));
-    key.extend_from_slice(encoded_val);
-    key.extend_from_slice(&seg.to_be_bytes());
-    key
-}
-
-/// Build `default[0x07]` key suffix (`attr_id BE || gen BE || tag || encoded_val`)
-/// given `attr_key` (`attr_id BE || tag || encoded_val`).
-#[inline]
-pub fn detached_count_suffix(col_gen: ColumnGen, attr_key: &[u8]) -> Vec<u8> {
-    debug_assert!(attr_key.len() >= 3);
-    let mut out = Vec::with_capacity(4 + attr_key.len());
-    out.extend_from_slice(&attr_key[0..2]);
-    out.extend_from_slice(&col_gen.to_be_bytes());
-    out.extend_from_slice(&attr_key[2..]);
-    out
-}
-
-/// 6-byte `(attr_id BE || gen BE)` prefix and exclusive upper bound for `DeleteRange` GC.
-#[inline]
-pub fn detached_gen_bounds(attr_id: AttrId, col_gen: ColumnGen) -> ([u8; 6], [u8; 6]) {
-    let mut lo = [0u8; 6];
-    lo[0..2].copy_from_slice(&attr_id.to_be_bytes());
-    lo[2..6].copy_from_slice(&col_gen.to_be_bytes());
-    let mut hi = lo;
-    for b in hi.iter_mut().rev() {
-        if *b < 0xFF {
-            *b += 1;
-            break;
-        }
-        *b = 0;
-    }
-    (lo, hi)
-}
-
-/// Split a `cf_detached_postings` key into `(prefix = attr || gen || tag || val, seg)`.
-#[inline]
-pub fn split_detached_posting_key(key: &[u8]) -> Result<(&[u8], SegmentId)> {
-    if key.len() < 11 {
-        return Err(TreeError::CorruptedData(format!(
-            "cf_detached_postings key too short: {}",
-            key.len()
-        )));
-    }
-    let split = key.len() - 4;
-    let seg = u32::from_be_bytes(key[split..].try_into().unwrap());
-    Ok((&key[..split], seg))
-}
-
 /// Build a 12-byte `cf_fts_postings` / `cf_fts_positions` key: `term_id BE || seg BE || block BE`.
 #[inline]
 pub fn fts_block_key(term: TermId, seg: SegmentId, block: u32) -> [u8; 12] {
@@ -335,43 +268,6 @@ pub fn column_key(seg: SegmentId, attr: AttrId, block: u32) -> [u8; 10] {
     let a = attr.to_be_bytes();
     let b = block.to_be_bytes();
     [s[0], s[1], s[2], s[3], a[0], a[1], b[0], b[1], b[2], b[3]]
-}
-
-#[inline]
-pub fn detached_key(attr: AttrId, col_gen: ColumnGen, seg: SegmentId, block: u32) -> [u8; 14] {
-    let a = attr.to_be_bytes();
-    let g = col_gen.to_be_bytes();
-    let s = seg.to_be_bytes();
-    let b = block.to_be_bytes();
-    [
-        a[0], a[1], g[0], g[1], g[2], g[3], s[0], s[1], s[2], s[3], b[0], b[1], b[2], b[3],
-    ]
-}
-
-#[inline]
-pub fn detached_meta_key(attr: AttrId) -> [u8; 3] {
-    let a = attr.to_be_bytes();
-    [DETACHED_META_TAG, a[0], a[1]]
-}
-
-#[inline]
-pub fn detached_overwritten_key(attr: AttrId, col_gen: ColumnGen, seg: SegmentId) -> [u8; 11] {
-    let a = attr.to_be_bytes();
-    let g = col_gen.to_be_bytes();
-    let s = seg.to_be_bytes();
-    [
-        DETACHED_OVERWRITTEN_TAG,
-        a[0],
-        a[1],
-        g[0],
-        g[1],
-        g[2],
-        g[3],
-        s[0],
-        s[1],
-        s[2],
-        s[3],
-    ]
 }
 
 // ---------------------------------------------------------------------------

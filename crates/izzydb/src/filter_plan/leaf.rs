@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use izzydb_core::filter::Filter;
-use izzydb_core::schema::{AttributeType, CollectionSchema, ColumnStorage, ScalarValue};
+use izzydb_core::schema::{AttributeType, CollectionSchema, ScalarValue};
 #[cfg(test)]
 use izzydb_storage::leaf_attrs::LeafAttrValue;
 use izzydb_storage::leaf_attrs::{
@@ -93,8 +93,7 @@ impl LeafAttrFilter {
 pub(crate) fn leaf_filter_eligible(schema: &CollectionSchema, filter: &Filter) -> bool {
     let eligible = |attr: &str| {
         schema.get_by_name(attr).is_some_and(|e| {
-            e.storage == ColumnStorage::Inline
-                && e.filterable
+            e.filterable
                 && LeafAttrSpec::is_supported(e.attr_type)
         })
     };

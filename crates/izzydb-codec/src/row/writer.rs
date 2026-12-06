@@ -2,7 +2,7 @@
 use izzydb_core::config::AttrId;
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{
-    AttributeValue, Attributes, CollectionSchema, ColumnStorage,
+    AttributeValue, Attributes, CollectionSchema,
 };
 use super::super::*;
 
@@ -59,10 +59,71 @@ impl<'a> ByteReader<'a> {
     }
 }
 
-/// Encode inline document attributes into compact v3 binary form (`cf_rows`) with an
-/// `AttrId`-sorted offset directory for O(log F) zero-copy field access.
+/// Append the `ROW_VAL_*` payload for `val` to `buf` and return its kind tag.
 ///
-/// Detached attributes in `attrs` are skipped (they live in `cf_detached`).
+/// Shared by [`encode_row`] and the `RowPatch` operand encoder so both formats stay
+/// byte-identical per value. `attr_name` is only evaluated to build the error message.
+pub(super) fn push_value_payload(
+    buf: &mut Vec<u8>,
+    val: &AttributeValue,
+    attr_name: impl FnOnce() -> String,
+) -> Result<u8> {
+    Ok(match val {
+        AttributeValue::Null => ROW_VAL_NULL,
+        AttributeValue::Bool(b) => {
+            buf.push(if *b { 1 } else { 0 });
+            ROW_VAL_BOOL
+        }
+        AttributeValue::Int(v) => {
+            buf.extend_from_slice(&v.to_le_bytes());
+            ROW_VAL_INT
+        }
+        AttributeValue::Uint(v) => {
+            buf.extend_from_slice(&v.to_le_bytes());
+            ROW_VAL_UINT
+        }
+        AttributeValue::Float(v) => {
+            if v.is_nan() {
+                return Err(TreeError::InvalidAttribute {
+                    name: attr_name(),
+                    reason: "NaN float attribute values are not allowed".into(),
+                });
+            }
+            buf.extend_from_slice(&v.to_le_bytes());
+            ROW_VAL_FLOAT
+        }
+        AttributeValue::String(s) => {
+            buf.extend_from_slice(s.as_bytes());
+            ROW_VAL_STRING
+        }
+        AttributeValue::StringArray(arr) => {
+            buf.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+            for s in arr {
+                let sb = s.as_bytes();
+                buf.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+                buf.extend_from_slice(sb);
+            }
+            ROW_VAL_STRING_ARRAY
+        }
+        AttributeValue::IntArray(arr) => {
+            buf.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+            for &v in arr {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            ROW_VAL_INT_ARRAY
+        }
+        AttributeValue::UintArray(arr) => {
+            buf.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+            for &v in arr {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            ROW_VAL_UINT_ARRAY
+        }
+    })
+}
+
+/// Encode document attributes into compact v3 binary form (`cf_rows`) with an
+/// `AttrId`-sorted offset directory for O(log F) zero-copy field access.
 pub fn encode_row(
     schema: &CollectionSchema,
     attrs: &Attributes,
@@ -76,9 +137,6 @@ pub fn encode_row(
                 name: name.clone(),
                 reason: "attribute is not declared in collection schema".into(),
             })?;
-        if entry.storage == ColumnStorage::Detached {
-            continue;
-        }
         items.push((entry.id, val));
     }
     items.sort_unstable_by_key(|&(id, _)| id);
@@ -93,61 +151,12 @@ pub fn encode_row(
 
     for (idx, (attr_id, val)) in items.into_iter().enumerate() {
         let offset = buf.len() as u32;
-        let kind = match val {
-            AttributeValue::Null => ROW_VAL_NULL,
-            AttributeValue::Bool(b) => {
-                buf.push(if *b { 1 } else { 0 });
-                ROW_VAL_BOOL
-            }
-            AttributeValue::Int(v) => {
-                buf.extend_from_slice(&v.to_le_bytes());
-                ROW_VAL_INT
-            }
-            AttributeValue::Uint(v) => {
-                buf.extend_from_slice(&v.to_le_bytes());
-                ROW_VAL_UINT
-            }
-            AttributeValue::Float(v) => {
-                if v.is_nan() {
-                    return Err(TreeError::InvalidAttribute {
-                        name: schema
-                            .get_by_id(attr_id)
-                            .map(|e| e.name.clone())
-                            .unwrap_or_default(),
-                        reason: "NaN float attribute values are not allowed".into(),
-                    });
-                }
-                buf.extend_from_slice(&v.to_le_bytes());
-                ROW_VAL_FLOAT
-            }
-            AttributeValue::String(s) => {
-                buf.extend_from_slice(s.as_bytes());
-                ROW_VAL_STRING
-            }
-            AttributeValue::StringArray(arr) => {
-                buf.extend_from_slice(&(arr.len() as u32).to_le_bytes());
-                for s in arr {
-                    let sb = s.as_bytes();
-                    buf.extend_from_slice(&(sb.len() as u32).to_le_bytes());
-                    buf.extend_from_slice(sb);
-                }
-                ROW_VAL_STRING_ARRAY
-            }
-            AttributeValue::IntArray(arr) => {
-                buf.extend_from_slice(&(arr.len() as u32).to_le_bytes());
-                for &v in arr {
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-                ROW_VAL_INT_ARRAY
-            }
-            AttributeValue::UintArray(arr) => {
-                buf.extend_from_slice(&(arr.len() as u32).to_le_bytes());
-                for &v in arr {
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-                ROW_VAL_UINT_ARRAY
-            }
-        };
+        let kind = push_value_payload(&mut buf, val, || {
+            schema
+                .get_by_id(attr_id)
+                .map(|e| e.name.clone())
+                .unwrap_or_default()
+        })?;
         let entry_off = ROW_HEADER_LEN + idx * ROW_DIR_ENTRY_LEN;
         buf[entry_off..entry_off + 2].copy_from_slice(&attr_id.to_le_bytes());
         buf[entry_off + 2] = kind;

@@ -17,18 +17,15 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use izzydb_core::config::{DocId, NodeId, SegmentId, TreeConfig};
+use izzydb_core::config::{NodeId, SegmentId, TreeConfig};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::metric::prepare_vector;
-use izzydb_core::schema::{AttributeValue, Attributes, CollectionConfig, CollectionSchema};
+use izzydb_core::schema::{CollectionConfig, CollectionSchema};
 use izzydb_storage::codec::Manifest;
 use izzydb_storage::node::{AnnMeta, PackedInternalNode};
 use izzydb_storage::{SegmentTableSnapshot, Storage, TxContext};
 
 use crate::attr_index::AttributeIndex;
-use crate::detached::{
-    self, DetachedIngestBuilder, DetachedJob, DetachedPublishStats,
-};
 use crate::fts_index::FtsIndex;
 use crate::planner::PlanContext;
 use crate::segments::SegmentStore;
@@ -83,8 +80,7 @@ impl Collection {
             .entries()
             .iter()
             .filter(|e| {
-                e.storage == izzydb_core::schema::ColumnStorage::Inline
-                    && e.filterable
+                e.filterable
                     && izzydb_storage::LeafAttrSpec::is_supported(e.attr_type)
             })
             .map(|e| izzydb_storage::LeafAttrSpec {
@@ -192,35 +188,6 @@ impl Collection {
         self.manifest = manifest;
         self.ann_meta = ann_meta;
         Ok(Some(open_seg))
-    }
-
-    /// Start building an atomic whole-column detached ingest job on `&self`.
-    pub fn detached_ingest(&self) -> DetachedIngestBuilder<'_> {
-        DetachedIngestBuilder::new(self)
-    }
-
-    /// Atomically publish a staged [`DetachedJob`] onto the collection, resolving concurrent
-    /// writes above the build watermark.
-    pub fn publish_detached(&mut self, job: DetachedJob) -> Result<DetachedPublishStats> {
-        detached::publish_detached_job(self, job)
-    }
-
-    /// Point write a single detached attribute value onto an existing live document in place
-    /// (without moving its `RowId`).
-    pub fn set_detached(
-        &mut self,
-        id: DocId,
-        attr: impl Into<String>,
-        value: AttributeValue,
-    ) -> Result<()> {
-        let mut attrs = Attributes::new();
-        attrs.insert(attr.into(), value);
-        detached::apply_point_detached_batch(self, &[(id, attrs)])
-    }
-
-    /// Point write detached attribute updates onto existing live documents atomically in place.
-    pub fn set_detached_batch(&mut self, updates: &[(DocId, Attributes)]) -> Result<()> {
-        detached::apply_point_detached_batch(self, updates)
     }
 
     pub fn verify_invariants(&self) -> Result<CollectionStats> {

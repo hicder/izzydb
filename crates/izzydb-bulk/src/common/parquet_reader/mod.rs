@@ -7,7 +7,7 @@ mod validate;
 
 pub use decode_value::*;
 pub use scan::*;
-pub use staging::*;
+use staging::*;
 use validate::*;
 
 use std::fs::File;
@@ -126,5 +126,4 @@ pub struct StagedData {
     /// import assigns cluster-ordered [`RowId`](izzydb_core::config::RowId)s.
     pub rows_by_row_id_path: Option<PathBuf>,
     pub live_rows: Vec<u32>,
-    pub has_detached_staging: bool,
 }

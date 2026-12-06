@@ -10,9 +10,6 @@ use izzydb_storage::codec::{
 };
 use izzydb_storage::node::decode_f32_slice;
 
-use crate::detached::{
-    self,
-};
 use crate::filter_plan::FilterPlanTrace;
 use crate::planner::{CostParams, ExecStats, FilterQuery};
 use crate::search::{VectorIndex, search_planned};
@@ -22,7 +19,7 @@ use crate::SearchOptions;
 use super::*;
 
 impl Collection {
-    /// Retrieve a document's stored vector and attributes (inline + detached) by `id`.
+    /// Retrieve a document's stored vector and attributes by `id`.
     pub fn get(&self, id: DocId) -> Result<Option<Document>> {
         let Some(row) = self.storage.get_id_map(id)? else {
             return Ok(None);
@@ -38,8 +35,7 @@ impl Collection {
         } else {
             None
         };
-        let mut attributes = decode_row_attributes(&self.schema, &row_bytes)?;
-        detached::read_detached_attrs_for_row(&self.storage, &self.schema, row, &mut attributes)?;
+        let attributes = decode_row_attributes(&self.schema, &row_bytes)?;
         Ok(Some(Document {
             id,
             embedding,
@@ -86,12 +82,6 @@ impl Collection {
             per_row_attrs.push(attributes);
             decoded_attrs.push((slot, doc_id, Attributes::new()));
         }
-        detached::read_detached_attrs_for_rows_sorted(
-            &self.storage,
-            &self.schema,
-            &sorted_rows,
-            &mut per_row_attrs,
-        )?;
 
         let mut embeddings: Vec<Option<Vec<f32>>> = vec![None; to_fetch.len()];
         if !vec_rows.is_empty() {

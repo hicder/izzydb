@@ -14,26 +14,23 @@ pub struct SchemaEntry {
     pub attr_type: AttributeType,
     pub filterable: bool,
     pub full_text_search: Option<FullTextSearchConfig>,
-    pub storage: ColumnStorage,
     pub column: bool,
 }
 
 impl SchemaEntry {
-    /// Returns `true` if this attribute is stored in `ColumnBlock`s (`cf_columns` for sealed
-    /// inline segments, or `cf_detached` for detached columns).
+    /// Returns `true` if this attribute is transposed into `ColumnBlock`s (`cf_columns`) when a
+    /// segment seals.
     #[inline]
     pub fn is_columnar(&self) -> bool {
-        self.storage == ColumnStorage::Detached
-            || (self.storage == ColumnStorage::Inline
-                && (self.filterable
-                    || self.column
-                    || matches!(
-                        self.attr_type,
-                        AttributeType::Bool
-                            | AttributeType::Int
-                            | AttributeType::Uint
-                            | AttributeType::Float
-                    )))
+        self.filterable
+            || self.column
+            || matches!(
+                self.attr_type,
+                AttributeType::Bool
+                    | AttributeType::Int
+                    | AttributeType::Uint
+                    | AttributeType::Float
+            )
     }
 }
 
@@ -81,7 +78,6 @@ impl CollectionSchema {
             attr_type: attr.attr_type,
             filterable: attr.filterable,
             full_text_search: attr.full_text_search.clone(),
-            storage: attr.storage,
             column: attr.column,
         });
         self.by_name.insert(attr.name.clone(), idx);
@@ -116,13 +112,6 @@ impl CollectionSchema {
                         field: "attribute_filterable",
                         expected: format!("{}:{}", existing.name, existing.filterable),
                         actual: format!("{}:{}", attr.name, attr.filterable),
-                    });
-                }
-                if existing.storage != attr.storage {
-                    return Err(TreeError::ConfigMismatch {
-                        field: "attribute_storage",
-                        expected: format!("{}:{:?}", existing.name, existing.storage),
-                        actual: format!("{}:{:?}", attr.name, attr.storage),
                     });
                 }
                 if existing.column != attr.column {
@@ -231,10 +220,10 @@ impl CollectionSchema {
         Ok(())
     }
 
-    /// Encode schema for persistence in `default[\x01schema]` (version 4).
+    /// Encode schema for persistence in `default[\x01schema]` (version 5).
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::new();
-        buf.push(4u8); // version
+        buf.push(5u8); // version
         buf.push(u8::from(self.has_vectors));
         buf.extend_from_slice(&self.next_attr_id.to_le_bytes());
         buf.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
@@ -242,7 +231,6 @@ impl CollectionSchema {
             buf.extend_from_slice(&entry.id.to_le_bytes());
             buf.push(entry.attr_type.as_u8());
             buf.push(u8::from(entry.filterable) | (u8::from(entry.column) << 1));
-            buf.push(entry.storage.as_u8());
             match &entry.full_text_search {
                 Some(fts) => {
                     buf.push(1);
@@ -257,7 +245,7 @@ impl CollectionSchema {
         buf
     }
 
-    /// Decode schema from `default[\x01schema]` (version 4).
+    /// Decode schema from `default[\x01schema]` (version 5).
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 8 {
             return Err(TreeError::CorruptedData(
@@ -265,7 +253,7 @@ impl CollectionSchema {
             ));
         }
         let version = bytes[0];
-        if version != 4 {
+        if version != 5 {
             return Err(TreeError::CorruptedData(format!(
                 "unsupported CollectionSchema version: {version}"
             )));
@@ -280,7 +268,7 @@ impl CollectionSchema {
         let mut by_id = HashMap::with_capacity(count);
 
         for idx in 0..count {
-            if off + 6 > bytes.len() {
+            if off + 5 > bytes.len() {
                 return Err(TreeError::CorruptedData(
                     "CollectionSchema entry header truncated".into(),
                 ));
@@ -295,9 +283,8 @@ impl CollectionSchema {
             }
             let filterable = (flag_byte & 1) != 0;
             let column = (flag_byte & 2) != 0;
-            let storage = ColumnStorage::from_u8(bytes[off + 4])?;
-            let has_fts = decode_bool_byte(bytes[off + 5], "schema has_fts")?;
-            off += 6;
+            let has_fts = decode_bool_byte(bytes[off + 4], "schema has_fts")?;
+            off += 5;
 
             let full_text_search = if has_fts {
                 let fts = FullTextSearchConfig::decode(bytes, &mut off)?;
@@ -336,7 +323,6 @@ impl CollectionSchema {
                 attr_type,
                 filterable,
                 full_text_search,
-                storage,
                 column,
             });
         }

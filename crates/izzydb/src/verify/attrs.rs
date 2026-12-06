@@ -7,7 +7,7 @@ use izzydb_core::config::{
 };
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::rowset::Liveness;
-use izzydb_core::schema::{AttributeType, CollectionSchema, ColumnStorage};
+use izzydb_core::schema::{AttributeType, CollectionSchema};
 use izzydb_storage::codec::{
     ATTR_COUNT_TAG,
     SEG_FLAG_HAS_COLUMNS, SegPosting, TAG_BOOL,
@@ -116,7 +116,7 @@ pub(super) fn verify_inline_attributes_and_columns(
     let col_attrs: Vec<(AttrId, izzydb_core::schema::AttributeType)> = schema
         .entries()
         .iter()
-        .filter(|e| e.storage == ColumnStorage::Inline && e.is_columnar())
+        .filter(|e| e.is_columnar())
         .map(|e| (e.id, e.attr_type))
         .collect();
     if !col_attrs.is_empty() {
@@ -198,8 +198,7 @@ pub(super) fn verify_bsi(
         .entries()
         .iter()
         .filter(|e| {
-            e.storage == ColumnStorage::Inline
-                && e.filterable
+            e.filterable
                 && matches!(
                     e.attr_type,
                     AttributeType::Int | AttributeType::Uint | AttributeType::Float
@@ -282,8 +281,7 @@ pub(super) fn verify_leaf_attrs(storage: &Storage, schema: &CollectionSchema) ->
         .entries()
         .iter()
         .filter(|e| {
-            e.storage == ColumnStorage::Inline
-                && e.filterable
+            e.filterable
                 && LeafAttrSpec::is_supported(e.attr_type)
         })
         .map(|e| LeafAttrSpec {

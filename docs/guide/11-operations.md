@@ -8,8 +8,8 @@ A collection is a RocksDB directory (`CURRENT`, `MANIFEST`, `.sst` files, `.log`
 
 - `Collection::open(path, config)` loads ANN internal nodes (`default[0x02]`), the `SegmentTable` snapshot, `zone_cache`, and `dropped_segments`.
 - RocksDB holds an exclusive `LOCK` per process. Dropping `Collection` closes it.
-- Reads (`search`, `query`, `query_bm25`, `hybrid_search`, `query_ordered`, `order_by`, `facet`, `get`, `resolve_filter_doc_ids`, `detached_ingest().build()`) take `&self` and run concurrently.
-- Writes (`upsert*`, `patch*`, `delete*`, `set_detached*`, `publish_detached`, `seal`, `compact`, `vacuum_ann`, `maintenance`, `compact_fts_stats`) take `&mut self`.
+- Reads (`search`, `query`, `query_bm25`, `hybrid_search`, `query_ordered`, `order_by`, `facet`, `get`, `resolve_filter_doc_ids`, `column_ingest().build()`) take `&self` and run concurrently.
+- Writes (`upsert*`, `patch*`, `delete*`, `set_columns*`, `publish_columns`, `seal`, `compact`, `vacuum_ann`, `maintenance`, `compact_fts_stats`) take `&mut self`.
 
 ---
 
@@ -20,7 +20,7 @@ IzzyDB v3 writes documents into an active append-only **segment** (`SegmentConfi
 - **Sealing (`col.seal()`):** Seals the current open segment early, freezing its postings and building per-segment columnar blocks (`cf_columns`) for inline attributes (unless `segment.defer_column_build = true`).
 - **ANN vacuum (`col.vacuum_ann(VacuumBudget)`):** Incrementally sweeps `cf_leaf_entries` from `ann_meta.vacuum_cursor`, dropping tombstoned entries, rewriting compaction-forwarded `RowId`s, and advancing `vacuum_epoch` once a full pass finishes so `Forwarding` segments can retire cleanly.
 - **Compaction (`col.compact(CompactionOptions)`):** Merges sealed segments whose tombstone ratio exceeds `0.30` or live rows fall below `25%` of `seal_rows`, forwarding surviving `RowId`s in dense rank order and retiring obsolete segments once `vacuum_epoch` advances. RocksDB compaction filters then reclaim all dead segment/generation keys asynchronously during SST compaction.
-- **Combined housekeeping (`col.maintenance(MaintenanceOptions)`):** Runs deferred `cf_columns` builds, triggers `vacuum_ann` when `stale_rows / (num_vectors + stale_rows) > vacuum_stale_ratio` (default `0.2`), compacts eligible segments, tightens FTS bounds (`compact_fts_stats`), and rebuilds fragmented detached columns.
+- **Combined housekeeping (`col.maintenance(MaintenanceOptions)`):** Runs deferred `cf_columns` builds, triggers `vacuum_ann` when `stale_rows / (num_vectors + stale_rows) > vacuum_stale_ratio` (default `0.2`), compacts eligible segments, tightens FTS bounds (`compact_fts_stats`).
 
 ```rust
 use izzydb::{MaintenanceOptions, VacuumBudget};
@@ -28,8 +28,8 @@ use izzydb::{MaintenanceOptions, VacuumBudget};
 // Periodic maintenance (e.g., from a background worker taking write lock briefly)
 let stats = col.maintenance(MaintenanceOptions::default())?;
 println!(
-    "vacuum={:?}, compacted_segments={}, rebuilt_detached={}",
-    stats.vacuum, stats.compaction.segments_retired, stats.detached_rebuilt
+    "vacuum={:?}, compacted_segments={}, columns_built={}",
+    stats.vacuum, stats.compaction.segments_retired, stats.columns_built
 );
 
 // Or run steps explicitly:
@@ -54,7 +54,7 @@ col.vacuum_ann(VacuumBudget::leaves(128))?;
 
 ## Durability
 
-Single-call mutations (`upsert`, `patch`, `patch_batch`, `delete`, `delete_batch`, `set_detached*`, `publish_detached`, `seal`) commit via one atomic RocksDB `WriteBatch` through RocksDB's WAL (no per-write `fsync` by default). `update_by_filter` and `delete_by_filter` apply changes in bounded `512`-doc atomic chunks. `compact` uses two-phase crash-safe `Building -> Sealed -> Forwarding -> Retired` state transitions so interrupted compactions recover cleanly on re-open.
+Single-call mutations (`upsert`, `patch`, `patch_batch`, `delete`, `delete_batch`, `set_columns*`, `publish_columns`, `seal`) commit via one atomic RocksDB `WriteBatch` through RocksDB's WAL (no per-write `fsync` by default). `update_by_filter` and `delete_by_filter` apply changes in bounded `512`-doc atomic chunks. `compact` uses two-phase crash-safe `Building -> Sealed -> Forwarding -> Retired` state transitions so interrupted compactions recover cleanly on re-open.
 
 ---
 
@@ -97,7 +97,7 @@ let stats = col.verify_invariants()?;
 println!("{} docs across {} segments", stats.num_docs, stats.num_segments);
 ```
 
-`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_row_doc_ids` bijection, ANN leaf parity (or emptiness for vectorless collections), inline/detached inverted postings & counts & zone maps, `cf_columns` / `cf_detached`, and FTS parity. Intended for tests, post-import validation, or offline audits.
+`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_row_doc_ids` bijection, ANN leaf parity (or emptiness for vectorless collections), inverted postings & counts & zone maps, `cf_columns`, and FTS parity. Intended for tests, post-import validation, or offline audits.
 
 ---
 
@@ -113,7 +113,7 @@ cargo run --release -p izzydb-bench --bin rank_bench
 cargo run --release -p izzydb-bench --bin facet_bench
 cargo run --release -p izzydb-bench --bin bulk_import_bench
 cargo run --release -p izzydb-bench --bin churn_bench
-cargo run --release -p izzydb-bench --bin detached_bench
+cargo run --release -p izzydb-bench --bin column_ingest_bench
 ```
 
 `fts_ranked_bench` measures full-text matches on popular and rare terms, returning the top 250 by an integer attribute (`comment_count DESC`) over 10M vectorless documents. The first run generates `target/bench-data/fts_ranked_10000000.parquet`; later runs reuse it and load it with `bulk_import`. Each case is checked against a brute-force scan of the Parquet file. `--db-dir <path>` also keeps the imported collection between runs, `--rows <n>` changes the dataset size (one Parquet file per size), `--runs <n>` sets the number of timed queries per case, and `--case <label>` runs a single case (for example `--case popular`). To profile only the timed search loops, run it under `perf record -D -1 --control fifo:<ctl>,<ack>` with `PERF_CTL_FIFO=<ctl>` and `PERF_ACK_FIFO=<ack>` set, as with `fts_bench`.
@@ -133,7 +133,7 @@ All fallible calls return `izzydb::Result<T>` (`Result<T, TreeError>`):
 | `DimensionMismatch` / `NonFiniteVector` | Embedding or query length mismatch, or `NaN` / `Inf` values |
 | `InvalidAttribute` | Undeclared attribute name, wrong `AttributeValue` variant, or `NaN` float |
 | `InvalidFilter` / `InvalidQuery` | Invalid `Filter`, `RankBy`, `OrderBySpec`, or `FacetSpec` |
-| `DocumentNotFound` | `patch` / `patch_batch` / `set_detached` on a missing `DocId` |
+| `DocumentNotFound` | `patch` / `patch_batch` / `set_columns` on a missing `DocId` |
 | `Storage` / `CorruptedData` / `InvariantViolation` | RocksDB I/O failure, incomplete bulk import marker, or storage corruption |
 
 ---
@@ -146,5 +146,5 @@ All fallible calls return `izzydb::Result<T>` (`Result<T, TreeError>`):
 | `io-uring` | `izzydb`, `izzydb-storage`, `izzydb-bulk`, `izzydb-bench` | Enables `rocksdb/io-uring` for async Linux I/O (opt-in; requires `liburing` development headers on Linux). |
 
 - **Can I create a collection without vector embeddings?** Yes: use `CollectionConfig::without_vectors()` and pass `None` as the embedding to `upsert`.
-- **How do I update an attribute across millions of docs without rewriting documents or vectors?** Declare it as a [Detached Column](12-detached-columns.md) (`.with_detached_attribute(...)`) and load updates with `detached_ingest().build()` + `publish_detached()`.
+- **How do I update an attribute across millions of docs without rewriting documents or vectors?** Load it with [`column_ingest().build()` + `publish_columns()`](12-column-ingest.md) (or `set_columns` for a few documents); rows, vectors, and FTS data are not rewritten.
 - **Do I need to flush after writing?** No; committed `WriteBatch`es are visible to the next read immediately.

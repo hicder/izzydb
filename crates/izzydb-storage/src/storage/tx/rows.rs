@@ -39,9 +39,10 @@ impl <'a> TxContext<'a> {
 
     pub fn get_row_bytes(&self, row: RowId) -> Result<Option<Vec<u8>>> {
         if let Some(opt) = self.dirty_rows.get(&row) {
-            return Ok(opt.clone());
+            return self.apply_row_patch_overlay(row, opt.clone());
         }
-        self.storage.get_row_bytes(row)
+        let base = self.storage.get_row_bytes(row)?;
+        self.apply_row_patch_overlay(row, base)
     }
 
     pub fn put_row_bytes(&mut self, row: RowId, bytes: Vec<u8>) {

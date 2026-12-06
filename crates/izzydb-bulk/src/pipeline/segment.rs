@@ -9,13 +9,12 @@ use roaring::RoaringBitmap;
 use izzydb::bsi_codec::{BSI_CHUNK_ROWS, BsiChunkBuilder, bsi_key, ordered_value};
 use izzydb::codec::{
     RowView, SEG_FLAG_HAS_COLUMNS, SEG_FLAG_HAS_VECTORS, SegPosting, SegmentMeta, SegmentState,
-    TAG_BOOL, TAG_PRESENT, ZoneEntry, column_key, decode_row_entries, detached_count_suffix,
-    detached_key, detached_posting_key, doc_id_block_key, encode_doc_id_block,
-    extract_index_keys_for_attr, extract_index_keys_from_entries, make_posting_key,
+    TAG_BOOL, TAG_PRESENT, ZoneEntry, column_key, decode_row_entries, doc_id_block_key, encode_doc_id_block,
+    extract_index_keys_from_entries, make_posting_key,
     rabitq_chunk_key, row_key, vector_chunk_key,
 };
 use izzydb::config::{
-    AttrId, ColumnGen, DocId, LocalId, RABITQ_CHUNK_SIZE, ROW_BLOCK_SIZE, RowBlock, RowId,
+    AttrId, DocId, LocalId, RABITQ_CHUNK_SIZE, ROW_BLOCK_SIZE, RowBlock, RowId,
     SegmentConfig, SegmentId, VECTOR_CHUNK_SIZE,
 };
 use izzydb::error::Result;
@@ -23,18 +22,17 @@ use izzydb::fts::{AttrFtsStats, DocLenBlock, FtsAnalyzer, ReusableBuffer, TermRe
 use izzydb::node::decode_f32_into;
 use izzydb::rabitq::{EncodeScratch, RabitqQuantizer};
 use izzydb::schema::{
-    AttributeType, AttributeValue, CollectionSchema, ColumnStorage, FullTextSearchConfig,
-    SchemaEntry,
+    AttributeType, AttributeValue, CollectionSchema, FullTextSearchConfig,
 };
 use izzydb::storage::{
-    CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_DETACHED, CF_DETACHED_POSTINGS, CF_FTS_POSITIONS,
+    CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_FTS_POSITIONS,
     CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS,
     CF_VECTOR_CHUNKS, cf_options_for, default_sst_block_cache, doc_key,
 };
 use izzydb_storage::{RabitqChunkBuilder, VectorChunkBuilder};
 use izzydb_storage::column::ColumnBlockBuilder;
 
-use crate::common::parquet_reader::{MappedFile, StagedData, decode_staged_doc, read_doc_id_at};
+use crate::common::parquet_reader::{MappedFile, StagedData, read_doc_id_at};
 use crate::common::sorter::{ExternalSorter, KvItem};
 use crate::common::sst::{SstFileInfo, SstSink};
 
@@ -53,7 +51,6 @@ pub fn emit_segment_range_ssts(
     has_vectors: bool,
     dim: usize,
     rabitq_ctx: Option<(&RabitqQuantizer, &[f32])>,
-    detached_gens: &HashMap<AttrId, ColumnGen>,
     existing_fts_terms: &HashMap<(AttrId, String), TermRecord>,
     fts_next_term_id_init: u32,
     emit_id_map_sst: bool,
@@ -79,19 +76,14 @@ pub fn emit_segment_range_ssts(
     let has_attr_index = schema
         .entries()
         .iter()
-        .any(|e| e.storage == ColumnStorage::Inline && e.filterable);
-    let has_detached_filter = schema
-        .entries()
-        .iter()
-        .any(|e| e.storage == ColumnStorage::Detached && e.filterable);
+        .any(|e| e.filterable);
     let has_fts = schema.has_fts();
     let bsi_specs: Vec<(AttrId, AttributeType)> = if bit_sliced_index {
         schema
             .entries()
             .iter()
             .filter(|e| {
-                e.storage == ColumnStorage::Inline
-                    && e.filterable
+                e.filterable
                     && matches!(
                         e.attr_type,
                         AttributeType::Int | AttributeType::Uint | AttributeType::Float
@@ -109,23 +101,14 @@ pub fn emit_segment_range_ssts(
         schema
             .entries()
             .iter()
-            .filter(|e| e.storage == ColumnStorage::Inline && e.is_columnar())
+            .filter(|e| e.is_columnar())
             .map(|e| (e.id, e.attr_type))
             .collect()
     };
     col_attrs.sort_unstable_by_key(|&(id, _)| id);
 
-    let mut detached_entries: Vec<SchemaEntry> = schema
-        .entries()
-        .iter()
-        .filter(|e| e.storage == ColumnStorage::Detached)
-        .cloned()
-        .collect();
-    detached_entries.sort_unstable_by_key(|e| e.id);
-
     let mut fts_attrs: Vec<(AttrId, &FullTextSearchConfig)> = schema
         .fts_entries()
-        .filter(|e| e.storage == ColumnStorage::Inline)
         .map(|e| (e.id, e.full_text_search.as_ref().unwrap()))
         .collect();
     fts_attrs.sort_unstable_by_key(|&(id, _)| id);
@@ -148,12 +131,6 @@ pub fn emit_segment_range_ssts(
     if emit_id_map_sst {
         active_sorters += 1;
     }
-    if staged.has_detached_staging && !detached_entries.is_empty() {
-        active_sorters += 1;
-        if has_detached_filter {
-            active_sorters += 2;
-        }
-    }
     if has_fts {
         active_sorters += 1;
     }
@@ -175,37 +152,6 @@ pub fn emit_segment_range_ssts(
         Some(ExternalSorter::<CountDeltaItem>::new(
             "attr_counts",
             stage_dir.join("runs_attr_counts"),
-            per_sorter_budget,
-            seg_ranges.len(),
-        )?)
-    } else {
-        None
-    };
-
-    let det_blocks_sorter = if staged.has_detached_staging && !detached_entries.is_empty() {
-        Some(ExternalSorter::<KvItem>::new(
-            "det_blocks",
-            stage_dir.join("runs_det_blocks"),
-            per_sorter_budget,
-            seg_ranges.len(),
-        )?)
-    } else {
-        None
-    };
-    let det_postings_sorter = if staged.has_detached_staging && has_detached_filter {
-        Some(ExternalSorter::<KvItem>::new(
-            "det_postings",
-            stage_dir.join("runs_det_postings"),
-            per_sorter_budget,
-            seg_ranges.len(),
-        )?)
-    } else {
-        None
-    };
-    let det_counts_sorter = if staged.has_detached_staging && has_detached_filter {
-        Some(ExternalSorter::<CountDeltaItem>::new(
-            "det_counts",
-            stage_dir.join("runs_det_counts"),
             per_sorter_budget,
             seg_ranges.len(),
         )?)
@@ -314,20 +260,12 @@ pub fn emit_segment_range_ssts(
 
                 let mut attr_p_shard = attr_postings_sorter.as_ref().map(|s| s.shard());
                 let mut attr_c_shard = attr_counts_sorter.as_ref().map(|s| s.shard());
-                let mut det_b_shard = det_blocks_sorter.as_ref().map(|s| s.shard());
-                let mut det_p_shard = det_postings_sorter.as_ref().map(|s| s.shard());
-                let mut det_c_shard = det_counts_sorter.as_ref().map(|s| s.shard());
                 let mut fts_shard = fts_sorter.as_ref().map(|s| s.shard());
 
                 let col_attr_slot: HashMap<AttrId, usize> = col_attrs
                     .iter()
                     .enumerate()
                     .map(|(i, &(id, _))| (id, i))
-                    .collect();
-                let det_attr_slot: HashMap<AttrId, usize> = detached_entries
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| (e.id, i))
                     .collect();
                 let fts_attr_slot: HashMap<AttrId, usize> = fts_attrs
                     .iter()
@@ -356,8 +294,6 @@ pub fn emit_segment_range_ssts(
                     let seg_rows = ord_end - ord_start;
 
                     let mut seg_inline_postings: BTreeMap<Vec<u8>, RoaringBitmap> = BTreeMap::new();
-                    let mut seg_det_postings: Vec<BTreeMap<Vec<u8>, RoaringBitmap>> =
-                        vec![BTreeMap::new(); detached_entries.len()];
                     let mut seg_zones: HashMap<(AttrId, u8), ZoneEntry> = HashMap::new();
 
                     let mut seg_col_blocks: Vec<Vec<(u32, Vec<u8>)>> =
@@ -368,10 +304,6 @@ pub fn emit_segment_range_ssts(
                     let mut col_builders: Vec<ColumnBlockBuilder> = col_attrs
                         .iter()
                         .map(|&(_, ty)| ColumnBlockBuilder::new(ty))
-                        .collect();
-                    let mut det_builders: Vec<ColumnBlockBuilder> = detached_entries
-                        .iter()
-                        .map(|e| ColumnBlockBuilder::new(e.attr_type))
                         .collect();
                     let mut dl_arrs: Vec<[u32; ROW_BLOCK_SIZE]> =
                         vec![[0u32; ROW_BLOCK_SIZE]; fts_attrs.len()];
@@ -394,11 +326,9 @@ pub fn emit_segment_range_ssts(
                          row_cnt: usize,
                          doc_id_blk: &mut [DocId; ROW_BLOCK_SIZE],
                          col_builders: &mut Vec<ColumnBlockBuilder>,
-                         det_builders: &mut Vec<ColumnBlockBuilder>,
                          dl_arrs: &mut Vec<[u32; ROW_BLOCK_SIZE]>,
                          seg_col_blocks: &mut [Vec<(u32, Vec<u8>)>],
                          doc_ids_sink: &mut SstSink<'_>,
-                         det_b_shard: Option<&mut crate::common::sorter::SorterShard<KvItem>>,
                          doc_len_blocks: &mut Vec<(AttrId, RowBlock, Vec<u8>)>|
                          -> Result<()> {
                             if blk == u32::MAX {
@@ -417,23 +347,6 @@ pub fn emit_segment_range_ssts(
                                 );
                                 if b.present_count() > 0 {
                                     seg_col_blocks[idx].push((blk, b.encode()));
-                                }
-                            }
-
-                            if let Some(ds) = det_b_shard {
-                                for (idx, entry) in detached_entries.iter().enumerate() {
-                                    let b = std::mem::replace(
-                                        &mut det_builders[idx],
-                                        ColumnBlockBuilder::new(entry.attr_type),
-                                    );
-                                    if b.present_count() > 0 {
-                                        let col_gen =
-                                            detached_gens.get(&entry.id).copied().unwrap_or(0);
-                                        ds.push(KvItem {
-                                            key: detached_key(entry.id, col_gen, seg, blk).to_vec(),
-                                            val: b.encode(),
-                                        })?;
-                                    }
                                 }
                             }
 
@@ -461,11 +374,9 @@ pub fn emit_segment_range_ssts(
                                 blk_row_count,
                                 &mut doc_id_blk,
                                 &mut col_builders,
-                                &mut det_builders,
                                 &mut dl_arrs,
                                 &mut seg_col_blocks,
                                 &mut doc_ids_sink,
-                                det_b_shard.as_mut(),
                                 &mut accum.doc_len_blocks,
                             )?;
                             cur_blk = blk;
@@ -488,8 +399,7 @@ pub fn emit_segment_range_ssts(
                         }
 
                         let staged_bytes = read_doc_bytes(docs_idx_mmap, docs_shards, staged_row);
-                        let (inline_bytes, det_pairs) =
-                            decode_staged_doc(staged_bytes, staged.has_detached_staging)?;
+                        let inline_bytes = staged_bytes;
                         rows_sink.put(&row_key(row_id), inline_bytes)?;
 
                         if let Some(ref mut sink) = vec_chunks_sink {
@@ -613,29 +523,6 @@ pub fn emit_segment_range_ssts(
                             }
                         }
 
-                        for (aid, val) in det_pairs {
-                            let Some(&di) = det_attr_slot.get(&aid) else {
-                                continue;
-                            };
-                            det_builders[di].set_attr_value(slot, &val)?;
-                            let entry = &detached_entries[di];
-                            if entry.filterable {
-                                for ak in extract_index_keys_for_attr(entry.id, &val)? {
-                                    let tag = ak[2];
-                                    if ak.len() > 3
-                                        && tag != TAG_PRESENT
-                                        && tag != TAG_BOOL
-                                        && entry.attr_type.is_ordered()
-                                    {
-                                        let z = seg_zones
-                                            .entry((entry.id, tag))
-                                            .or_insert_with(|| ZoneEntry::singleton(&ak[3..]));
-                                        z.widen(&ak[3..]);
-                                    }
-                                    seg_det_postings[di].entry(ak).or_default().insert(local);
-                                }
-                            }
-                        }
                     }
 
                     if let Some(ref mut sink) = vec_chunks_sink
@@ -654,11 +541,9 @@ pub fn emit_segment_range_ssts(
                         blk_row_count,
                         &mut doc_id_blk,
                         &mut col_builders,
-                        &mut det_builders,
                         &mut dl_arrs,
                         &mut seg_col_blocks,
                         &mut doc_ids_sink,
-                        det_b_shard.as_mut(),
                         &mut accum.doc_len_blocks,
                     )?;
 
@@ -691,30 +576,6 @@ pub fn emit_segment_range_ssts(
                         }
                     }
 
-                    if let (Some(dps), Some(dcs)) = (det_p_shard.as_mut(), det_c_shard.as_mut()) {
-                        for (di, pmap) in seg_det_postings.into_iter().enumerate() {
-                            let entry = &detached_entries[di];
-                            let col_gen = detached_gens.get(&entry.id).copied().unwrap_or(0);
-                            for (ak, bm) in pmap {
-                                let cnt = bm.len();
-                                dps.push(KvItem {
-                                    key: detached_posting_key(
-                                        entry.id,
-                                        col_gen,
-                                        ak[2],
-                                        &ak[3..],
-                                        seg,
-                                    ),
-                                    val: SegPosting::from_bitmap(bm).encode()?,
-                                })?;
-                                dcs.push(CountDeltaItem {
-                                    key: detached_count_suffix(col_gen, &ak),
-                                    count: cnt,
-                                })?;
-                            }
-                        }
-                    }
-
                     for ((aid, tag), z) in seg_zones {
                         accum.zones.push((seg, aid, tag, z));
                     }
@@ -739,15 +600,6 @@ pub fn emit_segment_range_ssts(
                     s.finish()?;
                 }
                 if let Some(s) = attr_c_shard {
-                    s.finish()?;
-                }
-                if let Some(s) = det_b_shard {
-                    s.finish()?;
-                }
-                if let Some(s) = det_p_shard {
-                    s.finish()?;
-                }
-                if let Some(s) = det_c_shard {
                     s.finish()?;
                 }
                 if let Some(s) = fts_shard {
@@ -843,24 +695,6 @@ pub fn emit_segment_range_ssts(
         }
     }
     let attr_count_deltas = if let Some(sorter) = attr_counts_sorter {
-        collect_summed_counts(sorter)?
-    } else {
-        Vec::new()
-    };
-
-    if let Some(sorter) = det_blocks_sorter {
-        let files = emit_sorted_kv_sst(bundle_dir, CF_DETACHED, target_sst_bytes, sorter)?;
-        if !files.is_empty() {
-            cf_files.insert(CF_DETACHED.to_owned(), files);
-        }
-    }
-    if let Some(sorter) = det_postings_sorter {
-        let files = emit_sorted_kv_sst(bundle_dir, CF_DETACHED_POSTINGS, target_sst_bytes, sorter)?;
-        if !files.is_empty() {
-            cf_files.insert(CF_DETACHED_POSTINGS.to_owned(), files);
-        }
-    }
-    let detached_count_deltas = if let Some(sorter) = det_counts_sorter {
         collect_summed_counts(sorter)?
     } else {
         Vec::new()
@@ -999,7 +833,6 @@ pub fn emit_segment_range_ssts(
         zones,
         doc_len_blocks,
         attr_count_deltas,
-        detached_count_deltas,
         fts_attr_stats: merged_fts_stats,
         new_fts_terms,
         updated_fts_terms,

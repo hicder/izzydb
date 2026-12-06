@@ -12,12 +12,9 @@ pub const TAG_STRING: u8 = 0x05;
 pub const INTERNAL_NODE_TAG: u8 = 0x02;
 pub const FTS_DOC_LEN_TAG: u8 = 0x05;
 pub const ATTR_COUNT_TAG: u8 = 0x06;
-pub const DETACHED_COUNT_TAG: u8 = 0x07;
 pub const SEG_DELETES_TAG: u8 = 0x10;
 pub const SEG_META_TAG: u8 = 0x11;
 pub const ZONE_TAG: u8 = 0x12;
-pub const DETACHED_META_TAG: u8 = 0x13;
-pub const DETACHED_OVERWRITTEN_TAG: u8 = 0x14;
 
 pub(super) const ROW_FORMAT_V3: u8 = 0x03;
 pub(super) const ROW_FLAG_HAS_VECTOR: u8 = 0x01;
@@ -41,7 +38,6 @@ pub const SEG_POSTING_SPARSE_MAX: usize = 32;
 pub const DOC_ID_BLOCK_BYTES: usize = ROW_BLOCK_SIZE * 8;
 pub const MANIFEST_BYTES: usize = 32;
 pub const SEGMENT_META_BYTES: usize = 44;
-pub const DETACHED_META_BYTES: usize = 24;
 
 pub const SEG_FLAG_HAS_COLUMNS: u8 = 0x01;
 pub const SEG_FLAG_HAS_VECTORS: u8 = 0x02;

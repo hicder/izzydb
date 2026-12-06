@@ -18,14 +18,14 @@ use tempfile::TempDir;
 use izzydb::metric::{l2_squared, prepare_vector};
 use izzydb::{
     AttributeType, AttributeValue, Attributes, Collection, CollectionConfig,
-    DetachedDuplicatePolicy, DetachedWriteMode, DistanceMetric, DocId, DocumentPatch, FacetRange,
+    ColumnDuplicatePolicy, ColumnWriteMode, DistanceMetric, DocId, DocumentPatch, FacetRange,
     FacetSpec, Filter, FullTextSearchConfig, Language, OrderBySpec, RankBy, SearchOptions,
     TokenQuery, Tokenizer, TreeConfig, TreeError,
 };
 use izzydb_bulk::{
     BulkAppendHookStage, BulkImportConfig, DuplicatePolicy, SstBundle, build_ssts, bulk_append,
     bulk_append_with_hook, bulk_import, ingest_ssts, ingest_ssts_with_hook,
-    scan_detached_from_parquet,
+    scan_columns_from_parquet,
 };
 
 fn small_tree_cfg(dim: usize, metric: DistanceMetric) -> TreeConfig {
@@ -1266,14 +1266,14 @@ fn test_vectorless_bulk_import_and_append() {
 }
 
 #[test]
-fn test_detached_columns_parquet_import() {
+fn test_columns_parquet_import() {
     let dir = TempDir::new().unwrap();
     let cfg = CollectionConfig::without_vectors()
         .with_attribute("title", AttributeType::String, true)
-        .with_detached_attribute("popularity", AttributeType::Int, true)
-        .with_detached_attribute("badge", AttributeType::String, true);
+        .with_attribute("popularity", AttributeType::Int, true)
+        .with_attribute("badge", AttributeType::String, true);
 
-    let target = dir.path().join("det_db");
+    let target = dir.path().join("cols_db");
     let mut col = Collection::open(&target, cfg.clone()).unwrap();
     for id in 1..=5u64 {
         let mut attrs = Attributes::new();
@@ -1306,22 +1306,22 @@ fn test_detached_columns_parquet_import() {
         ],
     )
     .unwrap();
-    let pq = dir.path().join("det_cols.parquet");
+    let pq = dir.path().join("cols.parquet");
     let mut w = ArrowWriter::try_new(File::create(&pq).unwrap(), pq_schema, None).unwrap();
     w.write(&batch).unwrap();
     w.close().unwrap();
 
     let cols = vec!["popularity".to_owned(), "badge".to_owned()];
-    let rows = scan_detached_from_parquet(&[pq], col.schema(), "id", &cols, None).unwrap();
+    let rows = scan_columns_from_parquet(&[pq], col.schema(), "id", &cols, None).unwrap();
     let job = col
-        .detached_ingest()
+        .column_ingest()
         .columns(cols)
-        .mode(DetachedWriteMode::Replace)
-        .duplicate_policy(DetachedDuplicatePolicy::LastWins)
+        .mode(ColumnWriteMode::Replace)
+        .duplicate_policy(ColumnDuplicatePolicy::LastWins)
         .from_iter(rows)
         .build()
         .unwrap();
-    col.publish_detached(job).unwrap();
+    col.publish_columns(job).unwrap();
 
     assert_eq!(
         col.resolve_filter_doc_ids(&Filter::Gte("popularity".into(), 100i64.into()))

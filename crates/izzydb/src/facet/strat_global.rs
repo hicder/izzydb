@@ -1,7 +1,6 @@
 //! Strategy 1: global live counts (`default[0x06]`).
 
 use izzydb_core::error::Result;
-use izzydb_core::schema::ColumnStorage;
 use izzydb_storage::codec::encode_present_attr_key;
 
 use super::*;
@@ -11,15 +10,6 @@ impl AttrAccs {
 
     pub(super) fn load_global_counts(&mut self, env: &PlanContext<'_>) -> Result<()> {
         for acc in &mut self.accs {
-            let is_detached = env
-                .schema
-                .get_by_id(acc.attr_id)
-                .is_some_and(|e| e.storage == ColumnStorage::Detached);
-            let col_gen = if is_detached {
-                env.detached_gen(acc.attr_id)
-            } else {
-                0
-            };
             if acc.need_values {
                 let sel = acc.sel.clone();
                 let values = &mut acc.values;
@@ -32,26 +22,12 @@ impl AttrAccs {
                     }
                     Ok(true)
                 };
-                if is_detached {
-                    env.storage.visit_detached_counts(
-                        acc.attr_id,
-                        col_gen,
-                        acc.type_tag,
-                        sel.start(),
-                        cb,
-                    )?;
-                } else {
-                    env.storage
-                        .visit_attr_counts(acc.attr_id, acc.type_tag, sel.start(), cb)?;
-                }
+                env.storage
+                    .visit_attr_counts(acc.attr_id, acc.type_tag, sel.start(), cb)?;
             }
             if acc.need_present {
                 let key = encode_present_attr_key(acc.attr_id);
-                acc.present = if is_detached {
-                    env.storage.get_detached_count(col_gen, &key)?
-                } else {
-                    env.storage.get_attr_count(&key)?
-                };
+                acc.present = env.storage.get_attr_count(&key)?;
             }
         }
         Ok(())

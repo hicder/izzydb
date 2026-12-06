@@ -15,7 +15,7 @@ pub mod collection;
 /// Segment store, row allocation, sealing, and `RowId -> DocId` resolution.
 pub mod segments;
 
-/// Batched `RowId`-sorted attribute readers (row store, columns, detached columns).
+/// Batched `RowId`-sorted attribute readers (row store and columns).
 pub(crate) mod attr_reader;
 /// Per-segment inverted attribute index.
 pub mod attr_index;
@@ -25,8 +25,8 @@ pub(crate) mod bsi;
 pub(crate) mod columns;
 /// Segment compaction, forwarding remap, and orphan retirement.
 pub mod compaction;
-/// Detached columns (`cf_detached`, whole-column ingest/publish, point overwrites).
-pub mod detached;
+/// Bulk column ingest (`column_ingest`/`publish_columns`) and in-place `set_columns`.
+pub mod column_ingest;
 /// Exact faceting engine over `RowSet` populations and global counts.
 pub mod facet;
 /// Row-source execution: postings, bit-sliced index, and residual evaluation.
@@ -57,9 +57,9 @@ pub use collection::{
     Collection, Document, DocumentPatch, HybridSearchOptions, HybridSearchResult, SearchResult,
 };
 pub use compaction::{CompactionHookStage, CompactionOptions, CompactionPolicy, CompactionStats};
-pub use detached::{
-    DetachedBuildStats, DetachedDuplicatePolicy, DetachedIngestBuilder, DetachedJob,
-    DetachedPublishStats, DetachedWriteMode,
+pub use column_ingest::{
+    ColumnBuildStats, ColumnDuplicatePolicy, ColumnIngestBuilder, ColumnIngestJob,
+    ColumnPublishStats, ColumnWriteMode,
 };
 #[doc(hidden)]
 pub use columns::set_force_column_row_fallback;
@@ -67,7 +67,7 @@ pub use filter_plan::{FilterPlanTrace, FilteredSearchRegime};
 pub use planner::{ExecStats, NodeRows, QueryOutput, QueryPlanReport, QueryRequest, QueryTrace};
 pub use fts_index::{FtsIndex, LivenessMaskProvider};
 pub use config::{
-    AttrId, ColumnGen, DEFAULT_SEAL_ROWS, DistanceMetric, DocId, LocalId, MAX_SEGMENT_ROWS,
+    AttrId, DEFAULT_SEAL_ROWS, DistanceMetric, DocId, LocalId, MAX_SEGMENT_ROWS,
     NodeId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentConfig, SegmentId, SkipChunk, TermId,
     TreeConfig,
 };
@@ -90,7 +90,7 @@ pub use rank::{
 pub use rowset::{Liveness, RowSet};
 pub use schema::{
     AttributeConfig, AttributeType, AttributeValue, Attributes, CollectionConfig, CollectionSchema,
-    ColumnStorage, FullTextSearchConfig, Language, ScalarValue, Tokenizer,
+    FullTextSearchConfig, Language, ScalarValue, Tokenizer,
 };
 pub use search::SearchOptions;
 pub use tree::{

@@ -32,7 +32,7 @@ pub const NODE_SUMMARY_VERSION: u8 = 1;
 
 /// Fixed-width scalar attribute types colocated with a leaf.
 ///
-/// Strings, arrays, and detached columns stay in their existing storage; this type only
+/// Strings and arrays stay in their existing storage; this type only
 /// covers values that can be packed into a slot-aligned numeric/bool column.
 ///
 /// ```text

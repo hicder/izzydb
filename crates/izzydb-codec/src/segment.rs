@@ -1,12 +1,12 @@
 
 use izzydb_core::config::{
-    ColumnGen, LocalId, RowId, SegmentId,
+    LocalId, SegmentId,
 };
 use izzydb_core::error::{Result, TreeError};
 use super::*;
 
 // ---------------------------------------------------------------------------
-// Segment metadata, Manifest, ZoneEntry, DetachedMeta
+// Segment metadata, Manifest, ZoneEntry
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,69 +273,6 @@ impl ZoneEntry {
             ));
         }
         Ok(Self { min, max })
-    }
-}
-
-/// Per-detached-column metadata stored in `default[0x13 || attr_id BE]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetachedMeta {
-    pub state: u8,
-    pub current_gen: ColumnGen,
-    pub pending_gen: ColumnGen,
-    pub retired_below: ColumnGen,
-    pub built_against_watermark: RowId,
-}
-
-impl Default for DetachedMeta {
-    fn default() -> Self {
-        Self {
-            state: 0,
-            current_gen: 0,
-            pending_gen: 0,
-            retired_below: 0,
-            built_against_watermark: RowId(0),
-        }
-    }
-}
-
-impl DetachedMeta {
-    pub fn encode(&self) -> [u8; DETACHED_META_BYTES] {
-        let mut buf = [0u8; DETACHED_META_BYTES];
-        buf[0] = 1; // version
-        buf[1] = self.state;
-        buf[2..4].copy_from_slice(&0u16.to_le_bytes());
-        buf[4..8].copy_from_slice(&self.current_gen.to_le_bytes());
-        buf[8..12].copy_from_slice(&self.pending_gen.to_le_bytes());
-        buf[12..16].copy_from_slice(&self.retired_below.to_le_bytes());
-        buf[16..24].copy_from_slice(&self.built_against_watermark.to_le_bytes());
-        buf
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != DETACHED_META_BYTES {
-            return Err(TreeError::CorruptedData(format!(
-                "DetachedMeta expected {DETACHED_META_BYTES} bytes, got {}",
-                bytes.len()
-            )));
-        }
-        if bytes[0] != 1 {
-            return Err(TreeError::CorruptedData(format!(
-                "unsupported DetachedMeta version: {}",
-                bytes[0]
-            )));
-        }
-        if bytes[2] != 0 || bytes[3] != 0 {
-            return Err(TreeError::CorruptedData(
-                "invalid DetachedMeta reserved bytes".into(),
-            ));
-        }
-        Ok(Self {
-            state: bytes[1],
-            current_gen: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            pending_gen: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            retired_below: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-            built_against_watermark: RowId::from_le_bytes(bytes[16..24].try_into().unwrap()),
-        })
     }
 }
 

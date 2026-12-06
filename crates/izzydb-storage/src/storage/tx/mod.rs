@@ -1,6 +1,7 @@
 mod commit;
 mod fts;
 mod nodes;
+mod patches;
 mod postings;
 mod rows;
 mod segments;
@@ -12,15 +13,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use roaring::RoaringBitmap;
 
 use izzydb_core::config::{
-    AttrId, ColumnGen, DocId, NodeId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentId,
+    AttrId, DocId, LocalId, NodeId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentId,
     SkipChunk, TermId,
 };
 use izzydb_core::error::{Result, TreeError};
 
-use crate::codec::{
-    DetachedMeta,
-    Manifest, SegmentMeta, ZoneEntry,
-};
+use crate::codec::{Manifest, SegmentMeta, ZoneEntry};
+use crate::column::ColumnBlockPatch;
 use crate::node::{AnnMeta, PackedInternalNode, PackedLeafNode};
 
 use super::Storage;
@@ -41,6 +40,9 @@ pub struct TxContext<'a> {
     leaf_nodes: HashMap<NodeId, Option<PackedLeafNode>>,
     dirty_leaf: HashSet<NodeId>,
     dirty_rows: BTreeMap<RowId, Option<Vec<u8>>>,
+    dirty_row_patches: BTreeMap<RowId, Vec<u8>>,
+    dirty_column_patches: BTreeMap<[u8; 10], ColumnBlockPatch>,
+    dirty_posting_patches: BTreeMap<Vec<u8>, BTreeMap<LocalId, bool>>,
     dirty_vectors: BTreeMap<RowId, Option<Vec<f32>>>,
     dirty_vector_chunks: BTreeMap<(SegmentId, u32), Vec<u8>>,
     dirty_rabitq_chunks: BTreeMap<(SegmentId, u32), Vec<u8>>,
@@ -63,14 +65,7 @@ pub struct TxContext<'a> {
     dirty_fts_doc_lens: BTreeMap<(AttrId, RowBlock), Option<Vec<u8>>>,
     dirty_columns: BTreeMap<[u8; 10], Vec<u8>>,
     dirty_bsi: BTreeMap<(AttrId, SegmentId, u32, u8), Option<Vec<u8>>>,
-    dirty_detached_meta: BTreeMap<AttrId, DetachedMeta>,
-    dirty_detached_blocks: BTreeMap<(AttrId, ColumnGen, SegmentId, u32), Option<Vec<u8>>>,
-    dirty_detached_postings: BTreeMap<Vec<u8>, RoaringBitmap>,
-    dirty_detached_count_deltas: BTreeMap<Vec<u8>, i64>,
-    dirty_detached_overwritten: BTreeMap<(AttrId, ColumnGen, SegmentId), RoaringBitmap>,
-    retire_detached_gens: Vec<(AttrId, ColumnGen)>,
-    #[allow(clippy::type_complexity)]
-    retire_segments: Vec<(SegmentId, Vec<(AttrId, ColumnGen)>, Vec<AttrId>)>,
+    retire_segments: Vec<(SegmentId, Vec<AttrId>)>,
 }
 
 impl<'a> TxContext<'a> {
@@ -95,6 +90,9 @@ impl<'a> TxContext<'a> {
             leaf_nodes: HashMap::new(),
             dirty_leaf: HashSet::new(),
             dirty_rows: BTreeMap::new(),
+            dirty_row_patches: BTreeMap::new(),
+            dirty_column_patches: BTreeMap::new(),
+            dirty_posting_patches: BTreeMap::new(),
             dirty_vectors: BTreeMap::new(),
             dirty_vector_chunks: BTreeMap::new(),
             dirty_rabitq_chunks: BTreeMap::new(),
@@ -117,12 +115,6 @@ impl<'a> TxContext<'a> {
             dirty_fts_doc_lens: BTreeMap::new(),
             dirty_columns: BTreeMap::new(),
             dirty_bsi: BTreeMap::new(),
-            dirty_detached_meta: BTreeMap::new(),
-            dirty_detached_blocks: BTreeMap::new(),
-            dirty_detached_postings: BTreeMap::new(),
-            dirty_detached_count_deltas: BTreeMap::new(),
-            dirty_detached_overwritten: BTreeMap::new(),
-            retire_detached_gens: Vec::new(),
             retire_segments: Vec::new(),
         }
     }

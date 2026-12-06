@@ -1,10 +1,9 @@
 //! Segment table and tombstone overlay.
 
 
-use roaring::RoaringBitmap;
 
 use izzydb_core::config::{
-    AttrId, ColumnGen, RowId, SegmentId,
+    AttrId, RowId, SegmentId,
 };
 use izzydb_core::error::{Result, TreeError};
 
@@ -85,18 +84,9 @@ impl <'a> TxContext<'a> {
 
     /// Fully retire a `Forwarding` segment: mark dropped in `\x01dropped_segments`, delete
     /// `0x10`/`0x11` metadata, and issue `DeleteRange` over every segment-major keyspace.
-    pub fn retire_segment(
-        &mut self,
-        seg: SegmentId,
-        detached_gens: Vec<(AttrId, ColumnGen)>,
-        fts_attrs: Vec<AttrId>,
-    ) {
+    pub fn retire_segment(&mut self, seg: SegmentId, fts_attrs: Vec<AttrId>) {
         self.mark_segment_dropped(seg);
-        for &(attr_id, col_gen) in &detached_gens {
-            self.dirty_detached_overwritten
-                .insert((attr_id, col_gen, seg), RoaringBitmap::new());
-        }
-        self.retire_segments.push((seg, detached_gens, fts_attrs));
+        self.retire_segments.push((seg, fts_attrs));
     }
 
     /// Resolve a [`RowId`] against uncommitted `TxContext` mutations and the base `SegmentTable`,

@@ -554,7 +554,7 @@ pub fn verify_collection_invariants(
         verify_bsi(storage, mem_schema, &seg_snap)?;
     }
 
-    // 4. Attribute postings, counts (0x06), zones (0x12), and cf_columns.
+    // 4. Attribute postings, counts (0x06), zones (0x12), cf_columns, and cf_bsi.
     let mut expected_zones: HashMap<(SegmentId, AttrId, u8), ZoneEntry> = HashMap::new();
     let num_posting_bitmaps = verify_inline_attributes_and_columns(
         storage,
@@ -566,20 +566,9 @@ pub fn verify_collection_invariants(
         &mut expected_zones,
     )?;
 
-    // 5. Detached columns, counts (0x07), and detached zones.
-    verify_detached_columns(
-        storage,
-        mem_schema,
-        &seg_snap,
-        &dropped,
-        &live_by_seg,
-        &live_rows,
-        &mut expected_zones,
-    )?;
-
     verify_zones(storage, &seg_snap, &dropped, &expected_zones)?;
 
-    // 6. Full-text index.
+    // 5. Full-text index.
     let (num_fts_docs, num_fts_terms, num_fts_postings, num_fts_positions) =
         verify_fts_invariants(storage, mem_schema, &seg_snap, &dropped, &live_by_seg, &live_rows)?;
 

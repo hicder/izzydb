@@ -9,17 +9,18 @@ use roaring::RoaringBitmap;
 
 use izzydb::facet::FacetSpec;
 use izzydb::{
-    AttributeType, AttributeValue, Attributes, Collection, CollectionConfig, CompactionHookStage,
+    AttributeType, AttributeValue, Attributes, Collection, CollectionConfig, ColumnWriteMode,
+    CompactionHookStage,
     CompactionOptions, DistanceMetric, Document, DocumentPatch, Filter, FullTextSearchConfig,
     Liveness, MaintenanceOptions, NullsOrder, OrderBySpec, RankBy, RowId, ScalarValue,
     SearchOptions, SortDirection, TokenQuery, TreeConfig, TreeError, VacuumBudget,
 };
 use izzydb_storage::codec::{
-    FTS_DOC_LEN_TAG, SegmentMeta, SegmentState, ZONE_TAG, split_detached_posting_key,
+    FTS_DOC_LEN_TAG, SegmentMeta, SegmentState, ZONE_TAG,
     split_posting_key,
 };
 use izzydb_storage::{
-    CF_ATTR_POSTINGS, CF_COLUMNS, CF_DETACHED, CF_DETACHED_POSTINGS, CF_FTS_POSITIONS,
+    CF_ATTR_POSTINGS, CF_COLUMNS, CF_FTS_POSITIONS,
     CF_FTS_POSTINGS, CF_FTS_SKIPS, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS,
     SegmentEntry, SegmentTableSnapshot,
 };
@@ -50,7 +51,7 @@ fn full_config(seal_rows: u32) -> CollectionConfig {
             false,
             FullTextSearchConfig::default().with_index_positions(true),
         )
-        .with_detached_attribute("pop", AttributeType::Float, true)
+        .with_attribute("pop", AttributeType::Float, true)
 }
 
 fn make_doc(id: u64, cat: &str, score: i64, body: &str, pop: Option<f64>) -> Document {
@@ -151,7 +152,7 @@ fn compaction_churn_forwarding_queries_and_physical_orphan_removal() {
     // Delete ~40% of docs across sealed segments so every sealed segment becomes eligible.
     let to_delete: Vec<u64> = (1..=70).filter(|i| i % 5 == 0 || i % 7 == 0).collect();
     col.delete_batch(&to_delete).unwrap();
-    // Patch doc 18 (moves to open seg) and update doc 20->detached-only
+    // Patch doc 18 (moves to open seg) and update doc 20 in place
     col.patch(
         18,
         DocumentPatch::new().with_attribute("cat", AttributeValue::String("gamma".into())),
@@ -338,21 +339,6 @@ fn compaction_churn_forwarding_queries_and_physical_orphan_removal() {
                 .unwrap(),
             0
         );
-        assert_eq!(
-            col.storage()
-                .count_keys_in_cf(Some(CF_DETACHED), |k| k.len() == 14
-                    && u32::from_be_bytes(k[6..10].try_into().unwrap()) == fseg)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            col.storage()
-                .count_keys_in_cf(Some(CF_DETACHED_POSTINGS), |k| {
-                    split_detached_posting_key(k).is_ok_and(|(_, s)| s == fseg)
-                })
-                .unwrap(),
-            0
-        );
         for fts_cf in [CF_FTS_SKIPS, CF_FTS_POSTINGS, CF_FTS_POSITIONS] {
             assert_eq!(
                 col.storage()
@@ -387,7 +373,7 @@ fn compaction_churn_forwarding_queries_and_physical_orphan_removal() {
 }
 
 #[test]
-fn compaction_crash_recovery_at_all_step_boundaries_and_pending_detached_guard() {
+fn compaction_crash_recovery_at_all_step_boundaries_and_column_ingest_across_compaction() {
     let dir = TempDir::new().unwrap();
     {
         let mut col = Collection::open(dir.path(), full_config(16)).unwrap();
@@ -398,16 +384,23 @@ fn compaction_crash_recovery_at_all_step_boundaries_and_pending_detached_guard()
         col.seal().unwrap();
         col.delete_batch(&(1..=24).collect::<Vec<_>>()).unwrap();
 
-        // Guard: pending_gen != 0 must reject compaction.
+        // In-place column writes need no pending-generation guard: a job simply resolves its
+        // `DocId`s when published (compaction interplay is covered in `column_ingest_tests`).
         let pending_job = col
-            .detached_ingest()
+            .column_ingest()
             .column("pop")
-            .from_pairs([(21, AttributeValue::Float(999.0))])
+            .mode(ColumnWriteMode::Merge)
+            .from_pairs([(21, AttributeValue::Float(999.0)), (30, AttributeValue::Float(5.0))])
             .build()
             .unwrap();
-        let err = col.compact(CompactionOptions::default()).unwrap_err();
-        assert!(matches!(err, TreeError::InvalidConfig(_)));
-        col.publish_detached(pending_job).unwrap();
+        col.publish_columns(pending_job).unwrap();
+        // Doc 21 was deleted before the job was built, so only doc 30 exists.
+        assert!(col.get(21).unwrap().is_none());
+        assert_eq!(
+            col.get(30).unwrap().unwrap().attributes.get("pop"),
+            Some(&AttributeValue::Float(5.0))
+        );
+        col.verify_invariants().unwrap();
 
         // Crash 1: abort right after Step A (Building target segment)
         let mut building_seg = None;

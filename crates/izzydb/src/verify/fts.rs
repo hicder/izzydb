@@ -6,7 +6,7 @@ use izzydb_core::config::{
     AttrId, DocId, RowBlock, RowId, SegmentId, SkipChunk, TermId,
 };
 use izzydb_core::error::{Result, TreeError};
-use izzydb_core::schema::{CollectionSchema, ColumnStorage};
+use izzydb_core::schema::{CollectionSchema};
 use izzydb_fts::{
     AttrFtsStats, DocLenBlock, FtsAnalyzer, FtsChunkView, FtsMeta, INLINE_TERM_MAX_DF,
     PackedPositionBlock, PackedPostingBlock, ReusableBuffer, TermRecord,
@@ -46,7 +46,6 @@ pub(super) fn verify_fts_invariants(
 
     let fts_entries: Vec<_> = schema
         .fts_entries()
-        .filter(|e| e.storage == ColumnStorage::Inline)
         .collect();
     let analyzers: Vec<FtsAnalyzer> = fts_entries
         .iter()

@@ -6,7 +6,6 @@ use izzydb_core::config::{AttrId, DocId, ROW_BLOCK_SIZE, RowId, SegmentId, for_e
 use izzydb_core::error::Result;
 use izzydb_core::rank::{DecayMode, RankBy, eval_decay, eval_saturate};
 use izzydb_core::rowset::RowSet;
-use izzydb_core::schema::ColumnStorage;
 use izzydb_core::simd::{batch_eval_decay, batch_eval_saturate};
 use izzydb_storage::column::ColumnBlockView;
 
@@ -54,7 +53,7 @@ impl Collection {
                 && lex_maps.is_empty()
                 && let Some(block_eval) = Self::as_single_block_simd_leaf(node)
             {
-                self.scan_segment_simd_blocks(ctx, seg, bm, block_eval, sink)?;
+                self.scan_segment_simd_blocks(seg, bm, block_eval, sink)?;
                 continue;
             }
             if seg_columnar && !ref_attrs.is_empty() {
@@ -187,7 +186,6 @@ impl Collection {
 
     pub(super) fn scan_segment_simd_blocks(
         &self,
-        ctx: &PlanContext<'_>,
         seg: SegmentId,
         bm: &roaring::RoaringBitmap,
         (attr_id, op): (AttrId, SimdLeafOp),
@@ -207,25 +205,11 @@ impl Collection {
                 by_block.push((blk, m));
             }
         }
-        let slices = if self
-            .schema
-            .get_by_id(attr_id)
-            .is_some_and(|e| e.storage == ColumnStorage::Detached)
-        {
-            let col_gen = ctx.detached_gen(attr_id);
-            let det_keys: Vec<(AttrId, izzydb_core::config::ColumnGen, SegmentId, u32)> = by_block
-                .iter()
-                .map(|&(blk, _)| (attr_id, col_gen, seg, blk))
-                .collect();
-            self.storage
-                .multi_get_detached_blocks_pinned(&det_keys, true)?
-        } else {
-            let keys: Vec<(SegmentId, AttrId, u32)> = by_block
-                .iter()
-                .map(|&(blk, _)| (seg, attr_id, blk))
-                .collect();
-            self.storage.multi_get_column_blocks_pinned(&keys, true)?
-        };
+        let keys: Vec<(SegmentId, AttrId, u32)> = by_block
+            .iter()
+            .map(|&(blk, _)| (seg, attr_id, blk))
+            .collect();
+        let slices = self.storage.multi_get_column_blocks_pinned(&keys, true)?;
 
         let mut f64_buf = [0.0f64; ROW_BLOCK_SIZE];
         let mut out_scores = [0.0f32; ROW_BLOCK_SIZE];

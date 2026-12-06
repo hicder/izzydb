@@ -24,6 +24,11 @@ impl Storage {
         })
     }
 
+    /// `(dim, padded_dim, rabitq_words)` needed by [`crate::node::LeafNodeView::parse`].
+    pub fn leaf_view_params(&self) -> (usize, usize, usize) {
+        (self.dim, self.padded_dim, self.rabitq_words)
+    }
+
     pub fn all_leaf_nodes(&self) -> Result<Vec<(NodeId, PackedLeafNode)>> {
         self.scan_cf(CF_LEAF_ENTRIES, decode_u32_key, |v| {
             PackedLeafNode::decode(v, self.dim, self.padded_dim, self.rabitq_words)

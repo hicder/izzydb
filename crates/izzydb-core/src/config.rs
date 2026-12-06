@@ -20,8 +20,6 @@ pub type AttrId = u16;
 /// Unique numeric identifier assigned to each `(AttrId, token)` term in the FTS inverted index.
 pub type TermId = u32;
 
-/// Monotonic generation identifier for detached columns.
-pub type ColumnGen = u32;
 
 /// Universal 256-row block granularity (FTS posting blocks, doc lengths, column blocks, `RowId -> DocId` blocks).
 pub const ROW_BLOCK_SIZE: usize = 256;

@@ -7,7 +7,7 @@ use crate::codec::RowFieldRef;
 
 use super::*;
 
-/// Typed 256-slot block builder + encoder for `cf_columns` and `cf_detached`.
+/// Typed 256-slot block builder + encoder for `cf_columns`.
 #[derive(Debug, Clone)]
 pub enum ColumnBlockBuilder {
     Bool {

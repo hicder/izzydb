@@ -1,37 +1,10 @@
-//! Column storage mode and attribute/collection configuration.
+//! Attribute and collection configuration.
 
 use crate::config::{AttrId, SegmentConfig, TreeConfig};
 use crate::error::{Result, TreeError};
 use std::collections::HashSet;
 
 use super::*;
-
-/// Where an attribute's values are physically stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(u8)]
-pub enum ColumnStorage {
-    /// Stored inline in the segment row store (`cf_rows`) and transposed into `cf_columns` on seal.
-    #[default]
-    Inline = 0,
-    /// Stored outside the row store in versioned `cf_detached` column blocks.
-    Detached = 1,
-}
-
-impl ColumnStorage {
-    pub fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    pub fn from_u8(val: u8) -> Result<Self> {
-        match val {
-            0 => Ok(Self::Inline),
-            1 => Ok(Self::Detached),
-            other => Err(TreeError::CorruptedData(format!(
-                "unknown ColumnStorage byte: {other}"
-            ))),
-        }
-    }
-}
 
 /// Configuration for a single attribute column in a collection.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,20 +13,18 @@ pub struct AttributeConfig {
     pub attr_type: AttributeType,
     pub filterable: bool,
     pub full_text_search: Option<FullTextSearchConfig>,
-    pub storage: ColumnStorage,
     /// Opt non-filterable inline strings / string arrays into sealed-segment `cf_columns`.
     pub column: bool,
 }
 
 impl AttributeConfig {
-    /// Create a filterable inline attribute definition.
+    /// Create a filterable attribute definition.
     pub fn new(name: impl Into<String>, attr_type: AttributeType) -> Self {
         Self {
             name: name.into(),
             attr_type,
             filterable: true,
             full_text_search: None,
-            storage: ColumnStorage::Inline,
             column: false,
         }
     }
@@ -70,13 +41,7 @@ impl AttributeConfig {
         self
     }
 
-    /// Set whether this attribute is stored inline or as a detached column.
-    pub fn storage(mut self, storage: ColumnStorage) -> Self {
-        self.storage = storage;
-        self
-    }
-
-    /// Opt an inline attribute into sealed-segment columnar storage (`cf_columns`).
+    /// Opt an attribute into sealed-segment columnar storage (`cf_columns`).
     pub fn with_column(mut self, column: bool) -> Self {
         self.column = column;
         self
@@ -188,7 +153,6 @@ impl CollectionConfig {
             attr_type,
             filterable,
             full_text_search: None,
-            storage: ColumnStorage::Inline,
             column: false,
         });
         self
@@ -206,25 +170,7 @@ impl CollectionConfig {
             attr_type,
             filterable,
             full_text_search: None,
-            storage: ColumnStorage::Inline,
             column,
-        });
-        self
-    }
-
-    pub fn with_detached_attribute(
-        mut self,
-        name: impl Into<String>,
-        attr_type: AttributeType,
-        filterable: bool,
-    ) -> Self {
-        self.attributes.push(AttributeConfig {
-            name: name.into(),
-            attr_type,
-            filterable,
-            full_text_search: None,
-            storage: ColumnStorage::Detached,
-            column: false,
         });
         self
     }
@@ -246,7 +192,6 @@ impl CollectionConfig {
             attr_type,
             filterable,
             full_text_search: Some(fts),
-            storage: ColumnStorage::Inline,
             column: false,
         });
         self
@@ -277,12 +222,6 @@ impl CollectionConfig {
             if !seen.insert(attr.name.as_str()) {
                 return Err(TreeError::InvalidSchema(format!(
                     "duplicate attribute name '{}'",
-                    attr.name
-                )));
-            }
-            if attr.storage == ColumnStorage::Detached && attr.full_text_search.is_some() {
-                return Err(TreeError::InvalidSchema(format!(
-                    "detached attribute '{}' cannot have full_text_search",
                     attr.name
                 )));
             }
