@@ -7,12 +7,10 @@ use izzydb_core::error::Result;
 use izzydb_core::filter::Filter;
 use izzydb_core::rank::{DecayMode, RankBy, eval_decay, eval_saturate};
 use izzydb_core::rowset::RowSet;
-use izzydb_core::schema::{CollectionSchema, ColumnStorage};
+use izzydb_core::schema::CollectionSchema;
 use izzydb_storage::codec::RowView;
-use izzydb_storage::column::ColumnBlockView;
 
 use crate::collection::Collection;
-use crate::planner::PlanContext;
 
 
 // ------------------------------------------------------------------------------------------
@@ -172,34 +170,34 @@ impl Node {
     }
 
     /// Sound upper bound of this node over all live rows; `f32::INFINITY` if none is known.
-    pub(crate) fn upper_bound(&self, coll: &Collection, ctx: &PlanContext<'_>) -> Result<f32> {
+    pub(crate) fn upper_bound(&self, coll: &Collection) -> Result<f32> {
         Ok(match self {
             Node::Const(c) => *c,
             Node::Lex(_) => f32::INFINITY,
             Node::Filter(_) | Node::RowSet(_) => 1.0,
             Node::Sat { missing, .. } | Node::Decay { missing, .. } => missing.max(1.0),
-            Node::Attr { id, missing } => match coll.attr_max_numeric(ctx, *id)? {
+            Node::Attr { id, missing } => match coll.attr_max_numeric(*id)? {
                 Some(m) => m.max(*missing),
                 None => f32::INFINITY,
             },
             Node::Sum(c) => {
                 let mut acc = 0.0f32;
                 for n in c {
-                    acc += n.upper_bound(coll, ctx)?;
+                    acc += n.upper_bound(coll)?;
                 }
                 acc
             }
             Node::Max(c) => {
                 let mut acc = 0.0f32;
                 for n in c {
-                    acc = acc.max(n.upper_bound(coll, ctx)?);
+                    acc = acc.max(n.upper_bound(coll)?);
                 }
                 acc
             }
             Node::Product(c) => {
                 let mut acc = 1.0f32;
                 for n in c {
-                    let ub = n.upper_bound(coll, ctx)?;
+                    let ub = n.upper_bound(coll)?;
                     if ub == 0.0 {
                         return Ok(0.0);
                     }
@@ -371,15 +369,6 @@ impl<'c, 'b> RowCtx<'c, 'b> {
     }
 
     pub(crate) fn filter_matches(&self, f: &Filter) -> Result<bool> {
-        if crate::detached::filter_mentions_detached(&self.coll.schema, f) {
-            return Ok(crate::detached::filter_rows_mixed_batch(
-                &self.coll.storage,
-                &self.coll.schema,
-                &self.coll.fts_index,
-                f,
-                &[self.row_id],
-            )?[0]);
-        }
         self.view.matches_filter(
             &self.coll.schema,
             f,
@@ -397,25 +386,6 @@ impl<'c, 'b> RowCtx<'c, 'b> {
     }
 
     pub(crate) fn get_numeric_f64(&self, id: AttrId) -> Result<Option<f64>> {
-        if self
-            .coll
-            .schema
-            .get_by_id(id)
-            .is_some_and(|e| e.storage == ColumnStorage::Detached)
-        {
-            let col_gen = crate::detached::current_detached_gen(&self.coll.storage, id)?;
-            let Some(slice) = self.coll.storage.get_detached_block_pinned(
-                id,
-                col_gen,
-                self.row_id.seg(),
-                self.row_id.block_idx(),
-            )?
-            else {
-                return Ok(None);
-            };
-            let blk = ColumnBlockView::parse(&slice)?;
-            return Ok(blk.get_numeric_f64(self.row_id.slot()));
-        }
         self.view.get_numeric_f64(id)
     }
 }

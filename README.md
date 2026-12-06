@@ -4,12 +4,12 @@ An embedded, RocksDB-backed hybrid search engine in Rust for vector, full-text, 
 
 - **Segmented storage:** Append-only segments (`RowId = (SegmentId, LocalId)`) with copy-on-write updates, background compaction + rank-based forwarding, lazy ANN vacuuming, and RocksDB compaction filters.
 - **Vector search (optional):** Mutable global clustering tree over `RowId`s with RaBitQ quantization and optional exact reranking — or create a vectorless collection with `CollectionConfig::without_vectors()`.
-- **Attribute filtering & detached columns:** Typed `Inline` and `Detached` attribute schemas with value-major per-segment inverted indexes, exact live counts, per-segment zone maps, leaf-colocated fixed-width filterable scalars with in-memory per-leaf/internal summaries, per-segment bit-sliced indexes for high-cardinality numeric ranges, zero-copy lazy row evaluation, and lock-free whole-column detached replacement (`> 1M rows/s` build, `< 20 ms` publish).
+- **Attribute filtering and column ingest:** Typed attribute schemas with value-major per-segment inverted indexes, exact live counts, per-segment zone maps, leaf-colocated fixed-width filterable scalars with in-memory per-leaf/internal summaries, per-segment bit-sliced indexes for high-cardinality numeric ranges, zero-copy lazy row evaluation, and whole-column replacement and in-place updates.
 - **Full-text & hybrid:** Segment-keyed Block-Max MAXSCORE BM25 with unified v4 `FtsChunk` skip+posting chunks (`TfEncoding` compression, inline rare-term postings, segment-parallel MAXSCORE via `fts_parallel_segments`), stemming, phrase matching, and Reciprocal Rank Fusion hybrid search.
 - **Ranking, boosting & sorting:** Composable scoring expressions (filter boosts, saturation and decay attribute signals, additive and multiplicative combinators) and multi-key attribute sorting with index-order top-k early termination.
 - **Faceting:** Exact terms, ranges, stats, and histogram facets over filter, BM25, vector, and hybrid queries, with multi-select (disjunctive) faceting and O(values) unfiltered counts from maintained per-value counters.
 - **Group by:** Grouped search that collapses vector, BM25/`RankBy`, hybrid, and `ORDER BY` hits into the top groups of best hits (deduplicating chunked documents, top-N per category) with per-group aggregates, plus standalone `GROUP BY` aggregation (`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`) over single or composite scalar keys with explicit null-key policies.
-- **Persistent & accelerated:** Atomic RocksDB batch commits, per-CF table tuning (partitioned indexes, no Bloom on guaranteed-hit CFs, uncompressed `cf_columns`/`cf_detached`), a configurable shared block cache (`CollectionConfig::with_block_cache_bytes`), optional `direct_io` (`O_DIRECT`) and opt-in `io-uring` Cargo feature, and runtime-dispatched SIMD (`x86_64` AVX2/AVX-512, `aarch64` NEON).
+- **Persistent & accelerated:** Atomic RocksDB batch commits, per-CF table tuning (partitioned indexes, no Bloom on guaranteed-hit CFs, uncompressed `cf_columns`), a configurable shared block cache (`CollectionConfig::with_block_cache_bytes`), optional `direct_io` (`O_DIRECT`) and opt-in `io-uring` Cargo feature, and runtime-dispatched SIMD (`x86_64` AVX2/AVX-512, `aarch64` NEON).
 
 ## Workspace Crates
 
@@ -18,7 +18,7 @@ An embedded, RocksDB-backed hybrid search engine in Rust for vector, full-text, 
 - [`izzydb-rabitq`](crates/izzydb-rabitq) — 1-bit and 4-bit RaBitQ quantization, randomized FWHT rotation, AVX-512 query bit-packing, and SIMD leaf/chunk scoring.
 - [`izzydb-codec`](crates/izzydb-codec) — keyspace layout and binary codecs: key builders, order-preserving scalar encodings, posting lists, segment metadata, and the packed row format.
 - [`izzydb-storage`](crates/izzydb-storage) — packed ANN node/column block formats and the RocksDB storage/transaction layer (re-exports `izzydb-codec` as `codec`).
-- [`izzydb`](crates/izzydb) — `Collection` (segments, compaction, detached columns, filtered & unfiltered vector search, BM25 & hybrid search, SPFresh LIRE reassignment, and structural invariant verification).
+- [`izzydb`](crates/izzydb) — `Collection` (segments, compaction, column ingest, filtered & unfiltered vector search, BM25 & hybrid search, SPFresh LIRE reassignment, and structural invariant verification).
 - [`izzydb-bulk`](crates/izzydb-bulk) — parallel offline Parquet bulk importer and appender (`bulk_import`, `bulk_append`, `build_ssts`, `ingest_ssts`, and the `izzydb-import` CLI with `import`, `append`, and `columns`) building sorted external SSTs.
 
 ## Quick Start
@@ -27,6 +27,7 @@ Define a schema on `CollectionConfig` (setting `filterable = true` for attribute
 
 - **Full-text search:** `FullTextSearchConfig` supports `Tokenizer::WordV4` (default UAX #29), `Tokenizer::Whitespace`, and `Tokenizer::PreTokenizedArray` (for `StringArray` attributes), along with Snowball stemming, stopword removal, ASCII folding, BM25 parameter tuning (`k1`, `b`, `k3`), and optional position indexing (`index_positions`).
 - **Filters:** Supported attribute types are `String`, `Int` (`i64`), `Uint` (`u64`), `Float` (`f64`), `Bool`, `StringArray`, `IntArray`, and `UintArray`. Attributes used in scalar/array predicates must be registered with `filterable = true`; attributes used in token predicates must have `FullTextSearchConfig` enabled (`ContainsTokenSequence` also requires `index_positions = true`, the default).
+- **Column updates:** Use `set_columns` or `set_columns_batch` for in-place changes to non-FTS fields. Use `column_ingest().build()` and `publish_columns` for a whole-column refresh. [Column ingest guide](docs/guide/12-column-ingest.md)
 - **Facets:** Every `filterable` attribute is facetable. Facets are exact; each `FacetSpec` needs a unique output name (use `with_alias` for several facets on one attribute).
 
 ```rust
@@ -49,6 +50,7 @@ let config = CollectionConfig::new(TreeConfig::new(128, DistanceMetric::Cosine))
     .with_attribute("price", AttributeType::Float, true)
     .with_attribute("in_stock", AttributeType::Bool, true)
     .with_attribute("tags", AttributeType::StringArray, true)
+    .with_attribute("created_at", AttributeType::Float, true)
     .with_fts_attribute("title", AttributeType::String, false, fts_en.clone())
     .with_fts_attribute("description", AttributeType::String, false, fts_en)
     .with_fts_attribute(
@@ -128,10 +130,11 @@ let multi_field = RankBy::max(vec![
 let bm25_hits = col.query_bm25(&rank_by, Some(&filter), 10)?;
 
 // Boosting: filter boosts, recency / popularity signals, multiplicative products
+let (now, day) = (1_700_000_000.0_f64, 86_400.0_f64);
 let boosted = RankBy::boost_multiplicative(
     RankBy::bm25("description", "waterproof trail shoe"),
     2.0,
-    RankBy::decay_from("created_at", now, 30.0 * DAY).with_decay_mode(DecayMode::Backward),
+    RankBy::decay_from("created_at", now, 30.0 * day).with_decay_mode(DecayMode::Backward),
 );
 let boosted_hits = col.query(&boosted, Some(&filter), 10)?;
 
@@ -259,7 +262,7 @@ let resp = col.hybrid_search_with_facets(
 
 ## Bulk Import & Append (`izzydb-bulk`)
 
-For loading Parquet datasets without per-row WAL/memtable/compaction overhead, `izzydb-bulk` builds sealed segments, columnar blocks, attribute/FTS indexes, and the optional global ANN tree offline as sorted external RocksDB SST files (`SstFileWriter`) and ingests them via `ingest_external_file_cf_opts`. It supports initial imports (`bulk_import`), populating new segments into existing collections (`bulk_append`), and whole-column detached Parquet refreshes (`izzydb-import columns`):
+For loading Parquet datasets without per-row WAL/memtable/compaction overhead, `izzydb-bulk` builds sealed segments, columnar blocks, attribute/FTS indexes, and the optional global ANN tree offline as sorted external RocksDB SST files (`SstFileWriter`) and ingests them via `ingest_external_file_cf_opts`. It supports initial imports (`bulk_import`), populating new segments into existing collections (`bulk_append`), and whole-column Parquet refreshes (`izzydb-import columns`):
 
 ```rust
 use std::path::PathBuf;
@@ -279,7 +282,7 @@ You can also split SST generation and ingestion across machines with `build_ssts
 
 ## Documentation
 
-- **[User Guide](docs/guide/README.md)** — task-oriented walkthrough: getting started, schema, documents, vector/filtered/full-text/hybrid search, ranking & boosting, faceting, bulk import/append, operations & maintenance, and [Detached Columns](docs/guide/12-detached-columns.md).
+- **[User Guide](docs/guide/README.md)** — task-oriented walkthrough: getting started, schema, documents, vector/filtered/full-text/hybrid search, ranking & boosting, faceting, group by, bulk import/append, column ingest, and operations & maintenance.
 
 ### Architecture & Performance
 
@@ -287,15 +290,15 @@ You can also split SST generation and ingestion across machines with `build_ssts
 - [Search Traversal & Rerank Performance](docs/perf/2026-11-29-search-traversal-and-rerank.md) — `cf_vector_chunks`, v3 RaBitQ internal routing, 4-bit `RabitqScan`, flat frontier queue, AVX-512 query packing, and vectorized leaf filters on `filtered_10m`.
 - [Filtered Search Optimization Performance](docs/perf/2026-11-28-filtered-search-optimization.md) — combined RocksDB/postings/traversal/cluster-order changes, leaf-colocated scalar filters, opt-in BSI, and `filtered_10m` latency/recall results.
 - [Segments, Compaction & Vacuum](docs/architecture/segments-and-compaction.md) — append-only segment states, CoW updates, rank-based `RowId` forwarding, `vacuum_ann`, and compaction filters.
-- [Detached Columns](docs/architecture/detached-columns.md) — out-of-row generational columnar storage, lock-free `detached_ingest`, atomic `< 20 ms` publish, and `0x14` overwritten sets.
+- [Column Ingest](docs/architecture/column-ingest.md) — merge operands, atomic publication, and secondary index maintenance.
 - [Index Path](docs/architecture/index-path.md) — `SegmentStore`, `AnnIndex`, `AttributeIndex`, and `FtsIndex` atomic write coordination.
 - [Query Planner](docs/architecture/query-planner.md) — inspectable physical plans, per-segment-class access paths, adaptive switch points, and `explain`.
 - [Search Path](docs/architecture/search-path.md) — six filtered-search regimes (`ExactScan`, `RabitqScan`, `MaskedTraversal`, `PostFilter` with `PostingMembership` & `ColumnFilter`), v3 RaBitQ routing, and `RowResolver` output.
-- [Filtering & Inverted Index](docs/architecture/filtering-and-inverted-index.md) — `Inline`/`Detached` schemas, value-major per-segment postings, `0x06`/`0x07` live counts, `0x12` zone maps, and faceting.
+- [Filtering & Inverted Index](docs/architecture/filtering-and-inverted-index.md) — typed schemas, value-major per-segment postings, `0x06` live counts, `0x12` zone maps, and faceting.
 - [Full-Text Search Architecture](docs/architecture/fts-architecture.md) — unified `FtsChunk` v4 `(seg, chunk)` blocks, `TermRecord` v4, segment-parallel Block-Max MAXSCORE BM25, and hybrid RRF.
 - [SIMD Block-Max MAXSCORE & Data Layout](docs/architecture/blockmax-simd.md) — 256-slot block geometry, `DocLenBlock` & `FtsChunk` v4, compact `TfEncoding` / v3 posting layouts, and runtime-dispatched SIMD kernels.
 - [Bulk Import & Append Architecture](docs/architecture/bulk-import.md) — offline Parquet scan, skeleton training, `bulk_import`, `bulk_append`, and `izzydb-import` subcommands.
-- [Segmented Storage v3 Performance Report](docs/perf/2026-11-23-segmented-storage-v3.md) — `master` vs. `segments-v3` release comparison across ANN, filtering, BM25, faceting, bulk import, churn, and detached ingest.
+- [Segmented Storage v3 Performance Report](docs/perf/2026-11-23-segmented-storage-v3.md) — historical `master` vs. `segments-v3` release comparison across ANN, filtering, BM25, faceting, bulk import, churn, and the earlier detached-ingest design.
 - [ANN Latency Optimization](docs/perf/2026-11-20-latency-optimization.md) — packed node blobs, internal node cache, single-FWHT query path, and SIMD RaBitQ scoring.
 - [SIMD Block-Max MAXSCORE](docs/perf/2026-11-21-simd-maxscore.md) — out-of-line `DocLenBlock`, v2 TF-only Sparse/Dense posting blocks, `min_dl_over_tf` bounds, and runtime-dispatched FTS SIMD kernels.
 
@@ -321,7 +324,7 @@ cargo run --release -p izzydb-bench --bin facet_bench
 cargo run --release -p izzydb-bench --bin encoding_bench
 cargo run --release -p izzydb-bench --bin bulk_import_bench
 cargo run --release -p izzydb-bench --bin churn_bench
-cargo run --release -p izzydb-bench --bin detached_bench
+cargo run --release -p izzydb-bench --bin column_ingest_bench
 ```
 
 `fts_ranked_bench` measures full-text matches on popular and rare terms, returning the top 250 by an integer attribute (`comment_count DESC`) over 10M vectorless documents. The first run generates `target/bench-data/fts_ranked_10000000.parquet`; later runs reuse it and load it with `bulk_import`. Each case is checked against a brute-force scan of the Parquet file. `--db-dir <path>` also keeps the imported collection between runs, `--rows <n>` changes the dataset size (one Parquet file per size), `--runs <n>` sets the number of timed queries per case, and `--case <label>` runs a single case (for example `--case popular`). To profile only the timed search loops, run it under `perf record -D -1 --control fifo:<ctl>,<ack>` with `PERF_CTL_FIFO=<ctl>` and `PERF_ACK_FIFO=<ack>` set, as with `fts_bench`.

@@ -3,11 +3,11 @@ use std::sync::Arc;
 use izzydb_core::config::{RowId, SegmentId};
 use izzydb_core::error::Result;
 use izzydb_core::filter::Filter;
-use izzydb_core::schema::{CollectionSchema, ColumnStorage, ScalarValue};
-use izzydb_storage::{SegmentTableSnapshot, Storage};
+use izzydb_core::schema::{CollectionSchema, ScalarValue};
 use izzydb_storage::codec::{
     SegPostingView, SegmentState, encode_present_attr_key, encode_scalar_attr_key, make_posting_key,
 };
+use izzydb_storage::{SegmentTableSnapshot, Storage};
 use roaring::RoaringBitmap;
 
 use crate::simd::LeafCandidate;
@@ -45,9 +45,7 @@ impl PostingMembership {
         let Some(entry) = schema.get_by_name(attr) else {
             return Ok(None);
         };
-        if entry.storage != ColumnStorage::Inline {
-            return Ok(None);
-        }
+
         let (key, negated) = match value {
             ScalarValue::Null => (encode_present_attr_key(entry.id), !negated),
             _ => (encode_scalar_attr_key(entry.id, value)?, negated),

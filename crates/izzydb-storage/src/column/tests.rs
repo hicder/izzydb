@@ -109,3 +109,58 @@ fn column_block_roundtrip_all_types_and_for_widths() {
     );
     assert_eq!(vsa.decode_attr_value(0).unwrap(), AttributeValue::Null);
 }
+
+#[test]
+fn column_patch_partial_merges_and_empty_blocks_round_trip() {
+    use super::{
+        combine_column_block_patches, encode_column_block_patch, merge_column_block_patches,
+    };
+    use std::collections::BTreeMap;
+
+    for (kind, value) in [
+        (AttributeType::Bool, AttributeValue::Bool(true)),
+        (AttributeType::Int, AttributeValue::Int(-5)),
+        (AttributeType::Uint, AttributeValue::Uint(u64::MAX)),
+        (AttributeType::Float, AttributeValue::Float(10.25)),
+        (AttributeType::String, AttributeValue::String("café".into())),
+        (
+            AttributeType::IntArray,
+            AttributeValue::IntArray(vec![-5, 6]),
+        ),
+        (
+            AttributeType::UintArray,
+            AttributeValue::UintArray(vec![0, u64::MAX]),
+        ),
+        (
+            AttributeType::StringArray,
+            AttributeValue::StringArray(vec!["".into(), "café".into()]),
+        ),
+    ] {
+        let mut builder = ColumnBlockBuilder::new(kind);
+        builder.set_attr_value(9, &value).unwrap();
+        let base = builder.encode();
+        let set =
+            encode_column_block_patch(kind, false, &BTreeMap::from([(0, value.clone())])).unwrap();
+        let replace =
+            encode_column_block_patch(kind, true, &BTreeMap::from([(255, value.clone())])).unwrap();
+        let cleared =
+            encode_column_block_patch(kind, false, &BTreeMap::from([(255, AttributeValue::Null)]))
+                .unwrap();
+        let operands = [&set[..], &replace[..], &cleared[..]];
+        let combined = combine_column_block_patches(operands).unwrap();
+        let merged = merge_column_block_patches(Some(&base), operands).unwrap();
+        assert_eq!(
+            merged,
+            merge_column_block_patches(Some(&base), [&combined[..]]).unwrap()
+        );
+        assert_eq!(ColumnBlockView::parse(&merged).unwrap().present_count, 0);
+        let merged = merge_column_block_patches(None, [&set[..]]).unwrap();
+        assert_eq!(
+            ColumnBlockView::parse(&merged)
+                .unwrap()
+                .decode_attr_value(0)
+                .unwrap(),
+            value
+        );
+    }
+}

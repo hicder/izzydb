@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use izzydb_core::config::{AttrId, ROW_BLOCK_SIZE, SegmentId};
 use izzydb_core::error::{Result, TreeError};
-use izzydb_core::schema::{AttributeType, CollectionSchema, ColumnStorage};
+use izzydb_core::schema::{AttributeType, CollectionSchema};
 use izzydb_storage::TxContext;
 use izzydb_storage::codec::{RowView, SEG_FLAG_HAS_COLUMNS, SegmentState};
 use izzydb_storage::column::ColumnBlockBuilder;
@@ -27,7 +27,7 @@ pub(crate) fn columnar_inline_attrs(schema: &CollectionSchema) -> Vec<(AttrId, A
     schema
         .entries()
         .iter()
-        .filter(|e| e.storage == ColumnStorage::Inline && e.is_columnar())
+        .filter(|e| e.is_columnar())
         .map(|e| (e.id, e.attr_type))
         .collect()
 }

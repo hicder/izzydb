@@ -42,7 +42,7 @@ fn config(vector: bool) -> CollectionConfig {
         .with_attribute("price", AttributeType::Float, false)
         .with_attribute("note", AttributeType::String, false)
         .with_attribute("tags", AttributeType::StringArray, true)
-        .with_detached_attribute("region", AttributeType::String, true)
+        .with_attribute("region", AttributeType::String, true)
         .with_fts_attribute(
             "body",
             AttributeType::String,
@@ -520,7 +520,7 @@ fn standalone_group_by_validation() {
 }
 
 #[test]
-fn group_by_reads_detached_columns_with_point_overwrites() {
+fn group_by_reads_column_columns_with_point_overwrites() {
     let dir = TempDir::new().unwrap();
     let (mut col, mut docs) = build(&dir, false);
     let updates: Vec<(DocId, Attributes)> = (0..40u64)
@@ -530,7 +530,7 @@ fn group_by_reads_detached_columns_with_point_overwrites() {
             (id * 3, a)
         })
         .collect();
-    col.set_detached_batch(&updates).unwrap();
+    col.set_columns_batch(&updates).unwrap();
     for (id, a) in &updates {
         docs.get_mut(id)
             .unwrap()

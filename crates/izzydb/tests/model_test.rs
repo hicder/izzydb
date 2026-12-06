@@ -8,10 +8,10 @@ use tempfile::TempDir;
 
 use izzydb::metric::l2_squared;
 use izzydb::{
-    AttributeType, AttributeValue, Attributes, Collection, CollectionConfig,
-    DetachedDuplicatePolicy, DetachedWriteMode, DistanceMetric, DocId, Document, DocumentPatch,
-    FacetSpec, Filter, FullTextSearchConfig, MaintenanceOptions, OrderBySpec, RankBy,
-    ScalarValue, SearchOptions, TreeConfig,
+    AttributeType, AttributeValue, Attributes, Collection, CollectionConfig, ColumnDuplicatePolicy,
+    ColumnWriteMode, DistanceMetric, DocId, Document, DocumentPatch, FacetSpec, Filter,
+    FullTextSearchConfig, MaintenanceOptions, OrderBySpec, RankBy, ScalarValue, SearchOptions,
+    TreeConfig,
 };
 
 fn build_model_config(with_vectors: bool, seal_rows: u32) -> CollectionConfig {
@@ -38,9 +38,14 @@ fn build_model_config(with_vectors: bool, seal_rows: u32) -> CollectionConfig {
         .with_attribute("flag", AttributeType::Bool, true)
         .with_attribute("tags", AttributeType::StringArray, true)
         .with_attribute("note", AttributeType::String, false)
-        .with_fts_attribute("body", AttributeType::String, false, FullTextSearchConfig::default())
-        .with_detached_attribute("pop", AttributeType::Int, true)
-        .with_detached_attribute("badge", AttributeType::String, true);
+        .with_fts_attribute(
+            "body",
+            AttributeType::String,
+            false,
+            FullTextSearchConfig::default(),
+        )
+        .with_attribute("pop", AttributeType::Int, true)
+        .with_attribute("badge", AttributeType::String, true);
     cfg
 }
 
@@ -48,7 +53,7 @@ fn rand_vec(rng: &mut SmallRng, dim: usize) -> Vec<f32> {
     (0..dim).map(|_| rng.random_range(-2.0f32..2.0f32)).collect()
 }
 
-fn rand_attrs(rng: &mut SmallRng, include_detached: bool) -> Attributes {
+fn rand_attrs(rng: &mut SmallRng, include_column: bool) -> Attributes {
     let cats = ["alpha", "beta", "gamma", "delta"];
     let vocab = ["rust", "vector", "segment", "index", "search", "column", "compaction"];
     let tags = ["t1", "t2", "t3", "t4"];
@@ -78,7 +83,7 @@ fn rand_attrs(rng: &mut SmallRng, include_detached: bool) -> Attributes {
         let words: Vec<&str> = (0..k).map(|_| vocab[rng.random_range(0..vocab.len())]).collect();
         m.insert("body".into(), words.join(" ").into());
     }
-    if include_detached {
+    if include_column {
         if rng.random_bool(0.5) {
             m.insert("pop".into(), rng.random_range(-20i64..100).into());
         }
@@ -140,7 +145,7 @@ fn check_queries_parity(
         assert_eq!(actual, expected, "get({id}) mismatch");
     }
 
-    // 2. Filter parity (inline + detached + combined).
+    // 2. Filter parity (inline + column + combined).
     let filters = vec![
         Filter::Eq("cat".into(), "alpha".into()),
         Filter::Eq("flag".into(), true.into()),
@@ -164,7 +169,7 @@ fn check_queries_parity(
         assert_eq!(actual_ids, expected_ids, "filter mismatch for {f:?}");
     }
 
-    // 3. Facets parity (inline & detached terms + stats).
+    // 3. Facets parity (inline & column terms + stats).
     let specs = vec![
         FacetSpec::terms("cat").with_limit(10),
         FacetSpec::terms("badge").with_limit(10),
@@ -221,7 +226,7 @@ fn check_queries_parity(
         assert!((pop_stats.sum - pop_sum).abs() < 1e-6);
     }
 
-    // 4. OrderBy parity (inline & detached, NullsOrder::Last default).
+    // 4. OrderBy parity (regular, NullsOrder::Last default).
     for (attr, is_int) in [("score", false), ("pop", true)] {
         let actual = col
             .order_by(&[OrderBySpec::desc(attr)], None, 10)
@@ -356,7 +361,7 @@ fn run_model_fuzz(seed: u64, with_vectors: bool, seal_rows: u32, steps: usize) {
                 let existed = col.delete(id).unwrap();
                 assert_eq!(existed, oracle.remove(&id).is_some());
             }
-            // Point set_detached (10%)
+            // Point column update (10%)
             50..=59 => {
                 if let Some(&id) = oracle.keys().nth(rng.random_range(0..oracle.len().max(1))) {
                     let mut det = Attributes::new();
@@ -368,7 +373,7 @@ fn run_model_fuzz(seed: u64, with_vectors: bool, seal_rows: u32, steps: usize) {
                     if rng.random_bool(0.6) {
                         det.insert("badge".into(), "gold".into());
                     }
-                    col.set_detached_batch(&[(id, det.clone())]).unwrap();
+                    col.set_columns_batch(&[(id, det.clone())]).unwrap();
                     let doc = oracle.get_mut(&id).unwrap();
                     for (k, v) in det {
                         if matches!(v, AttributeValue::Null) {
@@ -379,12 +384,12 @@ fn run_model_fuzz(seed: u64, with_vectors: bool, seal_rows: u32, steps: usize) {
                     }
                 }
             }
-            // Detached whole-column ingest/publish (8%)
+            // Whole-column ingest/publish (8%)
             60..=67 => {
                 let mode = if rng.random_bool(0.5) {
-                    DetachedWriteMode::Replace
+                    ColumnWriteMode::Replace
                 } else {
-                    DetachedWriteMode::Merge
+                    ColumnWriteMode::Merge
                 };
                 let mut pairs = Vec::new();
                 for id in 1..=max_id {
@@ -398,19 +403,19 @@ fn run_model_fuzz(seed: u64, with_vectors: bool, seal_rows: u32, steps: usize) {
                     .map(|(id, vals)| (*id, vals[0].clone()))
                     .collect();
                 let job = col
-                    .detached_ingest()
+                    .column_ingest()
                     .column("pop")
                     .mode(mode)
-                    .duplicate_policy(DetachedDuplicatePolicy::LastWins)
+                    .duplicate_policy(ColumnDuplicatePolicy::LastWins)
                     .from_iter(pairs)
                     .build()
                     .unwrap();
-                col.publish_detached(job).unwrap();
+                col.publish_columns(job).unwrap();
 
                 for (&id, doc) in &mut oracle {
                     if let Some(val) = pairs_map.get(&id) {
                         doc.attributes.insert("pop".into(), val.clone());
-                    } else if mode == DetachedWriteMode::Replace {
+                    } else if mode == ColumnWriteMode::Replace {
                         doc.attributes.remove("pop");
                     }
                 }

@@ -88,7 +88,7 @@ let config = CollectionConfig::new(TreeConfig::new(128, DistanceMetric::Cosine))
     );
 ```
 
-For workloads that only need filtering, faceting, sorting, or BM25 without embeddings, use `CollectionConfig::without_vectors()`. See [Operations & Troubleshooting](11-operations.md#io--concurrency-tuning-collectionconfig) for I/O (`with_direct_io`) and FTS parallelism (`with_fts_parallel_segments`) settings.
+For workloads that only need filtering, faceting, sorting, or BM25 without embeddings, use `CollectionConfig::without_vectors()`. All `filterable = true` attributes and fixed-width scalar attributes (`Bool`, `Int`, `Uint`, `Float`) are stored in sealed `cf_columns` blocks automatically; use `.with_column_attribute(..., true)` / `.with_column(true)` only when you also want fast columnar scans over a non-filterable `String` or array attribute. See [Operations & Troubleshooting](11-operations.md#io--concurrency-tuning-collectionconfig) for `with_block_cache_bytes`, `with_direct_io`, `with_bit_sliced_index`, and `with_fts_parallel_segments`.
 
 Each attribute has two independent switches:
 
@@ -111,12 +111,12 @@ let mut col = Collection::open("./my_collection", config)?;
 
 - **Path does not exist:** it is created and the schema is stored in the database.
 - **Path exists:** the stored schema is compared with your `CollectionConfig`:
-  - every attribute you declare that already exists must have the **same type, `filterable` flag, storage mode (`Inline`/`Detached`), `column` flag, and full-text config**, otherwise `Collection::open` fails with `TreeError::ConfigMismatch { field, expected, actual }`;
-  - **new attributes are added.** Old documents simply read as missing for them. If a new attribute is full-text indexed, existing documents are back-filled into the FTS index during `open`.
+  - every attribute you declare that already exists must have the **same type, `filterable` flag, `column` flag, and full-text config**, otherwise `Collection::open` fails with `TreeError::ConfigMismatch { field, expected, actual }`;
+  - **new attributes are added.** Existing documents read as missing (`Null`) for them until you populate them (for example via `upsert` / `patch`, or [`column_ingest`](12-column-ingest.md) for non-FTS fields).
 - Attributes that are in the database but **not** in your config are kept as-is. Still, pass your complete schema every time so the config in your code stays the source of truth.
 - Vector `dim` and `metric` (and `has_vectors`) must match the stored values.
 
-Things you **cannot** do in place: change an attribute's type, toggle `filterable`, change its `Inline`/`Detached` storage or `column` flag, change its full-text settings, or change `dim`/`metric`. To make such a change, create a new collection and re-ingest (see [Bulk Import](10-bulk-import.md)).
+Things you **cannot** do in place: change an attribute's type, toggle `filterable`, change its `column` flag, change its full-text settings, or change `dim`/`metric`. To make such a change, create a new collection and re-ingest (see [Bulk Import](10-bulk-import.md)).
 
 ## Inspecting a collection
 

@@ -1,18 +1,23 @@
+use super::super::*;
 
 use izzydb_core::config::AttrId;
 use izzydb_core::error::{Result, TreeError};
-use izzydb_core::schema::{
-    AttributeValue, Attributes, CollectionSchema, ColumnStorage,
-};
-use super::super::*;
-
+use izzydb_core::schema::{AttributeValue, Attributes, CollectionSchema};
 
 // ---------------------------------------------------------------------------
 // RowView v3 (`cf_rows`)
 // ---------------------------------------------------------------------------
 
+/// Cursor for decoding bounded row field payloads without copying raw slices.
+///
+/// ```text
+/// let mut reader = ByteReader::new(payload);
+/// let count = reader.read_u32_le("cf_rows array")?;
+/// ```
 pub(super) struct ByteReader<'a> {
+    /// Complete field payload.
     bytes: &'a [u8],
+    /// Next byte offset within the payload.
     off: usize,
 }
 
@@ -59,10 +64,9 @@ impl<'a> ByteReader<'a> {
     }
 }
 
-/// Encode inline document attributes into compact v3 binary form (`cf_rows`) with an
+/// Encode document attributes into compact v3 binary form (`cf_rows`) with an
 /// `AttrId`-sorted offset directory for O(log F) zero-copy field access.
 ///
-/// Detached attributes in `attrs` are skipped (they live in `cf_detached`).
 pub fn encode_row(
     schema: &CollectionSchema,
     attrs: &Attributes,
@@ -76,22 +80,37 @@ pub fn encode_row(
                 name: name.clone(),
                 reason: "attribute is not declared in collection schema".into(),
             })?;
-        if entry.storage == ColumnStorage::Detached {
-            continue;
-        }
+
         items.push((entry.id, val));
     }
     items.sort_unstable_by_key(|&(id, _)| id);
 
-    let count = items.len();
-    let dir_end = ROW_HEADER_LEN + count * ROW_DIR_ENTRY_LEN;
-    let mut buf = Vec::with_capacity(dir_end + count * 12);
-    buf.push(ROW_FORMAT_V3);
-    buf.push(if has_vector { ROW_FLAG_HAS_VECTOR } else { 0 });
-    buf.extend_from_slice(&(count as u16).to_le_bytes());
+    encode_fields(items.into_iter(), ROW_FORMAT_V3, Some(has_vector), schema)
+}
+
+pub(super) fn encode_fields<'a>(
+    items: impl ExactSizeIterator<Item = (AttrId, &'a AttributeValue)>,
+    version: u8,
+    has_vector: Option<bool>,
+    schema: &CollectionSchema,
+) -> Result<Vec<u8>> {
+    let count = u16::try_from(items.len())
+        .map_err(|_| TreeError::InvalidConfig("too many row fields".into()))?;
+    let header_len = if has_vector.is_some() {
+        ROW_HEADER_LEN
+    } else {
+        3
+    };
+    let dir_end = header_len + usize::from(count) * ROW_DIR_ENTRY_LEN;
+    let mut buf = Vec::with_capacity(dir_end);
+    buf.push(version);
+    if let Some(has_vector) = has_vector {
+        buf.push(if has_vector { ROW_FLAG_HAS_VECTOR } else { 0 });
+    }
+    buf.extend_from_slice(&count.to_le_bytes());
     buf.resize(dir_end, 0);
 
-    for (idx, (attr_id, val)) in items.into_iter().enumerate() {
+    for (idx, (attr_id, val)) in items.enumerate() {
         let offset = buf.len() as u32;
         let kind = match val {
             AttributeValue::Null => ROW_VAL_NULL,
@@ -148,7 +167,7 @@ pub fn encode_row(
                 ROW_VAL_UINT_ARRAY
             }
         };
-        let entry_off = ROW_HEADER_LEN + idx * ROW_DIR_ENTRY_LEN;
+        let entry_off = header_len + idx * ROW_DIR_ENTRY_LEN;
         buf[entry_off..entry_off + 2].copy_from_slice(&attr_id.to_le_bytes());
         buf[entry_off + 2] = kind;
         buf[entry_off + 3] = 0;

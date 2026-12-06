@@ -7,7 +7,6 @@ mod validate;
 
 pub use decode_value::*;
 pub use scan::*;
-pub use staging::*;
 use validate::*;
 
 use std::fs::File;
@@ -113,18 +112,31 @@ impl SortItem for DocRowPair {
     }
 }
 
+/// Temporary files and row mappings produced by the Parquet scan for the SST writers.
+///
+/// ```text
+/// rows_read = 100, docs_imported = 98, duplicates_dropped = 2
+/// ```
 pub struct StagedData {
+    /// Number of source rows scanned.
     pub rows_read: u64,
+    /// Number of distinct documents retained for import.
     pub docs_imported: u64,
+    /// Number of rows discarded by duplicate resolution.
     pub duplicates_dropped: u64,
+    /// Dense vector data in staged row order.
     pub vectors_path: PathBuf,
+    /// Document IDs indexed by staged row number.
     pub doc_ids_by_row_path: PathBuf,
+    /// Packed row byte locations indexed by staged row number.
     pub docs_idx_path: PathBuf,
+    /// Shard files holding packed row payloads.
     pub docs_shard_paths: Vec<PathBuf>,
+    /// Staged row numbers in ascending document ID order.
     pub rows_by_doc_id_path: PathBuf,
     /// Dense `RowId` order -> staged Parquet row index (`4 * docs_imported` bytes), when bulk
     /// import assigns cluster-ordered [`RowId`](izzydb_core::config::RowId)s.
     pub rows_by_row_id_path: Option<PathBuf>,
+    /// Staged row numbers retained after duplicate resolution.
     pub live_rows: Vec<u32>,
-    pub has_detached_staging: bool,
 }

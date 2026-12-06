@@ -7,10 +7,10 @@
 
 use izzydb_core::config::{AttrId, SegmentId};
 use izzydb_core::error::Result;
-use izzydb_core::schema::{AttributeType, CollectionSchema, ColumnStorage};
-use izzydb_storage::bsi::{BsiChunkBuilder, BSI_CHUNK_ROWS};
-use izzydb_storage::codec::RowView;
+use izzydb_core::schema::{AttributeType, CollectionSchema};
 use izzydb_storage::TxContext;
+use izzydb_storage::bsi::{BSI_CHUNK_ROWS, BsiChunkBuilder};
+use izzydb_storage::codec::RowView;
 
 /// Ordered numeric inline attributes eligible for a bit-sliced index.
 ///
@@ -31,8 +31,7 @@ pub(crate) fn bsi_specs(schema: &CollectionSchema) -> Vec<BsiSpec> {
         .entries()
         .iter()
         .filter(|e| {
-            e.storage == ColumnStorage::Inline
-                && e.filterable
+            e.filterable
                 && matches!(
                     e.attr_type,
                     AttributeType::Int | AttributeType::Uint | AttributeType::Float

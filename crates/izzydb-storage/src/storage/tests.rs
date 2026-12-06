@@ -1,3 +1,4 @@
+use izzydb_core::config::RowId;
 use super::*;
 use crate::codec::row_key;
 use izzydb_core::schema::CollectionSchema;
@@ -68,4 +69,104 @@ fn test_vectorless_collection_open_and_mismatch() {
         Storage::open(dir.path(), &cfg_vec),
         Err(TreeError::ConfigMismatch { .. })
     ));
+}
+
+#[test]
+fn merge_ssts_are_visible_through_pinned_reads_and_compaction() {
+    use std::collections::BTreeMap;
+
+    use crate::codec::{
+        RowView, SegPosting, column_key, encode_posting_patch, encode_present_attr_key, encode_row,
+        encode_row_patch, make_posting_key,
+    };
+    use crate::column::{ColumnBlockBuilder, ColumnBlockView, encode_column_block_patch};
+    use izzydb_core::schema::{AttributeType, AttributeValue, Attributes};
+
+    let dir = TempDir::new().unwrap();
+    let cfg = CollectionConfig::without_vectors().with_attribute("score", AttributeType::Int, true);
+    let (storage, _, _) = Storage::open(dir.path(), &cfg).unwrap();
+    let schema = CollectionSchema::from_config(&cfg).unwrap();
+    let attr = schema.get_by_name("score").unwrap().id;
+    let row = RowId::new(0, 1);
+    let column = column_key(0, attr, 0);
+    let posting = make_posting_key(&encode_present_attr_key(attr), 0);
+    let old = AttributeValue::Int(10);
+    let new = AttributeValue::Int(42);
+
+    let mut block = ColumnBlockBuilder::new(AttributeType::Int);
+    block.set_attr_value(1, &old).unwrap();
+    let mut batch = storage.new_batch();
+    batch.put_row_bytes(
+        row,
+        &encode_row(&schema, &Attributes::from([("score".into(), old)]), false).unwrap(),
+    );
+    batch.put_column_block(&column, &block.encode());
+    batch.put_attr_posting(&posting, &SegPosting::encode_sorted_locals(&[1]).unwrap());
+    storage.write_batch(batch).unwrap();
+
+    let patches = [
+        (
+            CF_ROWS,
+            row_key(row).to_vec(),
+            encode_row_patch(&BTreeMap::from([(attr, new.clone())]), &schema).unwrap(),
+        ),
+        (
+            CF_COLUMNS,
+            column.to_vec(),
+            encode_column_block_patch(
+                AttributeType::Int,
+                false,
+                &BTreeMap::from([(1, new.clone())]),
+            )
+            .unwrap(),
+        ),
+        (
+            CF_ATTR_POSTINGS,
+            posting.clone(),
+            encode_posting_patch(&[2].into_iter().collect(), &[1].into_iter().collect()),
+        ),
+    ];
+    let staging = TempDir::new().unwrap();
+    for (cf, key, patch) in patches {
+        let path = staging.path().join(format!("{cf}.sst"));
+        let opts = storage.cf_options(cf).unwrap();
+        let mut writer = SstFileWriter::create(&opts);
+        writer.open(&path).unwrap();
+        writer.merge(key, patch).unwrap();
+        writer.finish().unwrap();
+        storage.ingest_sst_files(cf, &[path]).unwrap();
+    }
+
+    let check = || {
+        let bytes = storage.get_row_bytes_pinned(row).unwrap().unwrap();
+        assert_eq!(
+            RowView::parse(&bytes).unwrap().decode_field(attr).unwrap(),
+            Some(new.clone())
+        );
+        let rows = storage.multi_get_row_bytes_pinned(&[row]).unwrap();
+        assert_eq!(rows[0].as_deref(), Some(bytes.as_ref()));
+        let columns = storage
+            .multi_get_column_blocks_pinned(&[(0, attr, 0)], true)
+            .unwrap();
+        assert_eq!(
+            ColumnBlockView::parse(columns[0].as_deref().unwrap())
+                .unwrap()
+                .decode_attr_value(1)
+                .unwrap(),
+            new
+        );
+        assert_eq!(
+            storage
+                .get_attr_posting(&posting)
+                .unwrap()
+                .unwrap()
+                .into_bitmap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+    };
+    check();
+    storage.compact_range_all().unwrap();
+    check();
 }

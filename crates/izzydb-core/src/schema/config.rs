@@ -1,4 +1,4 @@
-//! Column storage mode and attribute/collection configuration.
+//! Attribute and collection configuration.
 
 use crate::config::{AttrId, SegmentConfig, TreeConfig};
 use crate::error::{Result, TreeError};
@@ -6,54 +6,33 @@ use std::collections::HashSet;
 
 use super::*;
 
-/// Where an attribute's values are physically stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(u8)]
-pub enum ColumnStorage {
-    /// Stored inline in the segment row store (`cf_rows`) and transposed into `cf_columns` on seal.
-    #[default]
-    Inline = 0,
-    /// Stored outside the row store in versioned `cf_detached` column blocks.
-    Detached = 1,
-}
-
-impl ColumnStorage {
-    pub fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    pub fn from_u8(val: u8) -> Result<Self> {
-        match val {
-            0 => Ok(Self::Inline),
-            1 => Ok(Self::Detached),
-            other => Err(TreeError::CorruptedData(format!(
-                "unknown ColumnStorage byte: {other}"
-            ))),
-        }
-    }
-}
-
-/// Configuration for a single attribute column in a collection.
+/// Declaration used when opening a collection and reconciling its attribute schema.
+///
+/// ```text
+/// AttributeConfig::new("stock", AttributeType::Uint).filterable(true)
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttributeConfig {
+    /// Name used in documents and queries.
     pub name: String,
+    /// Type of each non-null value.
     pub attr_type: AttributeType,
+    /// Whether to maintain postings and live counts for filtering and facets.
     pub filterable: bool,
+    /// Optional analyzer and full-text index configuration.
     pub full_text_search: Option<FullTextSearchConfig>,
-    pub storage: ColumnStorage,
     /// Opt non-filterable inline strings / string arrays into sealed-segment `cf_columns`.
     pub column: bool,
 }
 
 impl AttributeConfig {
-    /// Create a filterable inline attribute definition.
+    /// Create a filterable attribute definition.
     pub fn new(name: impl Into<String>, attr_type: AttributeType) -> Self {
         Self {
             name: name.into(),
             attr_type,
             filterable: true,
             full_text_search: None,
-            storage: ColumnStorage::Inline,
             column: false,
         }
     }
@@ -67,12 +46,6 @@ impl AttributeConfig {
     /// Enable full-text search indexing and BM25 scoring on this attribute.
     pub fn full_text_search(mut self, config: FullTextSearchConfig) -> Self {
         self.full_text_search = Some(config);
-        self
-    }
-
-    /// Set whether this attribute is stored inline or as a detached column.
-    pub fn storage(mut self, storage: ColumnStorage) -> Self {
-        self.storage = storage;
         self
     }
 
@@ -188,7 +161,6 @@ impl CollectionConfig {
             attr_type,
             filterable,
             full_text_search: None,
-            storage: ColumnStorage::Inline,
             column: false,
         });
         self
@@ -206,25 +178,7 @@ impl CollectionConfig {
             attr_type,
             filterable,
             full_text_search: None,
-            storage: ColumnStorage::Inline,
             column,
-        });
-        self
-    }
-
-    pub fn with_detached_attribute(
-        mut self,
-        name: impl Into<String>,
-        attr_type: AttributeType,
-        filterable: bool,
-    ) -> Self {
-        self.attributes.push(AttributeConfig {
-            name: name.into(),
-            attr_type,
-            filterable,
-            full_text_search: None,
-            storage: ColumnStorage::Detached,
-            column: false,
         });
         self
     }
@@ -246,7 +200,6 @@ impl CollectionConfig {
             attr_type,
             filterable,
             full_text_search: Some(fts),
-            storage: ColumnStorage::Inline,
             column: false,
         });
         self
@@ -280,12 +233,7 @@ impl CollectionConfig {
                     attr.name
                 )));
             }
-            if attr.storage == ColumnStorage::Detached && attr.full_text_search.is_some() {
-                return Err(TreeError::InvalidSchema(format!(
-                    "detached attribute '{}' cannot have full_text_search",
-                    attr.name
-                )));
-            }
+
             if let Some(fts) = &attr.full_text_search {
                 fts.validate(&attr.name, attr.attr_type)?;
             }

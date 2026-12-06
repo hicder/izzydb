@@ -1,28 +1,36 @@
 use rocksdb::WriteBatch;
 
-use izzydb_core::config::{AttrId, ColumnGen, DocId, NodeId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentId, SkipChunk, TermId};
+use izzydb_core::config::{
+    AttrId, DocId, NodeId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentId, SkipChunk, TermId,
+};
 use izzydb_core::schema::CollectionSchema;
 
 use crate::codec::{
-    ATTR_COUNT_TAG, DETACHED_COUNT_TAG, DETACHED_META_TAG, DETACHED_OVERWRITTEN_TAG, DetachedMeta,
-    FTS_DOC_LEN_TAG, INTERNAL_NODE_TAG, Manifest, SEG_DELETES_TAG, SEG_META_TAG, SegmentMeta,
-    ZONE_TAG, ZoneEntry, detached_meta_key, detached_overwritten_key, doc_id_block_key,
-    doc_len_key_coord, encode_doc_id_block, fts_block_key_coord, fts_chunk_key_coord, row_key,
-    seg_deletes_key, seg_meta_key, vector_chunk_key, rabitq_chunk_key, zone_key,
+    ATTR_COUNT_TAG, FTS_DOC_LEN_TAG, INTERNAL_NODE_TAG, Manifest, SEG_DELETES_TAG, SEG_META_TAG,
+    SegmentMeta, ZONE_TAG, ZoneEntry, doc_id_block_key, doc_len_key_coord, encode_doc_id_block,
+    fts_block_key_coord, fts_chunk_key_coord, rabitq_chunk_key, row_key, seg_deletes_key,
+    seg_meta_key, vector_chunk_key, zone_key,
 };
 use crate::node::{AnnMeta, PackedInternalNode, PackedLeafNode, encode_f32_slice};
 
 use super::{
-    ANN_META_KEY, CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_DETACHED, CF_DETACHED_POSTINGS,
-    CF_FTS_POSITIONS, CF_FTS_POSTINGS, CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_LEAF_ENTRIES,
-    CF_NODE_SUMMARIES, CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS,
-    DROPPED_SEGMENTS_KEY, FTS_META_KEY, MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY, Storage,
-    doc_key, node_key, tagged_key,
+    ANN_META_KEY, CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_FTS_POSITIONS, CF_FTS_POSTINGS,
+    CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_LEAF_ENTRIES, CF_NODE_SUMMARIES, CF_RABITQ_CODES,
+    CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS, DROPPED_SEGMENTS_KEY, FTS_META_KEY,
+    MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY, Storage, doc_key, node_key, tagged_key,
 };
 
-/// Typed wrapper around `rocksdb::WriteBatch` for atomic v3 storage mutations.
+/// Typed wrapper for staging atomic RocksDB mutations across the collection's column families.
+///
+/// ```text
+/// let mut batch = storage.new_batch();
+/// batch.merge_row(row, &patch);
+/// storage.write_batch(batch)?;
+/// ```
 pub struct StorageBatch<'a> {
+    /// Resolves column-family handles for the batch.
     pub(super) storage: &'a Storage,
+    /// Writes, deletes, and merge operands queued for RocksDB.
     pub(super) batch: WriteBatch,
 }
 
@@ -30,6 +38,23 @@ impl<'a> StorageBatch<'a> {
     fn put_cf(&mut self, cf_name: &str, key: &[u8], val: &[u8]) {
         let cf = self.storage.db.cf_handle(cf_name).unwrap();
         self.batch.put_cf(cf, key, val);
+    }
+
+    fn merge_cf(&mut self, cf_name: &str, key: &[u8], patch: &[u8]) {
+        let cf = self.storage.db.cf_handle(cf_name).unwrap();
+        self.batch.merge_cf(cf, key, patch);
+    }
+
+    pub fn merge_row(&mut self, row: RowId, patch: &[u8]) {
+        self.merge_cf(CF_ROWS, &row_key(row), patch);
+    }
+
+    pub fn merge_column_block(&mut self, key: &[u8; 10], patch: &[u8]) {
+        self.merge_cf(CF_COLUMNS, key, patch);
+    }
+
+    pub fn merge_attr_posting(&mut self, key: &[u8], patch: &[u8]) {
+        self.merge_cf(CF_ATTR_POSTINGS, key, patch);
     }
 
     fn delete_cf(&mut self, cf_name: &str, key: &[u8]) {
@@ -93,33 +118,6 @@ impl<'a> StorageBatch<'a> {
         self.batch.delete(zone_key(seg, attr_id, tag));
     }
 
-    pub fn put_detached_meta(&mut self, attr_id: AttrId, meta: &DetachedMeta) {
-        let _ = DETACHED_META_TAG;
-        self.batch.put(detached_meta_key(attr_id), meta.encode());
-    }
-
-    pub fn put_detached_overwritten(
-        &mut self,
-        attr_id: AttrId,
-        col_gen: ColumnGen,
-        seg: SegmentId,
-        bytes: &[u8],
-    ) {
-        let _ = DETACHED_OVERWRITTEN_TAG;
-        self.batch
-            .put(detached_overwritten_key(attr_id, col_gen, seg), bytes);
-    }
-
-    pub fn delete_detached_overwritten(
-        &mut self,
-        attr_id: AttrId,
-        col_gen: ColumnGen,
-        seg: SegmentId,
-    ) {
-        self.batch
-            .delete(detached_overwritten_key(attr_id, col_gen, seg));
-    }
-
     pub fn put_internal_node(&mut self, node_id: NodeId, node: &PackedInternalNode) {
         let key = tagged_key::<5>(INTERNAL_NODE_TAG, &node_key(node_id));
         self.batch
@@ -150,6 +148,10 @@ impl<'a> StorageBatch<'a> {
 
     pub fn delete_node_summary(&mut self, node_id: NodeId) {
         self.delete_cf(CF_NODE_SUMMARIES, &node_key(node_id));
+    }
+
+    pub fn delete_bsi_plane(&mut self, seg: SegmentId, attr_id: AttrId, chunk: u32, plane: u8) {
+        self.delete_cf(CF_BSI, &crate::bsi::bsi_key(seg, attr_id, chunk, plane));
     }
 
     pub fn put_bsi_plane(
@@ -223,22 +225,6 @@ impl<'a> StorageBatch<'a> {
         self.put_cf(CF_COLUMNS, key, bytes);
     }
 
-    pub fn put_detached_block(&mut self, key: &[u8; 14], bytes: &[u8]) {
-        self.put_cf(CF_DETACHED, key, bytes);
-    }
-
-    pub fn delete_detached_block(&mut self, key: &[u8; 14]) {
-        self.delete_cf(CF_DETACHED, key);
-    }
-
-    pub fn put_detached_posting(&mut self, key: &[u8], bytes: &[u8]) {
-        self.put_cf(CF_DETACHED_POSTINGS, key, bytes);
-    }
-
-    pub fn delete_detached_posting(&mut self, key: &[u8]) {
-        self.delete_cf(CF_DETACHED_POSTINGS, key);
-    }
-
     pub fn put_attr_count(&mut self, attr_key: &[u8], count: u64) {
         let mut key = Vec::with_capacity(1 + attr_key.len());
         key.push(ATTR_COUNT_TAG);
@@ -250,20 +236,6 @@ impl<'a> StorageBatch<'a> {
         let mut key = Vec::with_capacity(1 + attr_key.len());
         key.push(ATTR_COUNT_TAG);
         key.extend_from_slice(attr_key);
-        self.batch.delete(key);
-    }
-
-    pub fn put_detached_count(&mut self, suffix: &[u8], count: u64) {
-        let mut key = Vec::with_capacity(1 + suffix.len());
-        key.push(DETACHED_COUNT_TAG);
-        key.extend_from_slice(suffix);
-        self.batch.put(key, count.to_le_bytes());
-    }
-
-    pub fn delete_detached_count(&mut self, suffix: &[u8]) {
-        let mut key = Vec::with_capacity(1 + suffix.len());
-        key.push(DETACHED_COUNT_TAG);
-        key.extend_from_slice(suffix);
         self.batch.delete(key);
     }
 

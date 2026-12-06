@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use izzydb_core::config::{AttrId, ColumnGen, RowId, SegmentId};
+use izzydb_core::config::{AttrId, RowId, SegmentId};
 use izzydb_core::error::{Result, TreeError};
-use izzydb_core::schema::{CollectionSchema, ColumnStorage, ScalarValue};
+use izzydb_core::schema::{CollectionSchema, ScalarValue};
 use izzydb_storage::codec::{RowView, SEG_FLAG_HAS_COLUMNS, SegmentState};
 use izzydb_storage::column::ColumnBlockView;
 use izzydb_storage::{SegmentTableSnapshot, Storage};
@@ -103,53 +103,38 @@ impl AttrReader for RowStoreReader<'_> {
     }
 }
 
-/// Phase 7 & 8 `AttrReader`: reads sealed segments with `SEG_FLAG_HAS_COLUMNS` from `cf_columns`
-/// and detached attributes from `cf_detached` at `current_gen`, automatically falling back to
+/// `ColumnReader`: reads sealed segments with `SEG_FLAG_HAS_COLUMNS` from `cf_columns`
+/// and falls back to
 /// `cf_rows` for open or un-columnarized inline segments. It reads through the query's
-/// [`PlanContext`], so it sees the same segments and detached generations as the plan.
+/// [`PlanContext`], so it sees the same segments as the plan.
 ///
 /// ```text
 /// let reader = ColumnReader::new(&ctx);
 /// reader.read_scalars(price, &sorted_rows, &mut values)?;
 /// ```
 pub(crate) struct ColumnReader<'a> {
-    /// Storage the column, detached and row blocks are read from.
+    /// Storage the column and row blocks are read from.
     storage: &'a Storage,
-    /// Schema deciding which attributes are columnar or detached.
+    /// Schema deciding which attributes are columnar.
     schema: &'a CollectionSchema,
     /// The query's segment snapshot, deciding which segments have columns.
     snap: Arc<SegmentTableSnapshot>,
     /// Reader for rows whose segment cannot serve the attribute from columns.
     row_fallback: RowStoreReader<'a>,
-    /// The query's current generation per detached attribute.
-    detached_gens: HashMap<AttrId, ColumnGen>,
     /// Read inline attributes from rows even where columns exist (testing and benchmarks).
     force_rows: bool,
 }
 
 impl<'a> ColumnReader<'a> {
-    /// A reader over the query's snapshot and detached generations.
+    /// A reader over the query's snapshot.
     pub(crate) fn new(ctx: &PlanContext<'a>) -> Self {
         Self {
             storage: ctx.storage,
             schema: ctx.schema,
             snap: Arc::clone(&ctx.snap),
             row_fallback: RowStoreReader::new(ctx.storage),
-            detached_gens: ctx.detached_gens.clone(),
             force_rows: force_row_fallback_enabled(),
         }
-    }
-
-    #[inline]
-    pub(crate) fn is_detached(&self, attr: AttrId) -> bool {
-        self.schema
-            .get_by_id(attr)
-            .is_some_and(|e| e.storage == ColumnStorage::Detached)
-    }
-
-    #[inline]
-    pub(crate) fn detached_gen(&self, attr: AttrId) -> ColumnGen {
-        self.detached_gens.get(&attr).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -157,9 +142,7 @@ impl<'a> ColumnReader<'a> {
         let Some(entry) = self.schema.get_by_id(attr) else {
             return false;
         };
-        if entry.storage == ColumnStorage::Detached {
-            return true;
-        }
+
         if self.force_rows || !entry.is_columnar() {
             return false;
         }
@@ -194,20 +177,9 @@ impl<'a> ColumnReader<'a> {
         attr: AttrId,
         coords: &[(SegmentId, u32)],
     ) -> Result<Vec<Option<izzydb_storage::DBPinnableSlice<'_>>>> {
-        if self.is_detached(attr) {
-            let g = self.detached_gen(attr);
-            let keys: Vec<(AttrId, ColumnGen, SegmentId, u32)> = coords
-                .iter()
-                .map(|&(seg, blk)| (attr, g, seg, blk))
-                .collect();
-            self.storage.multi_get_detached_blocks_pinned(&keys, true)
-        } else {
-            let keys: Vec<(SegmentId, AttrId, u32)> = coords
-                .iter()
-                .map(|&(seg, blk)| (seg, attr, blk))
-                .collect();
-            self.storage.multi_get_column_blocks_pinned(&keys, true)
-        }
+        let keys: Vec<(SegmentId, AttrId, u32)> =
+            coords.iter().map(|&(seg, blk)| (seg, attr, blk)).collect();
+        self.storage.multi_get_column_blocks_pinned(&keys, true)
     }
 }
 

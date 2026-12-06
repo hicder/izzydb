@@ -123,16 +123,29 @@ impl SortItem for FtsPostingItem {
     }
 }
 
+/// Outputs of the sealed-segment build pass for offline import and append.
+///
+/// ```text
+/// cf_files["cf_rows"] lists the packed-row SSTs to ingest.
+/// ```
 pub struct SegmentPassOutputs {
+    /// External SSTs grouped by target column family.
     pub cf_files: BTreeMap<String, Vec<SstFileInfo>>,
+    /// Metadata for freshly generated sealed segments.
     pub seg_metas: Vec<(SegmentId, SegmentMeta)>,
+    /// Per-segment bounds for ordered attributes.
     pub zones: Vec<(SegmentId, AttrId, u8, ZoneEntry)>,
+    /// Segment-scoped document lengths for BM25 normalization.
     pub doc_len_blocks: Vec<(AttrId, RowBlock, Vec<u8>)>,
+    /// Live count additions for encoded attribute values.
     pub attr_count_deltas: Vec<(Vec<u8>, u64)>,
-    pub detached_count_deltas: Vec<(Vec<u8>, u64)>,
+    /// Per-attribute text scoring statistics.
     pub fts_attr_stats: BTreeMap<AttrId, AttrFtsStats>,
+    /// New term dictionary entries.
     pub new_fts_terms: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Frequency additions for already known terms.
     pub updated_fts_terms: Vec<FtsTermAppendDelta>,
+    /// First term ID available after the build.
     pub next_fts_term_id: u32,
 }
 

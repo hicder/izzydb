@@ -6,18 +6,10 @@ use izzydb_core::error::Result;
 use izzydb_storage::codec::{
     SEG_FLAG_HAS_COLUMNS, SegmentState,
 };
-use izzydb_storage::TxContext;
 
-use crate::compaction::{
-    self, CompactionHookStage, CompactionOptions, CompactionStats,
-};
-use crate::detached::{
-    self,
-};
-use crate::tree::{
-    MaintenanceOptions, MaintenanceStats, VacuumBudget, VacuumStats, vacuum_ann_storage, verify_tree_invariants,
-};
 use crate::TreeStats;
+use crate::compaction::{self, CompactionHookStage, CompactionOptions, CompactionStats};
+use crate::tree::{MaintenanceOptions, MaintenanceStats, VacuumBudget, VacuumStats, vacuum_ann_storage, verify_tree_invariants};
 
 use super::*;
 
@@ -61,7 +53,7 @@ impl Collection {
     }
 
     /// Run background maintenance: build deferred `cf_columns`, vacuum ANN if stale ratio exceeds
-    /// threshold, compact eligible segments, rebuild fragmented detached columns, and tighten FTS
+    /// threshold, compact eligible segments, and tighten FTS
     /// stats when segments were forwarded/retired.
     pub fn maintenance(&mut self, opts: MaintenanceOptions) -> Result<MaintenanceStats> {
         let mut stats = MaintenanceStats::default();
@@ -104,18 +96,12 @@ impl Collection {
                 stats.vacuum = Some(self.vacuum_ann(opts.vacuum_budget)?);
             }
         }
-        let has_pending_detached = self
-            .storage
-            .all_detached_metas()?
-            .into_iter()
-            .any(|(_, m)| m.pending_gen != 0);
-        if !has_pending_detached {
+        {
             stats.compaction = self.compact(opts.compaction)?;
             if stats.compaction.segments_forwarded > 0 || stats.compaction.segments_retired > 0 {
                 self.compact_fts_stats()?;
             }
         }
-        stats.detached_rebuilt = detached::rebuild_fragmented_detached_columns(self)?;
         Ok(stats)
     }
 

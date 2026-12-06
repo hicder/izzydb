@@ -5,7 +5,8 @@ use std::path::Path;
 
 
 use izzydb::codec::{
-    ATTR_COUNT_TAG, DETACHED_COUNT_TAG, FTS_DOC_LEN_TAG, INTERNAL_NODE_TAG, Manifest, doc_len_key_coord, seg_meta_key, zone_key,
+    ATTR_COUNT_TAG, FTS_DOC_LEN_TAG, INTERNAL_NODE_TAG, Manifest, doc_len_key_coord, seg_meta_key,
+    zone_key,
 };
 use izzydb::config::{
     NodeId, SegmentConfig, TreeConfig,
@@ -119,7 +120,6 @@ pub fn emit_empty_import_ssts(
             vectors_mmap,
             docs_idx_mmap,
             docs_shards,
-            staged.has_detached_staging,
             schema,
             target_sst_bytes,
             pool,
@@ -133,7 +133,6 @@ pub fn emit_empty_import_ssts(
     }
 
     let num_segs = n_docs.div_ceil(seal_rows) as u32;
-    let empty_gen_map = HashMap::new();
     let empty_existing_terms = HashMap::new();
     let rabitq_zero_ref: Vec<f32> = if has_vectors {
         vec![0.0f32; vec_cfg.map_or(0, |v| v.dim)]
@@ -161,7 +160,6 @@ pub fn emit_empty_import_ssts(
         has_vectors,
         vec_cfg.map_or(0, |v| v.dim),
         rabitq_ctx,
-        &empty_gen_map,
         &empty_existing_terms,
         0,
         true,
@@ -239,12 +237,6 @@ pub fn emit_empty_import_ssts(
     // 0x06 Attribute counts sorted by cluster_key.
     for (cluster_key, count) in seg_out.attr_count_deltas {
         let key = tagged_vec(ATTR_COUNT_TAG, &cluster_key);
-        def_sink.put(&key, &count.to_le_bytes())?;
-    }
-
-    // 0x07 Detached counts sorted by count_suffix.
-    for (count_suffix, count) in seg_out.detached_count_deltas {
-        let key = tagged_vec(DETACHED_COUNT_TAG, &count_suffix);
         def_sink.put(&key, &count.to_le_bytes())?;
     }
 

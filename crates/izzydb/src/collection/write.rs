@@ -1,7 +1,7 @@
 //! Mutations: upsert, patch, delete, filter-based updates, and the transactional helpers behind them.
 
 
-use izzydb_core::config::{AttrId, DocId, NodeId, RowId};
+use izzydb_core::config::{DocId, NodeId, RowId};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::filter::Filter;
 use izzydb_core::schema::{AttributeValue, Attributes, CollectionSchema};
@@ -13,9 +13,6 @@ use izzydb_storage::node::{AnnMeta, PackedInternalNode};
 use izzydb_storage::TxContext;
 
 use crate::attr_index::AttributeIndex;
-use crate::detached::{
-    self,
-};
 use crate::filter_plan::{FilterPlanTrace, materialize};
 use crate::planner::{CostParams, ExecStats, FilterQuery};
 use crate::fts_index::FtsIndex;
@@ -33,10 +30,8 @@ impl Collection {
         attributes: Attributes,
     ) -> Result<()> {
         self.schema.validate_attributes(&attributes)?;
-        let (inline_attrs, detached_updates) =
-            detached::partition_attributes(&self.schema, &attributes);
         let prepared_vec = self.prepare_optional_vector(embedding)?;
-        let new_row_bytes = encode_row(&self.schema, &inline_attrs, prepared_vec.is_some())?;
+        let new_row_bytes = encode_row(&self.schema, &attributes, prepared_vec.is_some())?;
 
         let hooks = collect_hooks(self.ann.as_ref(), &self.attr_index, &self.fts_index);
         let mut tx = TxContext::new(
@@ -53,7 +48,6 @@ impl Collection {
             id,
             prepared_vec.as_deref(),
             new_row_bytes,
-            &detached_updates,
             &hooks,
         )?;
         if changed {
@@ -73,11 +67,9 @@ impl Collection {
         let mut prepared = Vec::with_capacity(docs.len());
         for doc in docs {
             self.schema.validate_attributes(&doc.attributes)?;
-            let (inline_attrs, detached_updates) =
-                detached::partition_attributes(&self.schema, &doc.attributes);
             let pvec = self.prepare_optional_vector(doc.embedding.as_deref())?;
-            let row_bytes = encode_row(&self.schema, &inline_attrs, pvec.is_some())?;
-            prepared.push((doc.id, pvec, row_bytes, detached_updates));
+            let row_bytes = encode_row(&self.schema, &doc.attributes, pvec.is_some())?;
+            prepared.push((doc.id, pvec, row_bytes));
         }
 
         let hooks = collect_hooks(self.ann.as_ref(), &self.attr_index, &self.fts_index);
@@ -89,7 +81,7 @@ impl Collection {
             self.ann_meta.clone(),
         );
         let mut any_changed = false;
-        for (id, pvec, row_bytes, detached_updates) in prepared {
+        for (id, pvec, row_bytes) in prepared {
             if upsert_one_in_tx(
                 &self.segments,
                 &self.schema,
@@ -97,7 +89,6 @@ impl Collection {
                 id,
                 pvec.as_deref(),
                 row_bytes,
-                &detached_updates,
                 &hooks,
             )? {
                 any_changed = true;
@@ -114,8 +105,6 @@ impl Collection {
     /// Apply a partial update (`DocumentPatch`) to an existing document atomically.
     pub fn patch(&mut self, id: DocId, patch: DocumentPatch) -> Result<()> {
         self.schema.validate_attributes(&patch.attributes)?;
-        let (inline_attrs, detached_updates) =
-            detached::partition_attributes(&self.schema, &patch.attributes);
         let prepared_vec = self.prepare_optional_vector(patch.embedding.as_deref())?;
 
         let hooks = collect_hooks(self.ann.as_ref(), &self.attr_index, &self.fts_index);
@@ -132,8 +121,7 @@ impl Collection {
             &mut tx,
             id,
             prepared_vec.as_deref(),
-            &inline_attrs,
-            &detached_updates,
+            &patch.attributes,
             &hooks,
         )?;
         if changed {
@@ -150,12 +138,10 @@ impl Collection {
             return Ok(());
         }
         let mut prepared_vecs = Vec::with_capacity(patches.len());
-        let mut split_attrs = Vec::with_capacity(patches.len());
         let mut doc_ids = Vec::with_capacity(patches.len());
         for &(id, ref patch) in patches {
             self.schema.validate_attributes(&patch.attributes)?;
             prepared_vecs.push(self.prepare_optional_vector(patch.embedding.as_deref())?);
-            split_attrs.push(detached::partition_attributes(&self.schema, &patch.attributes));
             doc_ids.push(id);
         }
 
@@ -175,17 +161,14 @@ impl Collection {
             self.ann_meta.clone(),
         );
         let mut any_changed = false;
-        for ((&(id, _), pv), (inline_attrs, detached_updates)) in
-            patches.iter().zip(prepared_vecs.iter()).zip(split_attrs.iter())
-        {
+        for ((id, patch), pv) in patches.iter().zip(&prepared_vecs) {
             if apply_patch_in_tx(
                 &self.segments,
                 &self.schema,
                 &mut tx,
-                id,
+                *id,
                 pv.as_deref(),
-                inline_attrs,
-                detached_updates,
+                &patch.attributes,
                 &hooks,
             )? {
                 any_changed = true;
@@ -218,9 +201,14 @@ impl Collection {
         let old_view = RowView::parse(&old_bytes)?;
         self.segments.tombstone(&mut tx, old_row)?;
         for hook in &hooks {
-            hook.on_delete(&mut tx, &self.schema, old_row, &old_view, old_view.has_vector())?;
+            hook.on_delete(
+                &mut tx,
+                &self.schema,
+                old_row,
+                &old_view,
+                old_view.has_vector(),
+            )?;
         }
-        detached::delete_detached_in_tx(&mut tx, &self.schema, old_row)?;
         tx.delete_id_map(id);
         let (manifest, ann_meta) = tx.commit()?;
         self.manifest = manifest;
@@ -263,9 +251,14 @@ impl Collection {
             let old_view = RowView::parse(&old_bytes)?;
             self.segments.tombstone(&mut tx, old_row)?;
             for hook in &hooks {
-                hook.on_delete(&mut tx, &self.schema, old_row, &old_view, old_view.has_vector())?;
+                hook.on_delete(
+                    &mut tx,
+                    &self.schema,
+                    old_row,
+                    &old_view,
+                    old_view.has_vector(),
+                )?;
             }
-            detached::delete_detached_in_tx(&mut tx, &self.schema, old_row)?;
             tx.delete_id_map(doc_id);
         }
         let (manifest, ann_meta) = tx.commit()?;
@@ -304,8 +297,6 @@ impl Collection {
     pub fn update_by_filter(&mut self, filter: &Filter, patch: &DocumentPatch) -> Result<u64> {
         filter.validate(&self.schema)?;
         self.schema.validate_attributes(&patch.attributes)?;
-        let (inline_attrs, detached_updates) =
-            detached::partition_attributes(&self.schema, &patch.attributes);
         let prepared_vec = self.prepare_optional_vector(patch.embedding.as_deref())?;
 
         let doc_ids = self.resolve_filter_doc_ids(filter)?;
@@ -331,8 +322,7 @@ impl Collection {
                     &mut tx,
                     id,
                     prepared_vec.as_deref(),
-                    &inline_attrs,
-                    &detached_updates,
+                    &patch.attributes,
                     &hooks,
                 )? {
                     any_changed = true;
@@ -385,7 +375,6 @@ impl<'a> BulkTxHelper<'a> {
         for hook in &hooks {
             hook.on_delete(tx, self.schema, old_row, &old_view, old_view.has_vector())?;
         }
-        detached::delete_detached_in_tx(tx, self.schema, old_row)?;
         Ok(())
     }
 
@@ -478,7 +467,6 @@ fn upsert_one_in_tx(
     id: DocId,
     prepared_vec: Option<&[f32]>,
     new_row_bytes: Vec<u8>,
-    detached_updates: &[(AttrId, AttributeValue)],
     hooks: &[&dyn RowIndexHook],
 ) -> Result<bool> {
     let prev_row = tx.get_id_map(id)?;
@@ -490,19 +478,12 @@ fn upsert_one_in_tx(
         if old_bytes == new_row_bytes
             && vectors_bitwise_equal(tx, old_row, old_view.has_vector(), prepared_vec)?
         {
-            return detached::apply_detached_write_on_existing_row(
-                tx,
-                schema,
-                old_row,
-                detached_updates,
-                true,
-            );
+            return Ok(false);
         }
         segments.tombstone(tx, old_row)?;
         for hook in hooks {
             hook.on_delete(tx, schema, old_row, &old_view, old_view.has_vector())?;
         }
-        detached::delete_detached_in_tx(tx, schema, old_row)?;
     }
 
     let new_row = segments.alloc_row(tx)?;
@@ -512,7 +493,6 @@ fn upsert_one_in_tx(
     for hook in hooks {
         hook.on_insert(tx, schema, new_row, &new_view, prepared_vec, prev_row)?;
     }
-    detached::write_detached_on_new_row(tx, schema, None, new_row, detached_updates, false)?;
     segments.maybe_seal(tx, schema, hooks)?;
     Ok(true)
 }
@@ -524,8 +504,7 @@ fn apply_patch_in_tx(
     tx: &mut TxContext<'_>,
     id: DocId,
     prepared_vec: Option<&[f32]>,
-    inline_patch_attrs: &Attributes,
-    detached_updates: &[(AttrId, AttributeValue)],
+    patch_attrs: &Attributes,
     hooks: &[&dyn RowIndexHook],
 ) -> Result<bool> {
     let Some(old_row) = tx.get_id_map(id)? else {
@@ -546,7 +525,7 @@ fn apply_patch_in_tx(
         None => None,
     };
 
-    let inline_changed_bytes: Option<Vec<u8>> = if inline_patch_attrs.is_empty() {
+    let changed_bytes: Option<Vec<u8>> = if patch_attrs.is_empty() {
         if vectors_bitwise_equal(tx, old_row, old_view.has_vector(), effective_vec.as_deref())? {
             None
         } else {
@@ -566,7 +545,7 @@ fn apply_patch_in_tx(
                 merged.insert(entry.name.clone(), val);
             }
         }
-        for (name, val) in inline_patch_attrs {
+        for (name, val) in patch_attrs {
             if matches!(val, AttributeValue::Null) {
                 merged.remove(name);
             } else {
@@ -583,17 +562,8 @@ fn apply_patch_in_tx(
         }
     };
 
-    let Some(new_row_bytes) = inline_changed_bytes else {
-        if detached_updates.is_empty() {
-            return Ok(false);
-        }
-        return detached::apply_detached_write_on_existing_row(
-            tx,
-            schema,
-            old_row,
-            detached_updates,
-            false,
-        );
+    let Some(new_row_bytes) = changed_bytes else {
+        return Ok(false);
     };
 
     segments.tombstone(tx, old_row)?;
@@ -615,14 +585,6 @@ fn apply_patch_in_tx(
             Some(old_row),
         )?;
     }
-    detached::write_detached_on_new_row(
-        tx,
-        schema,
-        Some(old_row),
-        new_row,
-        detached_updates,
-        true,
-    )?;
     segments.maybe_seal(tx, schema, hooks)?;
     Ok(true)
 }

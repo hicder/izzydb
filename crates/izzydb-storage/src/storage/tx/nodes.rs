@@ -107,6 +107,10 @@ impl <'a> TxContext<'a> {
     }
 
     /// Stage one BSI plane (`seg || attr || chunk || plane`) inside this transaction.
+    pub fn delete_bsi_plane(&mut self, seg: SegmentId, attr_id: AttrId, chunk: u32, plane: u8) {
+        self.dirty_bsi.insert((attr_id, seg, chunk, plane), None);
+    }
+
     pub fn put_bsi_plane_bytes(
         &mut self,
         seg: izzydb_core::config::SegmentId,

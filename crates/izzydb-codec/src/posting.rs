@@ -480,7 +480,7 @@ impl<'a> RoaringLayout<'a> {
     }
 }
 
-// SegPosting (`cf_attr_postings`, `cf_detached_postings`)
+// SegPosting (`cf_attr_postings`)
 // ---------------------------------------------------------------------------
 
 /// Segment-local posting set (`LocalId`s within one segment).
@@ -715,6 +715,76 @@ impl<'a> SegPostingView<'a> {
 }
 
 // ---------------------------------------------------------------------------
+
+/// Encode a sorted, disjoint set of additions and removals for a segment posting.
+pub fn encode_posting_patch(add: &RoaringBitmap, remove: &RoaringBitmap) -> Vec<u8> {
+    let mut bytes = vec![1];
+    for locals in [add, remove] {
+        bytes.extend_from_slice(&(locals.len() as u32).to_le_bytes());
+        for local in locals {
+            bytes.extend_from_slice(&local.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+fn decode_posting_patch(bytes: &[u8]) -> Option<(RoaringBitmap, RoaringBitmap)> {
+    fn read_locals(bytes: &mut &[u8]) -> Option<RoaringBitmap> {
+        let (count, rest) = bytes.split_first_chunk::<4>()?;
+        let len = (u32::from_le_bytes(*count) as usize).checked_mul(4)?;
+        let (locals, tail) = rest.split_at_checked(len)?;
+        *bytes = tail;
+        RoaringBitmap::from_sorted_iter(
+            locals
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes),
+        )
+        .ok()
+    }
+    let (version, mut bytes) = bytes.split_first()?;
+    if *version != 1 {
+        return None;
+    }
+    let add = read_locals(&mut bytes)?;
+    let remove = read_locals(&mut bytes)?;
+    (bytes.is_empty() && add.is_disjoint(&remove)).then_some((add, remove))
+}
+
+/// Apply ordered changes to a materialized posting.
+pub fn merge_posting_patches<'a>(
+    base: Option<&[u8]>,
+    operands: impl IntoIterator<Item = &'a [u8]>,
+) -> Option<Vec<u8>> {
+    let mut locals = match base {
+        Some(base) => SegPosting::decode(base).ok()?.into_bitmap(),
+        None => RoaringBitmap::new(),
+    };
+    for bytes in operands {
+        let (add, remove) = decode_posting_patch(bytes)?;
+        locals -= remove;
+        locals |= add;
+    }
+    SegPosting::from_bitmap(locals).encode().ok()
+}
+
+/// Compose posting changes while retaining removals that still affect the base.
+pub fn combine_posting_patches<'a>(
+    operands: impl IntoIterator<Item = &'a [u8]>,
+) -> Option<Vec<u8>> {
+    let mut add = RoaringBitmap::new();
+    let mut remove = RoaringBitmap::new();
+    for bytes in operands {
+        let (new_add, new_remove) = decode_posting_patch(bytes)?;
+        add -= &new_remove;
+        remove -= &new_add;
+        add |= new_add;
+        remove |= new_remove;
+    }
+    Some(encode_posting_patch(&add, &remove))
+}
 
 #[cfg(test)]
 mod tests {

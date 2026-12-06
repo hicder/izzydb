@@ -74,12 +74,18 @@ impl Default for MaintenanceOptions {
     }
 }
 
-/// Outcome of a [`Collection::maintenance`] pass.
+/// Outcome of a collection maintenance pass for inspecting work performed.
+///
+/// ```text
+/// stats.compaction.segments_retired
+/// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MaintenanceStats {
+    /// ANN cleanup work, when a vacuum ran.
     pub vacuum: Option<VacuumStats>,
+    /// Number of deferred sealed segments whose column blocks were built.
     pub columns_built: usize,
-    pub detached_rebuilt: usize,
+    /// Segment compaction and retirement totals.
     pub compaction: crate::compaction::CompactionStats,
 }
 

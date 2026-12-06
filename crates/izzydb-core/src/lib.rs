@@ -13,9 +13,9 @@ pub mod schema;
 pub mod simd;
 
 pub use config::{
-    AttrId, ColumnGen, DEFAULT_SEAL_ROWS, DistanceMetric, DocId, FTS_BLOCK_SIZE, LocalId,
-    MAX_SEGMENT_ROWS, NodeId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentConfig, SegmentId,
-    SkipChunk, TermId, TreeConfig,
+    AttrId, DEFAULT_SEAL_ROWS, DistanceMetric, DocId, FTS_BLOCK_SIZE, LocalId, MAX_SEGMENT_ROWS,
+    NodeId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentConfig, SegmentId, SkipChunk, TermId,
+    TreeConfig,
 };
 pub use error::{Result, TreeError};
 pub use facet::{
@@ -36,5 +36,5 @@ pub use rank::{
 pub use rowset::{Liveness, RowSet, RowSetCursor};
 pub use schema::{
     AttributeConfig, AttributeType, AttributeValue, Attributes, CollectionConfig, CollectionSchema,
-    ColumnStorage, FullTextSearchConfig, Language, ScalarValue, Tokenizer,
+    FullTextSearchConfig, Language, ScalarValue, Tokenizer,
 };

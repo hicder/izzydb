@@ -46,7 +46,6 @@ pub(super) fn ingest_ssts_checked(
                     attr_type: entry.attr_type,
                     filterable: entry.filterable,
                     full_text_search: entry.full_text_search.clone(),
-                    storage: entry.storage,
                     column: entry.column,
                 });
             }

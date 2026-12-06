@@ -48,6 +48,27 @@ impl <'a> TxContext<'a> {
         self.dirty_rows.insert(row, Some(bytes));
     }
 
+    /// Stage a row patch and its materialized value for derived-index reads in this transaction.
+    pub fn merge_row(&mut self, row: RowId, patch: Vec<u8>, materialized: Vec<u8>) {
+        self.row_patches.insert(row, patch);
+        self.put_row_bytes(row, materialized);
+    }
+
+    pub fn merge_column_block(&mut self, key: [u8; 10], patch: Vec<u8>) {
+        self.column_patches.insert(key, patch);
+    }
+
+    pub fn merge_attr_posting(&mut self, key: Vec<u8>, local: u32, present: bool) {
+        let (add, remove) = self.posting_patches.entry(key).or_default();
+        if present {
+            remove.remove(local);
+            add.insert(local);
+        } else {
+            add.remove(local);
+            remove.insert(local);
+        }
+    }
+
     pub fn delete_row(&mut self, row: RowId) {
         self.dirty_rows.insert(row, None);
     }

@@ -99,6 +99,26 @@ impl AttrPostingCache {
 pub const ATTR_POSTING_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 impl Storage {
+    /// Evict decoded postings after an in-place change to an attribute.
+    pub fn invalidate_attr_postings(&self, attr_id: AttrId) {
+        let prefix = attr_id.to_be_bytes();
+        let mut cache = self
+            .attr_posting_cache
+            .write()
+            .expect("attr_posting_cache poisoned");
+        let mut removed = 0;
+        cache.map.retain(|key, bitmap| {
+            if key.starts_with(&prefix) {
+                removed += AttrPostingCache::entry_bytes(key, bitmap);
+                false
+            } else {
+                true
+            }
+        });
+        cache.used_bytes -= removed;
+        cache.order.retain(|key| !key.starts_with(&prefix));
+    }
+
     /// Look up a decoded posting from the bounded cache.
     pub fn cached_attr_posting(&self, posting_key: &[u8]) -> Option<Arc<RoaringBitmap>> {
         self.attr_posting_cache

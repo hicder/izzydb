@@ -1,4 +1,4 @@
-//! 256-row columnar block codec (`cf_columns`, `cf_detached`).
+//! 256-row columnar block codec (`cf_columns`).
 //!
 //! Wire layout (`storage-format.md` §4.4):
 //! - Header (8 B): `[version u8 = 1][kind u8][width u8][flags u8][present_count u16 LE][reserved u16 = 0]`
@@ -21,3 +21,6 @@ const COLUMN_BLOCK_VERSION: u8 = 1;
 const COL_HEADER_LEN: usize = 8;
 const COL_FLAG_ALL_PRESENT: u8 = 0x01;
 const COL_FLAG_FOR: u8 = 0x02;
+
+mod patch;
+pub use patch::*;

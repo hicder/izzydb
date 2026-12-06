@@ -1,16 +1,13 @@
-//! Phase 8 tests: detached columns (`cf_detached`, `cf_detached_postings`, `0x07/0x13/0x14`),
-//! atomic build/publish ingest (SST + WriteBatch), concurrent catch-up, crash recovery,
-//! CoW carry-over, point overwrites with `0x14` correction across filters/order_by/facets/RankBy,
-//! and `maintenance()` > 5% overwritten rebuild.
+//! In-place column updates, ingest publication, and query parity through compaction.
 
 use std::collections::HashMap;
 
 use izzydb::facet::{FacetRange, FacetSpec};
 use izzydb::{
-    AttributeType, AttributeValue, Attributes, Collection, CollectionConfig, DecayMode,
-    DetachedDuplicatePolicy, DetachedWriteMode, DistanceMetric, Document, DocumentPatch, Filter,
-    FullTextSearchConfig, MaintenanceOptions, NullsOrder, OrderBySpec, RankBy, ScalarValue,
-    SearchOptions, SortDirection, TreeConfig, TreeError,
+    AttributeType, AttributeValue, Attributes, Collection, CollectionConfig, ColumnDuplicatePolicy,
+    ColumnWriteMode, DecayMode, DistanceMetric, Document, DocumentPatch, Filter,
+    FullTextSearchConfig, NullsOrder, OrderBySpec, RankBy, ScalarValue, SearchOptions,
+    SortDirection, TreeConfig, TreeError,
 };
 use tempfile::TempDir;
 
@@ -36,10 +33,10 @@ fn test_config(seal_rows: u32) -> CollectionConfig {
             false,
             FullTextSearchConfig::default(),
         )
-        .with_detached_attribute("pop", AttributeType::Float, true)
-        .with_detached_attribute("rank_i", AttributeType::Int, true)
-        .with_detached_attribute("labels", AttributeType::StringArray, true)
-        .with_detached_attribute("raw_score", AttributeType::Float, false)
+        .with_attribute("pop", AttributeType::Float, true)
+        .with_attribute("rank_i", AttributeType::Int, true)
+        .with_attribute("labels", AttributeType::StringArray, true)
+        .with_attribute("raw_score", AttributeType::Float, false)
 }
 
 fn vec4(x: f32, y: f32) -> Vec<f32> {
@@ -58,32 +55,41 @@ fn make_inline_doc(id: u64, cat: &str, title: &str, x: f32) -> Document {
 }
 
 #[test]
-fn detached_ingest_replace_merge_duplicates_and_sst_path() {
+fn column_ingest_replace_merge_duplicates() {
     let dir = TempDir::new().unwrap();
     let mut col = Collection::open(dir.path(), test_config(16)).unwrap();
 
     let docs: Vec<Document> = (1..=60)
-        .map(|i| make_inline_doc(i, if i % 2 == 0 { "even" } else { "odd" }, "alpha", i as f32))
+        .map(|i| {
+            make_inline_doc(
+                i,
+                if i % 2 == 0 { "even" } else { "odd" },
+                "alpha",
+                i as f32,
+            )
+        })
         .collect();
     col.upsert_batch(&docs).unwrap();
 
     // 1. Duplicate policy Error rejects duplicate DocIds.
     let err = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
-        .duplicate_policy(DetachedDuplicatePolicy::Error)
-        .from_pairs([(1, AttributeValue::Float(1.0)), (1, AttributeValue::Float(2.0))])
+        .duplicate_policy(ColumnDuplicatePolicy::Error)
+        .from_pairs([
+            (1, AttributeValue::Float(1.0)),
+            (1, AttributeValue::Float(2.0)),
+        ])
         .build()
         .unwrap_err();
     assert!(matches!(err, TreeError::InvalidSchema(_)));
 
-    // 2. Duplicate policy FirstWins & SST ingest path (sst_threshold = 1).
+    // 2. Duplicate policy FirstWins and multi-column replacement.
     let job = col
-        .detached_ingest()
+        .column_ingest()
         .columns(["pop", "labels"])
-        .mode(DetachedWriteMode::Replace)
-        .duplicate_policy(DetachedDuplicatePolicy::FirstWins)
-        .sst_threshold(1)
+        .mode(ColumnWriteMode::Replace)
+        .duplicate_policy(ColumnDuplicatePolicy::FirstWins)
         .from_iter([
             (
                 10,
@@ -116,15 +122,13 @@ fn detached_ingest_replace_merge_duplicates_and_sst_path() {
         ])
         .build()
         .unwrap();
-    assert_eq!(job.stats.columns, 2);
-    assert_eq!(job.stats.unknown_ids, 1);
-    assert_eq!(job.stats.matched_rows, 2);
-    assert!(job.stats.used_sst);
-    // Before publish: staged generation must remain invisible!
+    // Build leaves the published values untouched.
     assert!(!col.get(10).unwrap().unwrap().attributes.contains_key("pop"));
 
-    let pub_stats = col.publish_detached(job).unwrap();
+    let pub_stats = col.publish_columns(job).unwrap();
     assert_eq!(pub_stats.columns, 2);
+    assert_eq!(pub_stats.unknown_ids, 1);
+    assert_eq!(pub_stats.matched_rows, 2);
     assert_eq!(
         col.get(10).unwrap().unwrap().attributes.get("pop"),
         Some(&AttributeValue::Float(100.0))
@@ -140,10 +144,10 @@ fn detached_ingest_replace_merge_duplicates_and_sst_path() {
 
     // 3. Merge overlays without wiping omitted docs; LastWins picks last value.
     let merge_job = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
-        .mode(DetachedWriteMode::Merge)
-        .duplicate_policy(DetachedDuplicatePolicy::LastWins)
+        .mode(ColumnWriteMode::Merge)
+        .duplicate_policy(ColumnDuplicatePolicy::LastWins)
         .from_pairs([
             (20, AttributeValue::Float(250.0)),
             (20, AttributeValue::Float(275.0)),
@@ -151,7 +155,7 @@ fn detached_ingest_replace_merge_duplicates_and_sst_path() {
         ])
         .build()
         .unwrap();
-    col.publish_detached(merge_job).unwrap();
+    col.publish_columns(merge_job).unwrap();
 
     assert_eq!(
         col.get(10).unwrap().unwrap().attributes.get("pop"),
@@ -169,13 +173,13 @@ fn detached_ingest_replace_merge_duplicates_and_sst_path() {
 
     // 4. Replace clears omitted docs (30 -> Null) when replaced cleanly.
     let rep_job = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
-        .mode(DetachedWriteMode::Replace)
+        .mode(ColumnWriteMode::Replace)
         .from_pairs([(10, AttributeValue::Float(50.0))])
         .build()
         .unwrap();
-    col.publish_detached(rep_job).unwrap();
+    col.publish_columns(rep_job).unwrap();
     assert_eq!(
         col.get(10).unwrap().unwrap().attributes.get("pop"),
         Some(&AttributeValue::Float(50.0))
@@ -190,7 +194,7 @@ fn detached_ingest_replace_merge_duplicates_and_sst_path() {
 }
 
 #[test]
-fn detached_concurrent_mutations_between_build_and_publish() {
+fn column_concurrent_mutations_between_build_and_publish() {
     let dir = TempDir::new().unwrap();
     let mut col = Collection::open(dir.path(), test_config(10)).unwrap();
 
@@ -202,17 +206,17 @@ fn detached_concurrent_mutations_between_build_and_publish() {
 
     // Build whole-column Replace job updating pop for docs 1..=35 (including not-yet-inserted 26..=32!).
     let job = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
-        .mode(DetachedWriteMode::Replace)
+        .mode(ColumnWriteMode::Replace)
         .from_pairs((1..=35).map(|i| (i, AttributeValue::Float(i as f64 * 10.0))))
         .build()
         .unwrap();
 
     // Mutate concurrently before publish:
-    // - Delete docs 2, 3, 15 (< watermark)
+    // - Delete docs 2, 3, 15
     col.delete_batch(&[2, 3, 15]).unwrap();
-    // - Inline-update docs 5 and 20 (moves their RowIds >= watermark!)
+    // - Patch docs 5 and 20, relocating their rows
     col.patch(
         5,
         DocumentPatch::new().with_attribute("cat", AttributeValue::String("moved".into())),
@@ -231,9 +235,8 @@ fn detached_concurrent_mutations_between_build_and_publish() {
         .collect();
     col.upsert_batch(&extra).unwrap();
 
-    let pub_stats = col.publish_detached(job).unwrap();
-    assert_eq!(pub_stats.post_snapshot_deletes, 5); // 3 deletes + 2 old RowIds of CoW docs 5 and 20
-    assert!(pub_stats.catchup_rows >= 8);
+    let pub_stats = col.publish_columns(job).unwrap();
+    assert_eq!(pub_stats.matched_rows, 27);
 
     // Every live doc in 1..=30 (except deleted 2,3,15) must have pop = id * 10.0; doc 99 must have Null.
     let mut expected_present = Vec::new();
@@ -261,19 +264,19 @@ fn detached_concurrent_mutations_between_build_and_publish() {
 
     // Same test for Merge mode with concurrent inline update carrying prior value when omitted from input.
     let merge_job = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
-        .mode(DetachedWriteMode::Merge)
+        .mode(ColumnWriteMode::Merge)
         .from_pairs([(10u64, AttributeValue::Float(999.0))])
         .build()
         .unwrap();
-    // Doc 6 is moved to >= watermark before publish while NOT in merge_job's input -> must keep 60.0!
+    // Doc 6 moves before publication and retains its value because the job omits it.
     col.patch(
         6,
         DocumentPatch::new().with_attribute("cat", AttributeValue::String("moved2".into())),
     )
     .unwrap();
-    col.publish_detached(merge_job).unwrap();
+    col.publish_columns(merge_job).unwrap();
     assert_eq!(
         col.get(6).unwrap().unwrap().attributes.get("pop"),
         Some(&AttributeValue::Float(60.0))
@@ -285,43 +288,34 @@ fn detached_concurrent_mutations_between_build_and_publish() {
 }
 
 #[test]
-fn detached_crash_recovery_discards_pending_generation() {
+fn column_dropping_prepared_job_preserves_published_values() {
     let dir = TempDir::new().unwrap();
-    let pop_id;
     {
         let mut col = Collection::open(dir.path(), test_config(16)).unwrap();
-        pop_id = col.schema().get_by_name("pop").unwrap().id;
         let docs: Vec<Document> = (1..=20)
             .map(|i| make_inline_doc(i, "a", "t", i as f32))
             .collect();
         col.upsert_batch(&docs).unwrap();
 
         let job1 = col
-            .detached_ingest()
+            .column_ingest()
             .column("pop")
             .from_pairs((1..=20).map(|i| (i, AttributeValue::Float(1.5))))
             .build()
             .unwrap();
-        col.publish_detached(job1).unwrap();
+        col.publish_columns(job1).unwrap();
 
-        // Build gen 2 and drop without publishing (simulates crash before publish commit).
+        // Drop a prepared job without publishing.
         let _uncommitted = col
-            .detached_ingest()
+            .column_ingest()
             .column("pop")
             .from_pairs((1..=20).map(|i| (i, AttributeValue::Float(888.0))))
             .build()
             .unwrap();
-        let meta = col.storage().get_detached_meta(pop_id).unwrap().unwrap();
-        assert_eq!(meta.current_gen, 1);
-        assert_eq!(meta.pending_gen, 2);
     }
 
-    // Reopen must recover pending_gen = 0, bump retired_below >= 3, and preserve gen 1 reads.
+    // The published value survives reopening.
     let mut col = Collection::open(dir.path(), test_config(16)).unwrap();
-    let meta = col.storage().get_detached_meta(pop_id).unwrap().unwrap();
-    assert_eq!(meta.current_gen, 1);
-    assert_eq!(meta.pending_gen, 0);
-    assert!(meta.retired_below >= 3);
     assert_eq!(
         col.get(1).unwrap().unwrap().attributes.get("pop"),
         Some(&AttributeValue::Float(1.5))
@@ -332,16 +326,14 @@ fn detached_crash_recovery_discards_pending_generation() {
         Vec::<u64>::new()
     );
 
-    // Subsequent build+publish picks gen >= 3 and works cleanly.
+    // A subsequent job can update the published values.
     let job3 = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
         .from_pairs((1..=20).map(|i| (i, AttributeValue::Float(3.5))))
         .build()
         .unwrap();
-    col.publish_detached(job3).unwrap();
-    let meta = col.storage().get_detached_meta(pop_id).unwrap().unwrap();
-    assert!(meta.current_gen >= 3);
+    col.publish_columns(job3).unwrap();
     assert_eq!(
         col.get(1).unwrap().unwrap().attributes.get("pop"),
         Some(&AttributeValue::Float(3.5))
@@ -349,13 +341,15 @@ fn detached_crash_recovery_discards_pending_generation() {
 }
 
 #[test]
-fn detached_point_writes_preserve_rowid_and_cow_carryover() {
+fn column_point_writes_preserve_rowid_and_cow_carryover() {
     let dir = TempDir::new().unwrap();
     let mut col = Collection::open(dir.path(), test_config(8)).unwrap();
 
     let mut d1 = make_inline_doc(1, "books", "rust", 1.0);
-    d1.attributes.insert("pop".into(), AttributeValue::Float(10.0));
-    d1.attributes.insert("rank_i".into(), AttributeValue::Int(7));
+    d1.attributes
+        .insert("pop".into(), AttributeValue::Float(10.0));
+    d1.attributes
+        .insert("rank_i".into(), AttributeValue::Int(7));
     d1.attributes
         .insert("raw_score".into(), AttributeValue::Float(0.9));
     col.upsert_batch(&[d1, make_inline_doc(2, "music", "jazz", 2.0)])
@@ -363,9 +357,12 @@ fn detached_point_writes_preserve_rowid_and_cow_carryover() {
 
     let row1_before = col.storage().get_id_map(1).unwrap().unwrap();
 
-    // 1. set_detached & detached-only patch/upsert keep RowId identical.
-    col.set_detached(1, "pop", AttributeValue::Float(25.0))
-        .unwrap();
+    // Point writes keep the row ID. Patch and upsert can allocate new rows.
+    col.set_columns(
+        1,
+        Attributes::from([("pop".into(), AttributeValue::Float(25.0))]),
+    )
+    .unwrap();
     assert_eq!(col.storage().get_id_map(1).unwrap(), Some(row1_before));
 
     col.patch(
@@ -373,9 +370,9 @@ fn detached_point_writes_preserve_rowid_and_cow_carryover() {
         DocumentPatch::new().with_attribute("pop", AttributeValue::Float(30.0)),
     )
     .unwrap();
-    assert_eq!(col.storage().get_id_map(1).unwrap(), Some(row1_before));
+    assert_ne!(col.storage().get_id_map(1).unwrap(), Some(row1_before));
 
-    // Upsert with identical inline attributes & vector preserves RowId and resets omitted detached attrs.
+    // Upsert clears omitted fields.
     col.upsert(1, Some(&vec4(1.0, 1.0)), {
         let mut a = Attributes::new();
         a.insert("cat".into(), AttributeValue::String("books".into()));
@@ -384,16 +381,19 @@ fn detached_point_writes_preserve_rowid_and_cow_carryover() {
         a
     })
     .unwrap();
-    assert_eq!(col.storage().get_id_map(1).unwrap(), Some(row1_before));
+    assert_ne!(col.storage().get_id_map(1).unwrap(), Some(row1_before));
     let doc1 = col.get(1).unwrap().unwrap();
-    assert_eq!(doc1.attributes.get("pop"), Some(&AttributeValue::Float(40.0)));
+    assert_eq!(
+        doc1.attributes.get("pop"),
+        Some(&AttributeValue::Float(40.0))
+    );
     assert!(
         !doc1.attributes.contains_key("rank_i"),
-        "omitted detached attr must be cleared on upsert"
+        "omitted column attr must be cleared on upsert"
     );
 
-    // Re-set rank_i & raw_score, then perform an inline patch -> RowId moves and detached values carry over!
-    col.set_detached_batch(&[(1, {
+    // Re-set rank_i & raw_score, then perform an inline patch -> RowId moves and column values carry over!
+    col.set_columns_batch(&[(1, {
         let mut a = Attributes::new();
         a.insert("rank_i".into(), AttributeValue::Int(42));
         a.insert("raw_score".into(), AttributeValue::Float(0.75));
@@ -424,7 +424,7 @@ fn detached_point_writes_preserve_rowid_and_cow_carryover() {
     assert_eq!(
         doc1_after.attributes.get("rank_i"),
         Some(&AttributeValue::Int(42)),
-        "untouched detached attr must carry over on CoW patch"
+        "untouched column attr must carry over on CoW patch"
     );
     assert_eq!(
         doc1_after.attributes.get("raw_score"),
@@ -443,7 +443,7 @@ fn detached_point_writes_preserve_rowid_and_cow_carryover() {
 }
 
 #[test]
-fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() {
+fn column_queries_before_and_after_rocksdb_compaction() {
     let dir = TempDir::new().unwrap();
     let mut col = Collection::open(dir.path(), test_config(16)).unwrap();
 
@@ -452,8 +452,18 @@ fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() 
         .map(|i| {
             let mut d = make_inline_doc(
                 i,
-                if i % 3 == 0 { "c" } else if i % 3 == 1 { "a" } else { "b" },
-                if i % 2 == 0 { "vector search" } else { "storage engine" },
+                if i % 3 == 0 {
+                    "c"
+                } else if i % 3 == 1 {
+                    "a"
+                } else {
+                    "b"
+                },
+                if i % 2 == 0 {
+                    "vector search"
+                } else {
+                    "storage engine"
+                },
                 i as f32,
             );
             d.attributes.insert(
@@ -476,28 +486,37 @@ fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() 
     let mut truth_pop: HashMap<u64, Option<f64>> = (1..=48)
         .map(|i| (i, Some((i % 5 + 1) as f64 * 10.0)))
         .collect();
-    let mut truth_labels: HashMap<u64, Vec<String>> = (1..=48)
-        .map(|i| (i, vec![format!("g{}", i % 3)]))
-        .collect();
+    let mut truth_labels: HashMap<u64, Vec<String>> =
+        (1..=48).map(|i| (i, vec![format!("g{}", i % 3)])).collect();
 
     let mut point_updates = Vec::new();
     for id in [1u64, 5, 10, 16, 17, 25, 32, 33, 40, 48] {
         let mut a = Attributes::new();
         if id == 5 {
             a.insert("pop".into(), AttributeValue::Null);
-            a.insert("labels".into(), AttributeValue::StringArray(vec!["cleared".into()]));
+            a.insert(
+                "labels".into(),
+                AttributeValue::StringArray(vec!["cleared".into()]),
+            );
             truth_pop.insert(id, None);
             truth_labels.insert(id, vec!["cleared".into()]);
         } else {
-            let new_pop = if id == 48 { 999.0 } else { 77.0 + (id % 3) as f64 };
+            let new_pop = if id == 48 {
+                999.0
+            } else {
+                77.0 + (id % 3) as f64
+            };
             a.insert("pop".into(), AttributeValue::Float(new_pop));
-            a.insert("labels".into(), AttributeValue::StringArray(vec!["updated".into()]));
+            a.insert(
+                "labels".into(),
+                AttributeValue::StringArray(vec!["updated".into()]),
+            );
             truth_pop.insert(id, Some(new_pop));
             truth_labels.insert(id, vec!["updated".into()]);
         }
         point_updates.push((id, a));
     }
-    col.set_detached_batch(&point_updates).unwrap();
+    col.set_columns_batch(&point_updates).unwrap();
 
     let check_all_queries = |c: &Collection| {
         // 1. Old overwritten value filter excludes overwritten docs, includes non-overwritten docs.
@@ -529,7 +548,7 @@ fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() 
             vec![5]
         );
 
-        // 3. ArrayContains on detached StringArray + mixed filter (inline + detached).
+        // 3. Combine an array predicate with another field.
         let mut expect_updated: Vec<u64> = truth_labels
             .iter()
             .filter_map(|(&id, ls)| ls.contains(&"updated".to_string()).then_some(id))
@@ -575,7 +594,11 @@ fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() 
         expected_desc.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         assert_eq!(
             top_desc.iter().map(|r| r.id).collect::<Vec<_>>(),
-            expected_desc.iter().take(5).map(|x| x.0).collect::<Vec<_>>()
+            expected_desc
+                .iter()
+                .take(5)
+                .map(|x| x.0)
+                .collect::<Vec<_>>()
         );
 
         let top_nulls_first = c
@@ -628,7 +651,7 @@ fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() 
             .count() as u64;
         assert_eq!(term_sum, expect_a_non_null);
 
-        // 6. RankBy with detached Attribute / Saturate / Decay + BM25 + Vector Search
+        // 6. RankBy with column Attribute / Saturate / Decay + BM25 + Vector Search
         let rank_hits = c
             .query(
                 &RankBy::Sum(vec![
@@ -680,19 +703,160 @@ fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() 
 
     check_all_queries(&col);
 
-    // maintenance() must detect >5% overwritten on pop & labels, rebuild them cleanly,
-    // clear 0x14 overwritten sets, and preserve all query results identically!
-    let mstats = col.maintenance(MaintenanceOptions::default()).unwrap();
-    assert_eq!(mstats.detached_rebuilt, 2);
-
-    let pop_id = col.schema().get_by_name("pop").unwrap().id;
-    let pop_meta = col.storage().get_detached_meta(pop_id).unwrap().unwrap();
-    assert!(
-        col.storage()
-            .all_detached_overwritten(pop_id, pop_meta.current_gen)
-            .unwrap()
-            .is_empty()
-    );
+    col.verify_invariants().unwrap();
+    col.storage().compact_range_all().unwrap();
+    col.verify_invariants().unwrap();
 
     check_all_queries(&col);
+}
+
+#[test]
+fn new_column_can_be_backfilled_after_schema_reconciliation() {
+    for vector_enabled in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let config = if vector_enabled {
+            CollectionConfig::new(TreeConfig::new(4, DistanceMetric::L2Squared))
+        } else {
+            CollectionConfig::without_vectors()
+        }
+        .with_seal_rows(8);
+        {
+            let mut col = Collection::open(dir.path(), config.clone()).unwrap();
+            let docs: Vec<_> = (1..=12)
+                .map(|id| Document {
+                    id,
+                    embedding: vector_enabled.then(|| vec4(id as f32, 0.0)),
+                    attributes: Attributes::new(),
+                })
+                .collect();
+            col.upsert_batch(&docs).unwrap();
+        }
+        let mut config = config.with_attribute("new_score", AttributeType::Int, true);
+        config.bit_sliced_index = true;
+        let mut col = Collection::open(dir.path(), config).unwrap();
+        let retained = col.storage().get_id_map(2).unwrap();
+        let job = col
+            .column_ingest()
+            .column("new_score")
+            .from_pairs([(2, AttributeValue::Int(20)), (10, AttributeValue::Int(30))])
+            .build()
+            .unwrap();
+        assert!(
+            !col.get(2)
+                .unwrap()
+                .unwrap()
+                .attributes
+                .contains_key("new_score")
+        );
+        col.seal().unwrap();
+        let stats = col.publish_columns(job).unwrap();
+        assert_eq!(stats.updated_rows, 2);
+        assert_eq!(col.storage().get_id_map(2).unwrap(), retained);
+        let filter = Filter::Gt("new_score".into(), ScalarValue::Int(10));
+        assert_eq!(col.resolve_filter_doc_ids(&filter).unwrap(), vec![2, 10]);
+        let docs = col.get_batch(&[2, 6, 10]).unwrap();
+        assert_eq!(
+            docs[0].as_ref().unwrap().attributes["new_score"],
+            AttributeValue::Int(20)
+        );
+        assert!(
+            !docs[1]
+                .as_ref()
+                .unwrap()
+                .attributes
+                .contains_key("new_score")
+        );
+        assert_eq!(
+            docs[2].as_ref().unwrap().attributes["new_score"],
+            AttributeValue::Int(30)
+        );
+        if vector_enabled {
+            let hits = col
+                .search(&vec4(2.0, 0.0), SearchOptions::new(1, 16), Some(&filter))
+                .unwrap();
+            assert_eq!(hits[0].id, 2);
+        }
+        col.verify_invariants().unwrap();
+    }
+}
+
+#[test]
+fn point_update_batch_is_atomic_and_clears_empty_blocks() {
+    let dir = TempDir::new().unwrap();
+    let mut col = Collection::open(dir.path(), test_config(8)).unwrap();
+    col.upsert_batch(&[make_inline_doc(1, "a", "a", 1.0)])
+        .unwrap();
+    col.seal().unwrap();
+    let attrs = |value| Attributes::from([("pop".into(), value)]);
+    let error = col
+        .set_columns_batch(&[
+            (1, attrs(AttributeValue::Float(4.0))),
+            (999, attrs(AttributeValue::Float(9.0))),
+        ])
+        .unwrap_err();
+    assert!(matches!(error, TreeError::DocumentNotFound(999)));
+    assert!(!col.get(1).unwrap().unwrap().attributes.contains_key("pop"));
+    col.set_columns_batch(&[
+        (1, attrs(AttributeValue::Float(7.0))),
+        (1, attrs(AttributeValue::Float(8.0))),
+    ])
+    .unwrap();
+    assert_eq!(
+        col.get(1).unwrap().unwrap().attributes["pop"],
+        AttributeValue::Float(8.0)
+    );
+    col.set_columns(1, attrs(AttributeValue::Null)).unwrap();
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::IsNull("pop".into()))
+            .unwrap(),
+        vec![1]
+    );
+    assert!(matches!(
+        col.set_columns(1, Attributes::from([("title".into(), "text".into())])),
+        Err(TreeError::InvalidSchema(_))
+    ));
+    col.verify_invariants().unwrap();
+    col.storage().compact_range_all().unwrap();
+    col.verify_invariants().unwrap();
+}
+
+#[test]
+fn publication_resolves_rows_relocated_by_compaction() {
+    let dir = TempDir::new().unwrap();
+    let config = CollectionConfig::without_vectors()
+        .with_attribute("score", AttributeType::Int, true)
+        .with_seal_rows(8);
+    let mut col = Collection::open(dir.path(), config).unwrap();
+    let docs: Vec<_> = (1..=16)
+        .map(|id| Document {
+            id,
+            embedding: None,
+            attributes: Attributes::new(),
+        })
+        .collect();
+    col.upsert_batch(&docs).unwrap();
+    let attrs = |value| Attributes::from([("score".into(), AttributeValue::Int(value))]);
+    col.set_columns(7, attrs(10)).unwrap();
+    let old = col.storage().get_id_map(7).unwrap();
+    let job = col
+        .column_ingest()
+        .column("score")
+        .mode(ColumnWriteMode::Merge)
+        .from_pairs([(7, AttributeValue::Int(20)), (8, AttributeValue::Int(30))])
+        .build()
+        .unwrap();
+    col.delete_batch(&[1, 2, 3, 4, 5, 6, 8]).unwrap();
+    let compact = col.compact(izzydb::CompactionOptions::default()).unwrap();
+    assert!(compact.segments_forwarded > 0);
+    assert_ne!(col.storage().get_id_map(7).unwrap(), old);
+    let stats = col.publish_columns(job).unwrap();
+    assert_eq!(stats.matched_rows, 1);
+    assert_eq!(stats.unknown_ids, 1);
+    assert_eq!(
+        col.get(7).unwrap().unwrap().attributes["score"],
+        AttributeValue::Int(20)
+    );
+    assert!(col.get(8).unwrap().is_none());
+    col.storage().compact_range_all().unwrap();
+    col.verify_invariants().unwrap();
 }

@@ -127,8 +127,6 @@ pub(crate) enum ResidualEval {
     PostingMembership,
     /// `cf_columns` block evaluation (sealed, columnized, scalar-only).
     ColumnBlocks,
-    /// Detached + inline mixed batch.
-    MixedDetached,
     /// `cf_rows` + `RowView::matches_filter`.
     RowView,
 }

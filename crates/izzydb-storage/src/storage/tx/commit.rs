@@ -2,13 +2,12 @@
 
 use std::sync::Arc;
 
-use izzydb_core::config::{AttrId, ColumnGen, LocalId, NodeId, SegmentId};
+use izzydb_core::config::{AttrId, NodeId, SegmentId};
 use izzydb_core::error::{Result, TreeError};
 
 use crate::codec::{
-    ATTR_COUNT_TAG, DETACHED_COUNT_TAG, DETACHED_OVERWRITTEN_TAG, DetachedMeta, FTS_DOC_LEN_TAG,
-    Manifest, RowView, SegPosting, SegmentState, ZONE_TAG, ZoneEntry, detached_count_suffix,
-    detached_gen_bounds, detached_key, encode_roaring_bitmap,
+    ATTR_COUNT_TAG, FTS_DOC_LEN_TAG, Manifest, RowView, SegPosting, SegmentState, ZONE_TAG,
+    ZoneEntry, encode_roaring_bitmap,
 };
 use crate::leaf_attrs::{LeafAttrBlockBuilder, LeafAttrView, NodeSummary};
 use crate::node::AnnMeta;
@@ -17,8 +16,8 @@ use crate::storage::batch::StorageBatch;
 use crate::storage::segments::SegmentEntry;
 use crate::storage::types::map_db_err;
 use crate::storage::{
-    CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_DETACHED, CF_DETACHED_POSTINGS, CF_RABITQ_CODES,
-    CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS,
+    CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS,
+    CF_VECTOR_CHUNKS, CF_VECTORS,
 };
 
 use super::*;
@@ -44,88 +43,6 @@ impl<'a> TxContext<'a> {
         self.dirty_zone.insert((seg, attr_id, tag), entry);
     }
 
-    pub fn get_detached_meta(&self, attr_id: AttrId) -> Result<DetachedMeta> {
-        if let Some(m) = self.dirty_detached_meta.get(&attr_id) {
-            return Ok(m.clone());
-        }
-        Ok(self.storage.get_detached_meta(attr_id)?.unwrap_or_default())
-    }
-
-    pub fn put_detached_meta(&mut self, attr_id: AttrId, meta: DetachedMeta) {
-        self.dirty_detached_meta.insert(attr_id, meta);
-    }
-
-    pub fn get_detached_block_bytes(
-        &self,
-        attr_id: AttrId,
-        col_gen: ColumnGen,
-        seg: SegmentId,
-        block: u32,
-    ) -> Result<Option<Vec<u8>>> {
-        let key = (attr_id, col_gen, seg, block);
-        if let Some(opt) = self.dirty_detached_blocks.get(&key) {
-            return Ok(opt.clone());
-        }
-        Ok(self
-            .storage
-            .get_detached_block_pinned(attr_id, col_gen, seg, block)?
-            .map(|s| s.to_vec()))
-    }
-
-    pub fn put_detached_block_bytes(
-        &mut self,
-        attr_id: AttrId,
-        col_gen: ColumnGen,
-        seg: SegmentId,
-        block: u32,
-        bytes: Option<Vec<u8>>,
-    ) {
-        self.dirty_detached_blocks
-            .insert((attr_id, col_gen, seg, block), bytes);
-    }
-
-    pub fn add_detached_posting(&mut self, key: Vec<u8>, local: LocalId) {
-        self.dirty_detached_postings
-            .entry(key)
-            .or_default()
-            .insert(local);
-    }
-
-    pub fn adjust_detached_count(&mut self, col_gen: ColumnGen, attr_key: &[u8], delta: i64) {
-        if delta == 0 {
-            return;
-        }
-        let suffix = detached_count_suffix(col_gen, attr_key);
-        let entry = self.dirty_detached_count_deltas.entry(suffix).or_insert(0);
-        *entry += delta;
-    }
-
-    pub fn record_detached_overwritten(
-        &mut self,
-        attr_id: AttrId,
-        col_gen: ColumnGen,
-        seg: SegmentId,
-        local: LocalId,
-    ) -> Result<()> {
-        let key = (attr_id, col_gen, seg);
-        if !self.dirty_detached_overwritten.contains_key(&key) {
-            let existing = self
-                .storage
-                .get_detached_overwritten(attr_id, col_gen, seg)?
-                .unwrap_or_default();
-            self.dirty_detached_overwritten.insert(key, existing);
-        }
-        self.dirty_detached_overwritten
-            .get_mut(&key)
-            .unwrap()
-            .insert(local);
-        Ok(())
-    }
-
-    pub fn retire_detached_gen(&mut self, attr_id: AttrId, col_gen: ColumnGen) {
-        self.retire_detached_gens.push((attr_id, col_gen));
-    }
-
     pub fn commit(mut self) -> Result<(Manifest, Option<AnnMeta>)> {
         let mut batch = self.storage.new_batch();
         let (summary_updates, leaf_attrs) = self.stage_leaf_attributes(&mut batch)?;
@@ -136,7 +53,7 @@ impl<'a> TxContext<'a> {
         self.stage_fts_writes(&mut batch);
         self.stage_columns(&mut batch);
         self.stage_bsi(&mut batch);
-        self.stage_detached(&mut batch)?;
+        self.stage_retirements(&mut batch);
 
         self.storage.write_batch(batch)?;
 
@@ -354,6 +271,8 @@ impl<'a> TxContext<'a> {
         for (&(attr_id, seg, chunk, plane), opt) in &self.dirty_bsi {
             if let Some(bytes) = opt {
                 batch.put_bsi_plane(seg, attr_id, chunk, plane, bytes);
+            } else {
+                batch.delete_bsi_plane(seg, attr_id, chunk, plane);
             }
         }
     }
@@ -419,6 +338,10 @@ impl<'a> TxContext<'a> {
             }
         }
         for (&row, opt_bytes) in &self.dirty_rows {
+            if let Some(patch) = self.row_patches.get(&row) {
+                batch.merge_row(row, patch);
+                continue;
+            }
             match opt_bytes {
                 Some(bytes) => batch.put_row_bytes(row, bytes),
                 None => batch.delete_row(row),
@@ -460,6 +383,9 @@ impl<'a> TxContext<'a> {
                 merged.or_bitmap(delta_bm);
                 batch.put_attr_posting(key, &merged.encode()?);
             }
+        }
+        for (key, (add, remove)) in &self.posting_patches {
+            batch.merge_attr_posting(key, &crate::codec::encode_posting_patch(add, remove));
         }
         for (&(seg, attr_id, tag), entry) in &self.dirty_zone {
             batch.put_zone_entry(seg, attr_id, tag, entry);
@@ -558,110 +484,16 @@ impl<'a> TxContext<'a> {
     }
 
     fn stage_columns(&self, batch: &mut StorageBatch<'_>) {
+        for (key, patch) in &self.column_patches {
+            batch.merge_column_block(key, patch);
+        }
         for (key, bytes) in &self.dirty_columns {
             batch.put_column_block(key, bytes);
         }
     }
 
-    fn stage_detached(&self, batch: &mut StorageBatch<'_>) -> Result<()> {
-        for &(attr_id, col_gen) in &self.retire_detached_gens {
-            let (lo, hi) = detached_gen_bounds(attr_id, col_gen);
-            batch.delete_range_cf(CF_DETACHED, &lo, &hi);
-            batch.delete_range_cf(CF_DETACHED_POSTINGS, &lo, &hi);
-
-            let mut cnt_lo = [0u8; 7];
-            cnt_lo[0] = DETACHED_COUNT_TAG;
-            cnt_lo[1..7].copy_from_slice(&lo);
-            let mut cnt_hi = [0u8; 7];
-            cnt_hi[0] = DETACHED_COUNT_TAG;
-            cnt_hi[1..7].copy_from_slice(&hi);
-            batch.delete_range_default(&cnt_lo, &cnt_hi);
-
-            let mut ow_lo = [0u8; 7];
-            ow_lo[0] = DETACHED_OVERWRITTEN_TAG;
-            ow_lo[1..7].copy_from_slice(&lo);
-            let mut ow_hi = [0u8; 7];
-            ow_hi[0] = DETACHED_OVERWRITTEN_TAG;
-            ow_hi[1..7].copy_from_slice(&hi);
-            batch.delete_range_default(&ow_lo, &ow_hi);
-        }
-
-        for (&attr_id, meta) in &self.dirty_detached_meta {
-            batch.put_detached_meta(attr_id, meta);
-        }
-        for (&(attr_id, col_gen, seg, block), opt_bytes) in &self.dirty_detached_blocks {
-            let key = detached_key(attr_id, col_gen, seg, block);
-            match opt_bytes {
-                Some(bytes) => batch.put_detached_block(&key, bytes),
-                None => batch.delete_detached_block(&key),
-            }
-        }
-        if !self.dirty_detached_postings.is_empty() {
-            let keys: Vec<Vec<u8>> = self.dirty_detached_postings.keys().cloned().collect();
-            let existing = self.storage.multi_get_detached_posting_slices(&keys)?;
-            for ((key, delta_bm), opt_slice) in self.dirty_detached_postings.iter().zip(existing) {
-                let mut merged = match opt_slice {
-                    Some(slice) => SegPosting::decode(&slice)?,
-                    None => SegPosting::default(),
-                };
-                merged.or_bitmap(delta_bm);
-                batch.put_detached_posting(key, &merged.encode()?);
-            }
-        }
-        if !self.dirty_detached_count_deltas.is_empty() {
-            let mut deltas: Vec<(&Vec<u8>, i64)> = self
-                .dirty_detached_count_deltas
-                .iter()
-                .filter(|&(_, &d)| d != 0)
-                .map(|(k, &d)| (k, d))
-                .collect();
-            deltas.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            if !deltas.is_empty() {
-                let db_keys: Vec<Vec<u8>> = deltas
-                    .iter()
-                    .map(|(suffix, _)| {
-                        let mut k = Vec::with_capacity(1 + suffix.len());
-                        k.push(DETACHED_COUNT_TAG);
-                        k.extend_from_slice(suffix);
-                        k
-                    })
-                    .collect();
-                let current = self.storage.db.multi_get(db_keys.iter());
-                for ((suffix, delta), cur) in deltas.iter().zip(current) {
-                    let cur = match cur.map_err(map_db_err)? {
-                        Some(bytes) => {
-                            let arr: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
-                                TreeError::CorruptedData(format!(
-                                    "detached count expected 8 bytes, got {}",
-                                    bytes.len()
-                                ))
-                            })?;
-                            u64::from_le_bytes(arr) as i128
-                        }
-                        None => 0,
-                    };
-                    let next = cur + *delta as i128;
-                    if next < 0 {
-                        return Err(TreeError::InvariantViolation(format!(
-                            "detached count underflow for suffix {suffix:?}: {cur} + {delta}"
-                        )));
-                    }
-                    if next == 0 {
-                        batch.delete_detached_count(suffix);
-                    } else {
-                        batch.put_detached_count(suffix, next as u64);
-                    }
-                }
-            }
-        }
-        for (&(attr_id, col_gen, seg), bm) in &self.dirty_detached_overwritten {
-            if bm.is_empty() {
-                batch.delete_detached_overwritten(attr_id, col_gen, seg);
-            } else {
-                batch.put_detached_overwritten(attr_id, col_gen, seg, &encode_roaring_bitmap(bm)?);
-            }
-        }
-        for &(seg, ref detached_gens, ref fts_attrs) in &self.retire_segments {
+    fn stage_retirements(&self, batch: &mut StorageBatch<'_>) {
+        for &(seg, ref fts_attrs) in &self.retire_segments {
             if let Some(next_seg) = seg.checked_add(1) {
                 let lo = seg.to_be_bytes();
                 let hi = next_seg.to_be_bytes();
@@ -684,18 +516,6 @@ impl<'a> TxContext<'a> {
                 zhi[1..5].copy_from_slice(&hi);
                 batch.delete_range_default(&zlo, &zhi);
 
-                for &(attr_id, col_gen) in detached_gens {
-                    let a = attr_id.to_be_bytes();
-                    let g = col_gen.to_be_bytes();
-                    let mut dlo = [0u8; 10];
-                    dlo[0..2].copy_from_slice(&a);
-                    dlo[2..6].copy_from_slice(&g);
-                    dlo[6..10].copy_from_slice(&lo);
-                    let mut dhi = dlo;
-                    dhi[6..10].copy_from_slice(&hi);
-                    batch.delete_range_cf(CF_DETACHED, &dlo, &dhi);
-                }
-
                 for &attr_id in fts_attrs {
                     let a = attr_id.to_be_bytes();
                     let mut flo = [0u8; 7];
@@ -708,25 +528,9 @@ impl<'a> TxContext<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     fn flush_caches_after_commit(&mut self) {
-        if !self.dirty_detached_meta.is_empty() {
-            let mut rguard = self
-                .storage
-                .retired_detached
-                .write()
-                .expect("retired_detached poisoned");
-            let mut next_map = (**rguard).clone();
-            for (&attr_id, meta) in &self.dirty_detached_meta {
-                if meta.retired_below > 0 {
-                    next_map.insert(attr_id, meta.retired_below);
-                }
-            }
-            *rguard = Arc::new(next_map);
-        }
-
         if let Some(dropped) = self.dirty_dropped_segments.take() {
             *self
                 .storage
@@ -756,7 +560,7 @@ impl<'a> TxContext<'a> {
             if let Some(ref mut table_arc) = *zguard {
                 let map = Arc::make_mut(table_arc);
                 for seg_map in map.values_mut() {
-                    for &(seg, _, _) in &self.retire_segments {
+                    for &(seg, _) in &self.retire_segments {
                         seg_map.remove(&seg);
                     }
                 }

@@ -3,10 +3,10 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use izzydb::Collection;
 use izzydb::config::{DistanceMetric, TreeConfig};
-use izzydb::detached::{DetachedDuplicatePolicy, DetachedWriteMode};
 use izzydb::schema::CollectionConfig;
+use izzydb::{ColumnDuplicatePolicy, ColumnWriteMode};
 use izzydb_bulk::{
-    BulkImportConfig, DuplicatePolicy, bulk_append, bulk_import, scan_detached_from_parquet,
+    BulkImportConfig, DuplicatePolicy, bulk_append, bulk_import, scan_columns_from_parquet,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -42,16 +42,16 @@ impl From<CliDup> for DuplicatePolicy {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliDetachedMode {
+enum CliColumnMode {
     Replace,
     Merge,
 }
 
-impl From<CliDetachedMode> for DetachedWriteMode {
-    fn from(m: CliDetachedMode) -> Self {
+impl From<CliColumnMode> for ColumnWriteMode {
+    fn from(m: CliColumnMode) -> Self {
         match m {
-            CliDetachedMode::Replace => DetachedWriteMode::Replace,
-            CliDetachedMode::Merge => DetachedWriteMode::Merge,
+            CliColumnMode::Replace => ColumnWriteMode::Replace,
+            CliColumnMode::Merge => ColumnWriteMode::Merge,
         }
     }
 }
@@ -118,7 +118,7 @@ enum Command {
     Import(CommonParquetArgs),
     /// Append Parquet files onto an existing collection (creating new sealed segments).
     Append(CommonParquetArgs),
-    /// Whole-column ingest of detached columns from Parquet files into an existing collection.
+    /// Whole-column ingest of columns from Parquet files into an existing collection.
     Columns {
         /// Target izzydb collection directory.
         #[arg(long)]
@@ -129,12 +129,12 @@ enum Command {
         /// ID column name.
         #[arg(long, default_value = "id")]
         id_column: String,
-        /// Detached schema column names to ingest.
+        /// schema column names to ingest.
         #[arg(long, required = true, num_args = 1..)]
         columns: Vec<String>,
-        /// Detached write mode (`replace` resets unspecified doc IDs to NULL; `merge` preserves prior generation).
-        #[arg(long, value_enum, default_value_t = CliDetachedMode::Replace)]
-        mode: CliDetachedMode,
+        /// write mode (`replace` resets unspecified doc IDs to NULL; `merge` preserves prior values).
+        #[arg(long, value_enum, default_value_t = CliColumnMode::Replace)]
+        mode: CliColumnMode,
         /// Duplicate ID policy.
         #[arg(long, value_enum, default_value_t = CliDup::LastWins)]
         on_duplicate_id: CliDup,
@@ -248,25 +248,20 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let rows = match scan_detached_from_parquet(
-                &input,
-                col.schema(),
-                &id_column,
-                &columns,
-                None,
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("Failed to read Parquet columns: {e}");
-                    std::process::exit(1);
-                }
-            };
+            let rows =
+                match scan_columns_from_parquet(&input, col.schema(), &id_column, &columns, None) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("Failed to read Parquet columns: {e}");
+                        std::process::exit(1);
+                    }
+                };
             let dup = match on_duplicate_id {
-                CliDup::Error => DetachedDuplicatePolicy::Error,
-                CliDup::LastWins => DetachedDuplicatePolicy::LastWins,
+                CliDup::Error => ColumnDuplicatePolicy::Error,
+                CliDup::LastWins => ColumnDuplicatePolicy::LastWins,
             };
             let job = match col
-                .detached_ingest()
+                .column_ingest()
                 .columns(columns.clone())
                 .mode(mode.into())
                 .duplicate_policy(dup)
@@ -275,23 +270,22 @@ fn main() {
             {
                 Ok(j) => j,
                 Err(e) => {
-                    eprintln!("Failed to build detached job: {e}");
+                    eprintln!("Failed to build job: {e}");
                     std::process::exit(1);
                 }
             };
-            let build_stats = job.stats.clone();
-            match col.publish_detached(job) {
+            match col.publish_columns(job) {
                 Ok(pub_stats) => {
                     println!(
-                        "Published detached columns {:?}: matched={} docs, blocks_written={}, catchup_rows={}",
+                        "Published columns {:?}: matched={}, updated={}, unknown={}",
                         columns,
-                        build_stats.matched_rows,
-                        build_stats.blocks_written,
-                        pub_stats.catchup_rows
+                        pub_stats.matched_rows,
+                        pub_stats.updated_rows,
+                        pub_stats.unknown_ids
                     );
                 }
                 Err(e) => {
-                    eprintln!("Failed to publish detached job: {e}");
+                    eprintln!("Failed to publish job: {e}");
                     std::process::exit(1);
                 }
             }

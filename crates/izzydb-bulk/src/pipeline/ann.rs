@@ -8,14 +8,14 @@ use rayon::prelude::*;
 use izzydb::codec::RowView;
 use izzydb::error::Result;
 use izzydb::node::PackedLeafNode;
-use izzydb::rabitq::RabitqQuantizer;
-use izzydb::schema::{CollectionSchema, ColumnStorage};
 use izzydb::leaf_attrs::{LeafAttrBlockBuilder, LeafAttrSpec, LeafAttrView, NodeSummary};
+use izzydb::rabitq::RabitqQuantizer;
+use izzydb::schema::CollectionSchema;
 use izzydb::storage::{
     CF_LEAF_ENTRIES, CF_NODE_SUMMARIES, cf_options_for, default_sst_block_cache, node_key,
 };
 
-use crate::common::parquet_reader::{MappedFile, decode_staged_doc};
+use crate::common::parquet_reader::MappedFile;
 use crate::common::sst::{SstFileInfo, SstSink};
 use super::items::read_doc_bytes;
 use crate::tree_builder::{BuiltTree, read_vector_at};
@@ -36,11 +36,7 @@ fn leaf_attr_specs(schema: &CollectionSchema) -> Vec<LeafAttrSpec> {
     schema
         .entries()
         .iter()
-        .filter(|e| {
-            e.storage == ColumnStorage::Inline
-                && e.filterable
-                && LeafAttrSpec::is_supported(e.attr_type)
-        })
+        .filter(|e| e.filterable && LeafAttrSpec::is_supported(e.attr_type))
         .map(|e| LeafAttrSpec {
             attr_id: e.id,
             attr_type: e.attr_type,
@@ -57,7 +53,6 @@ pub(super) fn emit_ann_leaf_ssts(
     vectors_mmap: &[u8],
     docs_idx_mmap: &[u8],
     docs_shards: &[MappedFile],
-    has_detached_staging: bool,
     schema: &CollectionSchema,
     target_sst_bytes: u64,
     pool: &rayon::ThreadPool,
@@ -112,25 +107,15 @@ pub(super) fn emit_ann_leaf_ssts(
                             dim,
                             &mut scratch,
                         );
-
                         if !specs.is_empty() {
                             let slot_cap = leaf.entries.len();
                             let mut builder = LeafAttrBlockBuilder::new(&specs, slot_cap);
                             for (slot, entry) in leaf.entries.iter().enumerate() {
-                                let staged_bytes = read_doc_bytes(
-                                    docs_idx_mmap,
-                                    docs_shards,
-                                    entry.vec_idx,
-                                );
-                                let (inline_bytes, _) = decode_staged_doc(
-                                    staged_bytes,
-                                    has_detached_staging,
-                                )?;
-                                let view = RowView::parse(inline_bytes)?;
+                                let bytes = read_doc_bytes(docs_idx_mmap, docs_shards, entry.vec_idx);
+                                let view = RowView::parse(bytes)?;
                                 builder.set_from_row_view(slot, &view)?;
                             }
-                            let block = builder.finish();
-                            let bytes = block.encode();
+                            let bytes = builder.finish().encode();
                             let view = LeafAttrView::parse(&bytes)?;
                             summaries.push((
                                 leaf.leaf_id,

@@ -1,11 +1,9 @@
+use super::super::*;
+use super::*;
 
 use izzydb_core::config::AttrId;
 use izzydb_core::error::{Result, TreeError};
-use izzydb_core::schema::{
-    AttributeValue, Attributes, CollectionSchema, ColumnStorage, ScalarValue,
-};
-use super::super::*;
-use super::*;
+use izzydb_core::schema::{AttributeValue, Attributes, CollectionSchema, ScalarValue};
 
 pub(super) fn decode_payload_value(kind: u8, payload: &[u8]) -> Result<AttributeValue> {
     match kind {
@@ -131,7 +129,7 @@ pub fn decode_row_attributes(schema: &CollectionSchema, bytes: &[u8]) -> Result<
 }
 
 /// Extract all distinct `attr_key`s (`attr_id BE || tag || encoded_val`) to index for a row's
-/// `(AttrId, AttributeValue)` list (filterable inline attributes only).
+/// `(AttrId, AttributeValue)` list (filterable attributes only).
 pub fn extract_index_keys_from_entries(
     schema: &CollectionSchema,
     entries: &[(AttrId, AttributeValue)],
@@ -143,7 +141,7 @@ pub fn extract_index_keys_from_entries(
                 "unknown attr_id {attr_id} in row"
             )));
         };
-        if !schema_entry.filterable || schema_entry.storage != ColumnStorage::Inline {
+        if !schema_entry.filterable {
             continue;
         }
         append_index_keys_for_value(*attr_id, val, &mut keys)?;
@@ -162,7 +160,7 @@ pub fn extract_index_keys(schema: &CollectionSchema, attrs: &Attributes) -> Resu
                 reason: "attribute is not declared in collection schema".into(),
             });
         };
-        if !schema_entry.filterable || schema_entry.storage != ColumnStorage::Inline {
+        if !schema_entry.filterable {
             continue;
         }
         append_index_keys_for_value(schema_entry.id, val, &mut keys)?;

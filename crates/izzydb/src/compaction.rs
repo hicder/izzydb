@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use roaring::RoaringBitmap;
 
 use izzydb_core::config::{
-    AttrId, ColumnGen, DistanceMetric, DocId, LocalId, RABITQ_CHUNK_SIZE, ROW_BLOCK_SIZE, RowBlock,
-    RowId, SegmentId, SkipChunk, TermId, VECTOR_CHUNK_SIZE,
+    AttrId, DistanceMetric, DocId, LocalId, RABITQ_CHUNK_SIZE, ROW_BLOCK_SIZE, RowBlock, RowId,
+    SegmentId, SkipChunk, TermId, VECTOR_CHUNK_SIZE,
 };
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::rowset::Liveness;
-use izzydb_core::schema::{ColumnStorage, SchemaEntry};
+use izzydb_core::schema::SchemaEntry;
 use izzydb_fts::{
     DocLenBlock, FtsAnalyzer, FtsChunk, INLINE_TERM_MAX_DF, PackedPositionBlock,
     PackedPostingBlock, PostingBlockHeader, ReusableBuffer, TermRecord,
@@ -20,20 +20,16 @@ use izzydb_fts::{
 use izzydb_rabitq::EncodeScratch;
 use izzydb_storage::codec::{
     RowView, SEG_FLAG_HAS_COLUMNS, SEG_FLAG_HAS_VECTORS, SegPosting, SegmentMeta, SegmentState,
-    TAG_FLOAT, TAG_INT, TAG_STRING, TAG_UINT, ZoneEntry, decode_row_entries, detached_key,
-    detached_posting_key, encode_fts_term_key, extract_index_keys_for_attr,
+    TAG_FLOAT, TAG_INT, TAG_STRING, TAG_UINT, ZoneEntry, decode_row_entries, encode_fts_term_key,
     extract_index_keys_from_entries, make_posting_key,
 };
 use izzydb_storage::column::ColumnBlockBuilder;
 use izzydb_storage::bsi::{BSI_CHUNK_ROWS, BsiChunkBuilder, ordered_value};
 use izzydb_storage::node::decode_f32_into;
-use izzydb_storage::{
-    ColumnBlockView, RabitqChunkBuilder, SegmentTableSnapshot, TxContext, VectorChunkBuilder,
-};
+use izzydb_storage::{RabitqChunkBuilder, SegmentTableSnapshot, TxContext, VectorChunkBuilder};
 
 use crate::collection::Collection;
 use crate::columns::columnar_inline_attrs;
-use crate::detached::all_detached_gens;
 use crate::segments::RowResolver;
 use crate::tree::{VacuumBudget, VacuumStats, vacuum_ann_storage};
 
@@ -175,17 +171,6 @@ pub(crate) fn run_compact<F>(
 where
     F: FnMut(CompactionHookStage) -> Result<()>,
 {
-    if coll
-        .storage
-        .all_detached_metas()?
-        .into_iter()
-        .any(|(_, m)| m.pending_gen != 0)
-    {
-        return Err(TreeError::InvalidConfig(
-            "cannot compact while a detached column ingest has pending_gen != 0".into(),
-        ));
-    }
-
     let mut stats = CompactionStats::default();
     let snap = coll.storage.segment_snapshot();
     let groups = select_merge_groups(&snap, coll.manifest.seal_rows, opts.policy);
@@ -304,33 +289,25 @@ where
         inline_col_slot.insert(aid, i);
     }
 
-    let detached_entries: Vec<SchemaEntry> = schema
-        .entries()
-        .iter()
-        .filter(|e| e.storage == ColumnStorage::Detached)
-        .cloned()
-        .collect();
-    let detached_gens = all_detached_gens(&coll.storage)?;
-    let bsi_specs: Vec<(AttrId, izzydb_core::schema::AttributeType)> = if coll.config.bit_sliced_index
-    {
-        schema
-            .entries()
-            .iter()
-            .filter(|e| {
-                e.storage == ColumnStorage::Inline
-                    && e.filterable
-                    && matches!(
-                        e.attr_type,
-                        izzydb_core::schema::AttributeType::Int
-                            | izzydb_core::schema::AttributeType::Uint
-                            | izzydb_core::schema::AttributeType::Float
-                    )
-            })
-            .map(|e| (e.id, e.attr_type))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let bsi_specs: Vec<(AttrId, izzydb_core::schema::AttributeType)> =
+        if coll.config.bit_sliced_index {
+            schema
+                .entries()
+                .iter()
+                .filter(|e| {
+                    e.filterable
+                        && matches!(
+                            e.attr_type,
+                            izzydb_core::schema::AttributeType::Int
+                                | izzydb_core::schema::AttributeType::Uint
+                                | izzydb_core::schema::AttributeType::Float
+                        )
+                })
+                .map(|e| (e.id, e.attr_type))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     let fts_entries: Vec<SchemaEntry> = schema.fts_entries().cloned().collect();
     let fts_analyzers: Vec<FtsAnalyzer> = fts_entries
@@ -350,8 +327,6 @@ where
 
     // Accumulators for T
     let mut inline_postings: HashMap<Vec<u8>, RoaringBitmap> = HashMap::new();
-    let mut detached_postings: Vec<HashMap<Vec<u8>, RoaringBitmap>> =
-        vec![HashMap::new(); detached_entries.len()];
     let mut zones: HashMap<(AttrId, u8), ZoneEntry> = HashMap::new();
 
     // Per-block builders for current 256-row block in T
@@ -361,10 +336,6 @@ where
         .iter()
         .map(|&(_, ty)| ColumnBlockBuilder::new(ty))
         .collect();
-    let mut det_builders: Vec<ColumnBlockBuilder> = detached_entries
-        .iter()
-        .map(|e| ColumnBlockBuilder::new(e.attr_type))
-        .collect();
     let mut dl_blocks: Vec<(DocLenBlock, bool)> =
         vec![(DocLenBlock::default(), false); fts_entries.len()];
 
@@ -373,9 +344,6 @@ where
         BTreeMap::new();
     let mut fts_term_positions: HashMap<(Vec<u8>, u32), PackedPositionBlock> = HashMap::new();
     let mut fts_dl_written: Vec<(AttrId, RowBlock, Vec<u8>)> = Vec::new();
-
-    // Cached source detached blocks for the active source segment
-    let mut src_det_cache: Vec<Option<(u32, Option<Vec<u8>>)>> = vec![None; detached_entries.len()];
 
     let mut stage_batch = coll.storage.new_batch();
     let mut pending_batch_rows = 0usize;
@@ -403,19 +371,19 @@ where
     let mut rabitq_nibbles = vec![0u8; coll.ann.as_ref().map_or(0, |a| a.quantizer.padded_dim() / 2)];
     let mut rabitq_vec_buf = vec![0.0f32; dim];
 
-    let flush_current_block = |blk: u32,
-                               row_count_in_blk: usize,
-                               doc_id_blk: &mut [DocId; ROW_BLOCK_SIZE],
-                               col_builders: &mut Vec<ColumnBlockBuilder>,
-                               det_builders: &mut Vec<ColumnBlockBuilder>,
-                               dl_blocks: &mut [(DocLenBlock, bool)],
-                               fts_dl_written: &mut Vec<(AttrId, RowBlock, Vec<u8>)>,
-                               stage_batch: &mut izzydb_storage::StorageBatch<'_>| {
-        if row_count_in_blk == 0 {
-            return;
-        }
-        stage_batch.put_doc_id_block(target_seg, blk, doc_id_blk);
-        *doc_id_blk = [0u64; ROW_BLOCK_SIZE];
+    let flush_current_block =
+        |blk: u32,
+         row_count_in_blk: usize,
+         doc_id_blk: &mut [DocId; ROW_BLOCK_SIZE],
+         col_builders: &mut Vec<ColumnBlockBuilder>,
+         dl_blocks: &mut [(DocLenBlock, bool)],
+         fts_dl_written: &mut Vec<(AttrId, RowBlock, Vec<u8>)>,
+         stage_batch: &mut izzydb_storage::StorageBatch<'_>| {
+            if row_count_in_blk == 0 {
+                return;
+            }
+            stage_batch.put_doc_id_block(target_seg, blk, doc_id_blk);
+            *doc_id_blk = [0u64; ROW_BLOCK_SIZE];
 
         for (&(attr_id, ty), b) in col_attrs.iter().zip(col_builders.iter_mut()) {
             let old_b = std::mem::replace(b, ColumnBlockBuilder::new(ty));
@@ -425,26 +393,17 @@ where
                     &old_b.encode(),
                 );
             }
-        }
-        for (entry, b) in detached_entries.iter().zip(det_builders.iter_mut()) {
-            let old_b = std::mem::replace(b, ColumnBlockBuilder::new(entry.attr_type));
-            if old_b.present_count() > 0 {
-                let g = detached_gens.get(&entry.id).copied().unwrap_or(0);
-                stage_batch.put_detached_block(
-                    &detached_key(entry.id, g, target_seg, blk),
-                    &old_b.encode(),
-                );
-            }
-        }
-        for (fi, (dl_blk, dirty)) in dl_blocks.iter_mut().enumerate() {
-            let old_dl = std::mem::take(dl_blk);
-            if *dirty {
-                *dirty = false;
-                fts_dl_written.push((
-                    fts_entries[fi].id,
-                    RowBlock::new(target_seg, blk),
-                    old_dl.encode(),
-                ));
+
+            for (fi, (dl_blk, dirty)) in dl_blocks.iter_mut().enumerate() {
+                let old_dl = std::mem::take(dl_blk);
+                if *dirty {
+                    *dirty = false;
+                    fts_dl_written.push((
+                        fts_entries[fi].id,
+                        RowBlock::new(target_seg, blk),
+                        old_dl.encode(),
+                    ));
+                }
             }
         }
     };
@@ -454,7 +413,6 @@ where
         if cand.live_rows == 0 {
             continue;
         }
-        src_det_cache.fill(None);
 
         let mut src_live_rows: Vec<RowId> = Vec::with_capacity(cand.live_rows as usize);
         let mut src_row_bytes: Vec<Vec<u8>> = Vec::with_capacity(cand.live_rows as usize);
@@ -490,7 +448,7 @@ where
             })?;
         }
 
-        for (idx, ((&src_row, doc_id), raw_bytes)) in src_live_rows
+        for (idx, ((&_, doc_id), raw_bytes)) in src_live_rows
             .iter()
             .zip(src_doc_ids)
             .zip(src_row_bytes.iter())
@@ -504,7 +462,6 @@ where
                     ROW_BLOCK_SIZE,
                     &mut doc_id_blk,
                     &mut col_builders,
-                    &mut det_builders,
                     &mut dl_blocks,
                     &mut fts_dl_written,
                     &mut stage_batch,
@@ -608,52 +565,8 @@ where
                 }
             }
 
-            // Detached columns carry-over
-            for (di, entry) in detached_entries.iter().enumerate() {
-                let col_gen = detached_gens.get(&entry.id).copied().unwrap_or(0);
-                let src_blk = src_row.block_idx();
-                let need_load = src_det_cache[di]
-                    .as_ref()
-                    .is_none_or(|(b, _)| *b != src_blk);
-                if need_load {
-                    let loaded = coll
-                        .storage
-                        .get_detached_block_pinned(entry.id, col_gen, cand.seg, src_blk)?
-                        .map(|s| s.to_vec());
-                    src_det_cache[di] = Some((src_blk, loaded));
-                }
-                if let Some((_, Some(ref blk_bytes))) = src_det_cache[di] {
-                    let bv = ColumnBlockView::parse(blk_bytes)?;
-                    if bv.is_present(src_row.slot()) {
-                        let val = bv.decode_attr_value(src_row.slot())?;
-                        det_builders[di].set_attr_value(slot, &val)?;
-                        if entry.filterable {
-                            for ak in extract_index_keys_for_attr(entry.id, &val)? {
-                                let tag = ak[2];
-                                if ak.len() > 3
-                                    && matches!(tag, TAG_INT | TAG_UINT | TAG_FLOAT | TAG_STRING)
-                                    && entry.attr_type.is_ordered()
-                                {
-                                    let z = zones
-                                        .entry((entry.id, tag))
-                                        .or_insert_with(|| ZoneEntry::singleton(&ak[3..]));
-                                    z.widen(&ak[3..]);
-                                }
-                                detached_postings[di]
-                                    .entry(ak)
-                                    .or_default()
-                                    .insert(dst_local);
-                            }
-                        }
-                    }
-                }
-            }
-
             // FTS re-encoding into exact T blocks
             for (fi, entry) in fts_entries.iter().enumerate() {
-                if entry.storage != ColumnStorage::Inline {
-                    continue;
-                }
                 let Some(val) = view.decode_field(entry.id)? else {
                     continue;
                 };
@@ -700,7 +613,6 @@ where
         last_count,
         &mut doc_id_blk,
         &mut col_builders,
-        &mut det_builders,
         &mut dl_blocks,
         &mut fts_dl_written,
         &mut stage_batch,
@@ -720,13 +632,7 @@ where
     for (ak, bm) in inline_postings {
         stage_batch.put_attr_posting(&make_posting_key(&ak, target_seg), &SegPosting::from_bitmap(bm).encode()?);
     }
-    for (entry, pmap) in detached_entries.iter().zip(detached_postings) {
-        let col_gen = detached_gens.get(&entry.id).copied().unwrap_or(0);
-        for (ak, bm) in pmap {
-            let pkey = detached_posting_key(entry.id, col_gen, ak[2], &ak[3..], target_seg);
-            stage_batch.put_detached_posting(&pkey, &SegPosting::from_bitmap(bm).encode()?);
-        }
-    }
+
     flush_bsi_planes(&mut bsi_planes, bsi_chunk, &mut bsi_builders, &bsi_specs);
     for ((aid, chunk, plane), bytes) in bsi_planes {
         stage_batch.put_bsi_plane(target_seg, aid, chunk, plane, &bytes);
@@ -914,22 +820,6 @@ pub(crate) fn retire_eligible_forwarding_segments(coll: &mut Collection) -> Resu
         return Ok(0);
     }
 
-    let det_gens: Vec<(AttrId, ColumnGen)> = all_detached_gens(&coll.storage)?
-        .into_iter()
-        .collect();
-    let mut all_det: Vec<(AttrId, ColumnGen)> = Vec::new();
-    for entry in coll
-        .schema
-        .entries()
-        .iter()
-        .filter(|e| e.storage == ColumnStorage::Detached)
-    {
-        let g = det_gens
-            .iter()
-            .find(|&&(id, _)| id == entry.id)
-            .map_or(0, |&(_, g)| g);
-        all_det.push((entry.id, g));
-    }
     let fts_attrs: Vec<AttrId> = coll.schema.fts_entries().map(|e| e.id).collect();
 
     let mut tx = TxContext::new(
@@ -940,7 +830,7 @@ pub(crate) fn retire_eligible_forwarding_segments(coll: &mut Collection) -> Resu
         coll.ann_meta.clone(),
     );
     for &seg in &eligible {
-        tx.retire_segment(seg, all_det.clone(), fts_attrs.clone());
+        tx.retire_segment(seg, fts_attrs.clone());
     }
     let (m, am) = tx.commit()?;
     coll.manifest = m;

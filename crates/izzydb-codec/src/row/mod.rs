@@ -12,3 +12,6 @@ use decode::decode_payload_value;
 use scalar::{raw_cmp_scalar, raw_contains_scalar, raw_eq_scalar};
 use writer::ByteReader;
 pub use writer::encode_row;
+
+mod patch;
+pub use patch::*;

@@ -4,7 +4,7 @@ A document is `(DocId, embedding, attributes)`:
 
 - `DocId` is a `u64` that **you** choose. It is the primary key.
 - `embedding` is `Option<&[f32]>` (`Some(&vec)` for vectored collections with `dim` finite values, or `None` for collections created with `CollectionConfig::without_vectors()`).
-- `attributes` is `Attributes = BTreeMap<String, AttributeValue>`. Every key must be declared in the schema (inline or detached).
+- `attributes` is `Attributes = BTreeMap<String, AttributeValue>`. Every key must be declared in the schema.
 
 All write methods are on `Collection` and take `&mut self`. Each call is **atomic** across the vector index, attribute indexes, and full-text index; if it returns `Err`, nothing was written.
 
@@ -33,7 +33,18 @@ col.upsert(42, Some(&embedding), attrs)?;
 // col.upsert(42, None, attrs)?;
 ```
 
-Documents append into the active segment (`RowId = (SegmentId, LocalId)`). If `42` already exists, its previous row is **tombstoned** and a new copy-on-write (CoW) row is appended: any inline or detached attribute you omit from `attrs` becomes missing (`Null`). Re-upserting an identical vector still updates the document by appending a new row and marking the old slot stale until `vacuum_ann` / `compact`.
+Documents append into the active segment (`RowId = (SegmentId, LocalId)`). If `42` already exists and either its attributes or its prepared vector differ from the stored row, its previous row is **tombstoned** and a new copy-on-write (CoW) row is appended: any attribute you omit from `attrs` becomes missing (`Null`). Re-upserting an identical document (same attributes and bitwise-identical prepared vector) is a no-op.
+
+Use `upsert_batch(&docs)` (`&[Document]`) to insert or replace many documents in one atomic transaction across `seal_rows` boundaries:
+
+```rust
+use izzydb::Document;
+
+col.upsert_batch(&[
+    Document { id: 42, embedding: Some(embedding.clone()), attributes: attrs.clone() },
+    Document { id: 43, embedding: Some(embedding2), attributes: attrs2 },
+])?;
+```
 
 Errors: `DimensionMismatch`, `NonFiniteVector`, `InvalidAttribute`.
 
@@ -48,9 +59,11 @@ match col.get(42)? {
 
 `Document { id, embedding: Option<Vec<f32>>, attributes }`. For `Cosine` collections the returned embedding is the L2-normalized form IzzyDB indexes, not necessarily the exact floats you supplied.
 
+Use `get_batch(&[1, 2, 3])` to fetch multiple documents in segment-sorted order (`Result<Vec<Option<Document>>>`).
+
 ## `patch` — partial update
 
-Use `DocumentPatch` when you want to change some fields on an existing document. Omitted attributes (both inline and detached) and an omitted embedding (`None`) are **preserved**.
+Use `DocumentPatch` when you want to change some fields on an existing document. Omitted attributes and an omitted embedding (`None`) are **preserved**.
 
 ```rust
 use izzydb::DocumentPatch;
@@ -67,7 +80,7 @@ col.patch(42, DocumentPatch::new().with_embedding(new_embedding))?;
 ```
 
 - Returns `TreeError::DocumentNotFound(id)` if the document does not exist (unlike `upsert`, `patch` never creates).
-- **Copy-on-write note:** Because sealed and open inline rows are append-only, `patch` tombstones the old `RowId` and appends a new CoW row carrying forward omitted fields. For attributes you mutate frequently (counters, popularity, moderation flags) without touching vectors or text, declare them as [Detached Columns](12-detached-columns.md) and update them in place with [`set_detached`](12-detached-columns.md#point-updates-with-set_detached).
+- **Copy-on-write note:** Because sealed and open rows in `cf_rows` are append-only, `patch` tombstones the old `RowId` and appends a new CoW row carrying forward omitted fields. For attributes you mutate frequently (counters, popularity, moderation flags) without touching vectors or text, update them in place with [`set_columns`](12-column-ingest.md#update-individual-documents).
 
 ### `patch_batch`
 
@@ -128,6 +141,6 @@ Returns every `DocId` matching a filter (attribute and/or full-text predicates),
 
 ## Batching advice
 
-- Each `upsert` is its own transaction. For **initial** loads of large datasets use [Bulk Import](10-bulk-import.md), which is dramatically faster.
-- For ongoing changes of many documents, prefer `patch_batch` / `delete_batch` over loops of single calls.
+- Each `upsert` is its own transaction. For **initial** loads of large datasets use [Bulk Import](10-bulk-import.md), which is dramatically faster; for live multi-document inserts, use `upsert_batch`.
+- For ongoing changes of many documents, prefer `patch_batch`, `delete_batch`, or [`set_columns_batch`](12-column-ingest.md#update-individual-documents) over loops of single calls.
 - There is no explicit `flush`/`commit`: a returned write has been applied to RocksDB and its write-ahead log (see [Durability](11-operations.md#durability) for what that does and does not guarantee).

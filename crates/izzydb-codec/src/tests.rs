@@ -39,12 +39,6 @@ fn key_ordering_and_splitting() {
     let (a, tag, vb, seg) = split_posting_key_parts(&pk1).unwrap();
     assert_eq!((a, tag, seg), (7, TAG_STRING, 2));
     assert_eq!(decode_str_ordered(vb).unwrap(), s);
-
-    // detached posting key
-    let dpk = detached_posting_key(3, 99, TAG_STRING, &val_bytes, 5);
-    let (dpre, dseg) = split_detached_posting_key(&dpk).unwrap();
-    assert_eq!(dseg, 5);
-    assert!(dpre.starts_with(&detached_posting_prefix(3, 99, TAG_STRING)));
 }
 
 #[test]
@@ -79,14 +73,6 @@ fn fixed_codecs_roundtrip_and_corruption() {
     assert!(!ze.widen(b"mid"));
     assert_eq!(ZoneEntry::decode(&ze.encode()).unwrap(), ze);
 
-    let dm = DetachedMeta {
-        state: 1,
-        current_gen: 4,
-        pending_gen: 5,
-        retired_below: 3,
-        built_against_watermark: RowId::new(2, 99),
-    };
-    assert_eq!(DetachedMeta::decode(&dm.encode()).unwrap(), dm);
 
     let mut block = [0u64; ROW_BLOCK_SIZE];
     block[0] = 11;
@@ -100,7 +86,6 @@ fn fixed_codecs_roundtrip_and_corruption() {
         let buf = vec![0u8; bad_len];
         assert!(Manifest::decode(&buf).is_err());
         assert!(SegmentMeta::decode(&buf).is_err());
-        assert!(DetachedMeta::decode(&buf).is_err());
         assert!(decode_doc_id_block(&buf).is_err());
     }
     assert!(ZoneEntry::decode(&[0u8; 3]).is_err());
@@ -134,11 +119,11 @@ fn seg_posting_roundtrip_sparse_and_roaring() {
 }
 
 #[test]
-fn row_view_v3_roundtrip_and_detached_skip() {
+fn row_view_v3_roundtrip() {
     let cfg = CollectionConfig::new(TreeConfig::new(4, DistanceMetric::L2Squared))
         .with_attribute("tag", AttributeType::String, true)
         .with_attribute("score", AttributeType::Float, true)
-        .with_detached_attribute("pop", AttributeType::Float, true);
+        .with_attribute("pop", AttributeType::Float, true);
     let schema = CollectionSchema::from_config(&cfg).unwrap();
 
     let mut attrs = Attributes::new();
@@ -149,11 +134,10 @@ fn row_view_v3_roundtrip_and_detached_skip() {
     let bytes = encode_row(&schema, &attrs, true).unwrap();
     let view = RowView::parse(&bytes).unwrap();
     assert!(view.has_vector());
-    assert_eq!(view.len(), 2); // detached 'pop' omitted from row
+    assert_eq!(view.len(), 3);
 
     let decoded = decode_row_attributes(&schema, &bytes).unwrap();
-    assert!(!decoded.contains_key("pop"));
-    assert_eq!(decoded.get("tag"), Some(&AttributeValue::String("alpha".into())));
+    assert_eq!(decoded.get("pop"), Some(&AttributeValue::Float(99.0)));
     assert_eq!(
         view.get_numeric_f64(schema.get_by_name("score").unwrap().id).unwrap(),
         Some(3.5)
@@ -166,4 +150,91 @@ fn row_view_v3_roundtrip_and_detached_skip() {
         )
         .unwrap()
     );
+}
+
+#[test]
+fn row_patch_preserves_flags_and_compounds_clears() {
+    use std::collections::BTreeMap;
+
+    let values = [
+        ("bool", AttributeType::Bool, AttributeValue::Bool(true)),
+        ("int", AttributeType::Int, AttributeValue::Int(-4)),
+        ("uint", AttributeType::Uint, AttributeValue::Uint(u64::MAX)),
+        ("float", AttributeType::Float, AttributeValue::Float(2.5)),
+        (
+            "string",
+            AttributeType::String,
+            AttributeValue::String("café".into()),
+        ),
+        (
+            "ints",
+            AttributeType::IntArray,
+            AttributeValue::IntArray(vec![-3, 5]),
+        ),
+        (
+            "uints",
+            AttributeType::UintArray,
+            AttributeValue::UintArray(vec![8, 10]),
+        ),
+        (
+            "strings",
+            AttributeType::StringArray,
+            AttributeValue::StringArray(vec!["".into(), "x".into()]),
+        ),
+    ];
+    let cfg = values.iter().fold(
+        CollectionConfig::without_vectors(),
+        |cfg, (name, kind, _)| cfg.with_attribute(*name, *kind, false),
+    );
+    let schema = CollectionSchema::from_config(&cfg).unwrap();
+    let fields: BTreeMap<_, _> = values
+        .iter()
+        .map(|(name, _, value)| (schema.get_by_name(name).unwrap().id, value.clone()))
+        .collect();
+    let patch = encode_row_patch(&fields, &schema).unwrap();
+    let no_base = merge_row_patches(None, [&patch[..]]).unwrap();
+    let row = RowView::parse(&no_base).unwrap();
+    assert!(!row.has_vector());
+    for (&id, value) in &fields {
+        assert_eq!(row.decode_field(id).unwrap().as_ref(), Some(value));
+    }
+
+    let attrs: Attributes = values
+        .into_iter()
+        .map(|(name, _, value)| (name.into(), value))
+        .collect();
+    let base = encode_row(&schema, &attrs, true).unwrap();
+    let id = schema.get_by_name("string").unwrap().id;
+    let clear = encode_row_patch(&BTreeMap::from([(id, AttributeValue::Null)]), &schema).unwrap();
+    let combined = combine_row_patches([&patch[..], &clear[..]]).unwrap();
+    let materialized = merge_row_patches(Some(&base), [&combined[..]]).unwrap();
+    assert_eq!(
+        materialized,
+        merge_row_patches(Some(&base), [&patch[..], &clear[..]]).unwrap()
+    );
+    let row = RowView::parse(&materialized).unwrap();
+    assert!(row.has_vector());
+    assert_eq!(row.decode_field(id).unwrap(), None);
+    assert_eq!(row.len(), fields.len() - 1);
+}
+
+#[test]
+fn posting_patch_compounds_changes_across_encodings() {
+    let base = SegPosting::encode_sorted_locals(&[0, 1]).unwrap();
+    let add = (2..10_000).collect();
+    let remove = [0, 1].into_iter().collect();
+    let patch = encode_posting_patch(&add, &remove);
+    let dense = merge_posting_patches(Some(&base), [&patch[..]]).unwrap();
+    assert!(matches!(
+        SegPostingView::parse(&dense).unwrap(),
+        SegPostingView::Roaring(_)
+    ));
+    let clear = encode_posting_patch(&Default::default(), &add);
+    let combined = combine_posting_patches([&patch[..], &clear[..]]).unwrap();
+    let empty = merge_posting_patches(Some(&base), [&combined[..]]).unwrap();
+    assert_eq!(
+        empty,
+        merge_posting_patches(Some(&dense), [&clear[..]]).unwrap()
+    );
+    assert_eq!(empty, SegPosting::encode_sorted_locals(&[]).unwrap());
 }

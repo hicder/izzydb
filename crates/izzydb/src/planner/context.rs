@@ -1,18 +1,16 @@
 //! Catalog state captured once per query.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use izzydb_core::config::{AttrId, ColumnGen, SegmentId};
+use izzydb_core::config::SegmentId;
 use izzydb_core::error::Result;
-use izzydb_core::schema::{CollectionSchema, ColumnStorage};
+use izzydb_core::schema::CollectionSchema;
 use izzydb_storage::codec::{SEG_FLAG_HAS_COLUMNS, SegmentState};
 use izzydb_storage::{LeafAttrSpec, SegmentTableSnapshot, Storage, ZoneTable};
 use roaring::RoaringBitmap;
 
 use crate::columns::force_row_fallback_enabled;
-use crate::detached::all_detached_gens;
 use crate::fts_index::FtsIndex;
 
 /// Index of a [`SegmentClass`] in [`SegmentClasses`].
@@ -146,8 +144,6 @@ pub(crate) struct PlanContext<'a> {
     pub fts: &'a FtsIndex,
     /// The single segment table snapshot used by both planning and execution.
     pub snap: Arc<SegmentTableSnapshot>,
-    /// Current detached generation per detached attribute.
-    pub detached_gens: HashMap<AttrId, ColumnGen>,
     /// ANN shape when the query uses the vector index.
     pub ann: Option<AnnShape>,
     /// Range zone maps (`0x12`), loaded on first range predicate.
@@ -161,26 +157,17 @@ pub(crate) struct PlanContext<'a> {
 }
 
 impl<'a> PlanContext<'a> {
-    /// Take the query's segment snapshot and detached generations.
+    /// Take the query's segment snapshot.
     pub(crate) fn capture(
         storage: &'a Storage,
         schema: &'a CollectionSchema,
         fts: &'a FtsIndex,
     ) -> Result<Self> {
-        let has_detached = schema
-            .entries()
-            .iter()
-            .any(|e| e.storage == ColumnStorage::Detached);
         Ok(Self {
             storage,
             schema,
             fts,
             snap: storage.segment_snapshot(),
-            detached_gens: if has_detached {
-                all_detached_gens(storage)?
-            } else {
-                HashMap::new()
-            },
             ann: None,
             zones: OnceCell::new(),
             leaf_specs: OnceCell::new(),
@@ -189,11 +176,6 @@ impl<'a> PlanContext<'a> {
         })
     }
 
-    /// Current detached generation of `attr` (`0` when it has never been published).
-    #[inline]
-    pub(crate) fn detached_gen(&self, attr: AttrId) -> ColumnGen {
-        self.detached_gens.get(&attr).copied().unwrap_or(0)
-    }
 
     /// Range zone maps for this query.
     pub(crate) fn zones(&self) -> Result<&ZoneTable> {

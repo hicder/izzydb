@@ -11,7 +11,7 @@ Implementation sources:
 
 ```text
  request ─► LogicalFilter   validate + compile once (FilterExpr with pre-order ids)
-         ─► PlanContext     one segment snapshot; detached generations; zones, segment
+         ─► PlanContext     one segment snapshot; zones, segment
                             classes, leaf specs and live rows loaded on first use
          ─► planner         memoized estimates; access path per predicate x segment class;
                             query strategy
@@ -24,7 +24,7 @@ Implementation sources:
 |---|---|
 | `context.rs` | `PlanContext`, `SegmentClass`, `AnnShape` |
 | `logical.rs` | `LogicalFilter`, `FilterExpr` normalization |
-| `estimate.rs` | `Estimator`: cardinalities from `0x06`/`0x07` counts and FTS document frequencies |
+| `estimate.rs` | `Estimator`: cardinalities from `0x06` counts and FTS document frequencies |
 | `cost.rs` | `CostParams`: every threshold, including the `GROUP BY` ones |
 | `rows.rs` | Row-source planning, zone pruning, range and residual access paths |
 | `query.rs` | `FilterQuery` and the vector, `ORDER BY`, lexical, rank and facet planners |
@@ -53,8 +53,8 @@ Access paths are chosen per **segment class** (`open` or `sealed`, with or witho
 
 | Decision | Paths | Rule |
 |---|---|---|
-| Range | `Bsi`, `Postings`, `ZonePruned` | `Bsi` for sealed classes of inline numeric attributes when the range covers at least 1,024 distinct values. Segment metadata does not record BSI presence, so a segment without planes falls back to postings at run time. |
-| Residual | `ColumnBlocks`, `MixedDetached`, `RowView`, `PostingMembership` | Detached filters use the mixed batch; scalar-only filters read `cf_columns` on columnized segments; everything else reads rows. Vector post-filtering prefers posting membership for a single inline equality or its negation. |
+| Range | `Bsi`, `Postings`, `ZonePruned` | `Bsi` for sealed classes of filterable numeric attributes when the range covers at least 1,024 distinct values. Segment metadata does not record BSI presence, so a segment without planes falls back to postings at run time. |
+| Residual | `ColumnBlocks`, `RowView`, `PostingMembership` | Scalar-only filters read `cf_columns` on columnized segments; everything else reads rows. Vector post-filtering prefers posting membership for a single scalar equality or its negation. |
 
 Executing a source yields a `RowOutcome`: `All`, `Empty`, `Rows`, or `Lazy { residual, seed, estimate }`.
 
