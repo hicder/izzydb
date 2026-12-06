@@ -43,15 +43,15 @@ IzzyDB is an embedded (in-process, no server) hybrid search engine library in Ru
 - `izzydb-core` — `CollectionConfig`/`TreeConfig`/`SegmentConfig` (`config.rs`), `TreeError`/`Result` (`error.rs`), schema (`schema/`), `Filter` AST + validation (`filter.rs`), `RankBy`/`OrderBySpec` (`rank.rs`), facet and group-by spec types, metrics, `RowSet`, k-means, SIMD distance kernels.
 - `izzydb-fts` — analyzer, posting/position block formats (`block/`), BM25, MAXSCORE engine (`maxscore/`).
 - `izzydb-rabitq` — RaBitQ quantizer and SIMD scoring.
-- `izzydb-codec` — keyspace layout and binary encodings: keys (`keys.rs`), order-preserving scalars (`ordered.rs`), postings, segment metadata, packed rows (`row/`).
-- `izzydb-storage` — RocksDB wrapper: CF names and open (`storage/mod.rs`), CF tuning (`cf_options.rs`), compaction filters, atomic write transactions (`storage/tx/`), ANN node formats (`node/`), column blocks (`column/`), BSI, vector/RaBitQ chunks. Re-exports `izzydb-codec` as `codec`.
+- `izzydb-codec` — keyspace layout and binary encodings: keys (`keys.rs`), order-preserving scalars (`ordered.rs`), postings, segment metadata, packed rows (`row/`), and merge-operand formats: `RowPatch` (`row/patch.rs`) and `SegPostingPatch` (`posting_patch.rs`).
+- `izzydb-storage` — RocksDB wrapper: CF names and open (`storage/mod.rs`), CF tuning (`cf_options.rs`), compaction filters, atomic write transactions (`storage/tx/`, with staged merge patches in `tx/patches.rs`), ANN node formats (`node/`), column blocks and `ColumnBlockPatch` (`column/`), merge operators on `cf_rows`/`cf_columns`/`cf_attr_postings` (`cf_options.rs`, `storage/batch.rs`), BSI, vector/RaBitQ chunks. Re-exports `izzydb-codec` as `codec`.
 - `izzydb` — the engine:
   - `collection/` — public `Collection` API split by concern: `write.rs` (upsert/patch/delete/by-filter), `read.rs` (get, vector `search`), `query.rs` (BM25, hybrid, `order_by`), `facets.rs`, `explain.rs` (`explain`, `run_with_trace`), `maintenance.rs` (compact, vacuum, maintenance), `types.rs` (`Document`, `HybridSearchOptions`, …).
   - `planner/` (`pub(crate)`) — logical → physical plans, cost/estimates, `explain` output, `test_hooks.rs`.
   - `search/` (ANN traversal, filtered search, rerank), `filter_plan/` (filter execution over postings/columns/BSI), `fts_index/`, `rank_eval/`, `order_by.rs`, `facet/` (`strat_*.rs` strategies), `group_by/`.
   - `segments.rs`, `compaction.rs`, `column_ingest/` (bulk `column_ingest()`/`publish_columns` and point `set_columns*` via the shared change engine in `point_write.rs`), `tree/` (ANN tree + split/rebalance), `lire.rs`, `columns.rs`, `bsi.rs`, `attr_index.rs`.
   - `verify/` — exhaustive invariant checker behind `Collection::verify_invariants`.
-- `izzydb-bulk` — offline Parquet importer/appender building external SSTs; `izzydb-import` CLI in `src/bin/`.
+- `izzydb-bulk` — offline Parquet importer/appender building external SSTs, plus a Parquet column scanner that feeds `Collection::column_ingest`; `izzydb-import` CLI in `src/bin/`.
 - `izzydb-bench` (`publish = false`) — one benchmark per file in `src/bin/*_bench.rs`, shared helpers in `src/lib.rs`.
 
 Docs: `docs/guide/` (numbered user guide, index in `docs/guide/README.md`), `docs/architecture/` (internals; `key-encoding.md` is the on-disk format spec), `docs/perf/` (dated perf write-ups), `docs/plans/` (dated plans).
@@ -89,5 +89,6 @@ CI does not run `cargo fmt` or Clippy; run Clippy yourself. Always run benches w
 - **New `AttributeType`:** `izzydb-core/src/schema/` (`attr_type.rs`, `entry.rs`, `value.rs`), codec row encode/decode (`row/`), column blocks (`izzydb-storage/src/column/`), facet strategies (`facet/strat_*.rs`), and the Parquet reader (`izzydb-bulk/src/common/parquet_reader/`).
 - **New `RankBy` node:** `izzydb-core/src/rank.rs`, `rank_eval/node.rs`, `planner/rank.rs`, and `fts_index/query.rs` if it touches BM25.
 - **New column family or on-disk format change:** CF constant + open list in `izzydb-storage/src/storage/mod.rs`, tuning in `cf_options.rs`, key builders in `izzydb-codec/src/keys.rs`, writes in `storage/tx/`, a merge operator if it takes patches (`cf_options.rs`, `izzydb-storage/src/storage/tx/patches.rs`), a check in `crates/izzydb/src/verify/`, the bulk importer's SST pipeline (`izzydb-bulk/src/pipeline/`), and `docs/architecture/key-encoding.md`.
+- **Change how attribute cells are updated in place (`set_columns*`, `publish_columns`):** `izzydb/src/column_ingest/point_write.rs` (shared `apply_cell_changes_in_tx`), operand encoders in `izzydb-codec/src/row/patch.rs`, `posting_patch.rs` and `izzydb-storage/src/column/patch.rs`, staging in `izzydb-storage/src/storage/tx/patches.rs`, and `docs/architecture/column-ingest.md` plus `key-encoding.md` §4.13.
 - **New test:** feature-level → `crates/izzydb/tests/<feature>_tests.rs`; format/codec round-trip → that crate's `tests.rs`; planner internals → `crates/izzydb/src/planner/tests.rs`.
 - **New benchmark:** add `crates/izzydb-bench/src/bin/<name>_bench.rs` (auto-discovered) and list it under "Tests & Benchmarks" in `README.md`.
