@@ -1,4 +1,4 @@
-//! Parquet scanning and staging of documents/detached columns.
+//! Parquet scanning and staging of documents.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -16,7 +16,7 @@ use izzydb::config::{AttrId, DistanceMetric, DocId};
 use izzydb::error::{Result, TreeError};
 use izzydb::metric::prepare_vector;
 use izzydb::schema::{
-    AttributeType, AttributeValue, Attributes, CollectionSchema, ColumnStorage, SchemaEntry,
+    AttributeType, AttributeValue, Attributes, CollectionSchema, SchemaEntry,
 };
 
 use crate::DuplicatePolicy;
@@ -39,7 +39,6 @@ pub(super) struct AttrColumnBinding {
     pub(super) schema_attr_name: String,
     pub(super) attr_id: AttrId,
     pub(super) attr_type: AttributeType,
-    pub(super) storage: ColumnStorage,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -58,10 +57,6 @@ pub fn scan_and_stage(
         TreeError::Storage(format!("create staging dir {}: {e}", stage_dir.display()))
     })?;
 
-    let schema_has_detached = schema
-        .entries()
-        .iter()
-        .any(|e| e.storage == ColumnStorage::Detached);
     let col_to_schema = build_column_mapping(schema, column_map)?;
 
     let mut tasks = Vec::new();
@@ -129,7 +124,6 @@ pub fn scan_and_stage(
             rows_by_doc_id_path,
             rows_by_row_id_path: None,
             live_rows: Vec::new(),
-            has_detached_staging: schema_has_detached,
         });
     }
 
@@ -235,7 +229,6 @@ pub fn scan_and_stage(
                     task.global_row_start + rg_row_offset as u32,
                     &batch,
                     schema,
-                    schema_has_detached,
                     vec_cfg,
                     id_column,
                     &task.attr_bindings,
@@ -310,13 +303,13 @@ pub fn scan_and_stage(
         rows_by_doc_id_path,
         rows_by_row_id_path: None,
         live_rows,
-        has_detached_staging: schema_has_detached,
     })
 }
 
-/// Read selected detached columns from `parquet_files` as `(DocId, Vec<AttributeValue>)` pairs
+/// Read selected columns from `parquet_files` as `(DocId, Vec<AttributeValue>)` pairs
 /// aligned with `target_columns` order (substituting `AttributeValue::Null` for missing/null cells).
-pub fn scan_detached_from_parquet(
+/// Works for any non-FTS attribute.
+pub fn scan_columns_from_parquet(
     parquet_files: &[PathBuf],
     schema: &CollectionSchema,
     id_column: &str,
@@ -325,7 +318,7 @@ pub fn scan_detached_from_parquet(
 ) -> Result<Vec<(DocId, Vec<AttributeValue>)>> {
     if target_columns.is_empty() {
         return Err(TreeError::InvalidSchema(
-            "detached column import requires at least one column".into(),
+            "column import requires at least one column".into(),
         ));
     }
 
@@ -333,16 +326,16 @@ pub fn scan_detached_from_parquet(
     let mut target_set: HashSet<&str> = HashSet::new();
     for name in target_columns {
         let entry = schema.get_by_name(name).ok_or_else(|| {
-            TreeError::InvalidSchema(format!("unknown detached attribute '{name}'"))
+            TreeError::InvalidSchema(format!("unknown attribute '{name}'"))
         })?;
-        if entry.storage != ColumnStorage::Detached {
+        if entry.full_text_search.is_some() {
             return Err(TreeError::InvalidSchema(format!(
-                "attribute '{name}' is Inline, not Detached"
+                "attribute '{name}' has full-text search and cannot be bulk column-ingested"
             )));
         }
         if !target_set.insert(name.as_str()) {
             return Err(TreeError::InvalidSchema(format!(
-                "duplicate detached column '{name}'"
+                "duplicate column '{name}'"
             )));
         }
         target_entries.push(entry);
@@ -456,7 +449,6 @@ pub(super) fn process_record_batch(
     global_row_base: u32,
     batch: &RecordBatch,
     schema: &CollectionSchema,
-    schema_has_detached: bool,
     vec_cfg: Option<(usize, DistanceMetric, &str)>,
     id_column: &str,
     attr_bindings: &[AttrColumnBinding],
@@ -522,7 +514,7 @@ pub(super) fn process_record_batch(
 
         let mut attrs = Attributes::new();
         for &(binding, arr) in &attr_cols {
-            let _ = (binding.attr_id, binding.storage);
+            let _ = binding.attr_id;
             if let Some(val) = decode_attr_value(
                 path,
                 rg_idx,
@@ -542,7 +534,7 @@ pub(super) fn process_record_batch(
                 reason: format!("{}:{rg_idx}:{file_row}: {e}", path.display()),
             })?;
 
-        let doc_bytes = encode_staged_doc(schema, &attrs, vec_cfg.is_some(), schema_has_detached)?;
+        let doc_bytes = encode_staged_doc(schema, &attrs, vec_cfg.is_some())?;
         let offset = doc_writer.offset;
         let len = doc_bytes.len() as u32;
         doc_writer.writer.write_all(&doc_bytes).map_err(map_io)?;

@@ -1073,30 +1073,20 @@ fn verify_chunk(
 ) -> Result<()> {
     let (storage, schema, fts_index) = (ctx.storage, ctx.schema, ctx.fts);
     let res_filter = &residual.filter;
-    if residual.eval.contains(&ResidualEval::MixedDetached) {
-        let flags =
-            crate::detached::filter_rows_mixed_batch(storage, schema, fts_index, res_filter, rows)?;
-        for (&(_, cand), ok) in chunk.iter().zip(flags) {
-            if ok {
-                verified.push(cand);
-            }
-        }
-    } else {
-        let slices = storage.multi_get_row_bytes_pinned(rows)?;
-        for (&(row, cand), opt_slice) in chunk.iter().zip(slices.iter()) {
-            let slice = opt_slice.as_ref().ok_or_else(|| {
-                TreeError::InvariantViolation(format!("row {row:?} missing in cf_rows"))
-            })?;
-            let view = RowView::parse(slice)?;
-            if view.matches_filter(
-                schema,
-                res_filter,
-                &mut |kind, attr, query, last_as_prefix, val| {
-                    fts_index.matches_fts_attr(schema, kind, attr, query, last_as_prefix, val)
-                },
-            )? {
-                verified.push(cand);
-            }
+    let slices = storage.multi_get_row_bytes_pinned(rows)?;
+    for (&(row, cand), opt_slice) in chunk.iter().zip(slices.iter()) {
+        let slice = opt_slice.as_ref().ok_or_else(|| {
+            TreeError::InvariantViolation(format!("row {row:?} missing in cf_rows"))
+        })?;
+        let view = RowView::parse(slice)?;
+        if view.matches_filter(
+            schema,
+            res_filter,
+            &mut |kind, attr, query, last_as_prefix, val| {
+                fts_index.matches_fts_attr(schema, kind, attr, query, last_as_prefix, val)
+            },
+        )? {
+            verified.push(cand);
         }
     }
     Ok(())

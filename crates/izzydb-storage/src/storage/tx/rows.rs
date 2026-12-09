@@ -1,7 +1,5 @@
 //! Rows, vectors, id map, and row-to-doc block map overlay.
 
-
-
 use izzydb_core::config::{
     AttrId, DistanceMetric, DocId, RABITQ_CHUNK_SIZE, ROW_BLOCK_SIZE, RowId, SegmentId,
     VECTOR_CHUNK_SIZE,
@@ -38,10 +36,17 @@ impl <'a> TxContext<'a> {
     }
 
     pub fn get_row_bytes(&self, row: RowId) -> Result<Option<Vec<u8>>> {
-        if let Some(opt) = self.dirty_rows.get(&row) {
-            return Ok(opt.clone());
+        let base = match self.dirty_rows.get(&row) {
+            Some(opt) => opt.clone(),
+            None => self.storage.get_row_bytes(row)?,
+        };
+        match self.row_patch_operand(row) {
+            None => Ok(base),
+            Some(operand) => {
+                let operand = operand?;
+                Ok(Some(crate::codec::apply_row_patch(base.as_deref(), &operand)?))
+            }
         }
-        self.storage.get_row_bytes(row)
     }
 
     pub fn put_row_bytes(&mut self, row: RowId, bytes: Vec<u8>) {
@@ -81,14 +86,29 @@ impl <'a> TxContext<'a> {
             if deleted_bm.is_some_and(|bm| bm.contains(row.local())) {
                 return Ok(());
             }
-            if let Some(opt) = self.dirty_rows.get(&row) {
-                if let Some(bytes) = opt {
-                    visit(row, bytes)?;
-                }
-            } else {
-                visit(row, db_bytes)?;
+            // Overlay any staged row patch on whichever base wins (staged put
+            // or committed bytes), mirroring `get_row_bytes`.
+            match self.dirty_rows.get(&row) {
+                Some(Some(bytes)) => match self.row_patch_operand(row) {
+                    Some(operand) => {
+                        let operand = operand?;
+                        let merged =
+                            crate::codec::apply_row_patch(Some(bytes), &operand)?;
+                        visit(row, &merged)
+                    }
+                    None => visit(row, bytes),
+                },
+                Some(None) => Ok(()),
+                None => match self.row_patch_operand(row) {
+                    Some(operand) => {
+                        let operand = operand?;
+                        let merged =
+                            crate::codec::apply_row_patch(Some(db_bytes), &operand)?;
+                        visit(row, &merged)
+                    }
+                    None => visit(row, db_bytes),
+                },
             }
-            Ok(())
         })?;
 
         let start_dirty = match last_db_row {
@@ -101,7 +121,15 @@ impl <'a> TxContext<'a> {
                 continue;
             }
             if let Some(bytes) = opt {
-                visit(row, bytes)?;
+                match self.row_patch_operand(row) {
+                    Some(operand) => {
+                        let operand = operand?;
+                        let merged =
+                            crate::codec::apply_row_patch(Some(bytes), &operand)?;
+                        visit(row, &merged)?;
+                    }
+                    None => visit(row, bytes)?,
+                }
             }
         }
         Ok(())

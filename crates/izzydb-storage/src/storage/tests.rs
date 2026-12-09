@@ -1,7 +1,7 @@
 use super::*;
 use crate::codec::row_key;
 use izzydb_core::schema::CollectionSchema;
-use izzydb_core::config::{DistanceMetric, TreeConfig};
+use izzydb_core::config::{DistanceMetric, RowId, TreeConfig};
 use rocksdb::SstFileWriter;
 use tempfile::TempDir;
 
@@ -48,6 +48,106 @@ fn test_sst_ingest_and_bulk_import_marker() {
         reopened.get_row_bytes(RowId::new(0, 20)).unwrap().as_deref(),
         Some(b"row-20".as_slice())
     );
+}
+
+#[test]
+fn test_merge_operators_patch_rows_columns_and_postings() {
+    use crate::codec::{SegPosting, SegPostingPatch, column_key, encode_row, encode_row_patch};
+    use izzydb_core::schema::{AttributeType, AttributeValue, Attributes, CollectionSchema};
+    use crate::column::{ColumnBlockBuilder, ColumnBlockPatch};
+
+    let dir = TempDir::new().unwrap();
+    let sst_dir = TempDir::new().unwrap();
+    let cfg = CollectionConfig::without_vectors()
+        .with_attribute("name", AttributeType::String, true)
+        .with_attribute("score", AttributeType::Int, true);
+    let schema = CollectionSchema::from_config(&cfg).unwrap();
+    let (storage, _m, _a) = Storage::open(dir.path(), &cfg).unwrap();
+    storage.put_schema(&schema).unwrap();
+
+    let row = RowId::new(0, 5);
+    let mut attrs = Attributes::new();
+    attrs.insert("name".into(), AttributeValue::String("alpha".into()));
+    attrs.insert("score".into(), AttributeValue::Int(1));
+    let base_row = encode_row(&schema, &attrs, false).unwrap();
+
+    // Base row + column block + posting via a normal batch.
+    let mut batch = storage.new_batch();
+    batch.put_row_bytes(row, &base_row);
+    let score_id = schema.get_by_name("score").unwrap().id;
+    let name_id = schema.get_by_name("name").unwrap().id;
+    let mut col_builder = ColumnBlockBuilder::new(AttributeType::Int);
+    col_builder
+        .set_attr_value(5, &AttributeValue::Int(1))
+        .unwrap();
+    batch.put_column_block(
+        &column_key(0, score_id, 0),
+        &col_builder.encode(),
+    );
+    let posting_key =
+        crate::codec::posting_key(score_id, 2, &1i64.to_be_bytes(), 0);
+    storage.write_batch(batch).unwrap();
+
+    // 1) RowPatch via WriteBatch::merge_cf.
+    let row_patch = encode_row_patch(&[
+        (score_id, AttributeValue::Int(42)),
+        (name_id, AttributeValue::Null),
+    ])
+    .unwrap();
+    let mut batch = storage.new_batch();
+    batch.merge_row(row, &row_patch);
+    storage.write_batch(batch).unwrap();
+    let merged = storage.get_row_bytes(row).unwrap().unwrap();
+    let decoded = crate::codec::decode_row_attributes(&schema, &merged).unwrap();
+    assert_eq!(decoded.get("score"), Some(&AttributeValue::Int(42)));
+    assert!(!decoded.contains_key("name"));
+
+    // 2) ColumnBlockPatch via SstFileWriter::merge + ingest.
+    let col_patch =
+        ColumnBlockPatch::patch(AttributeType::Int, &[(5, AttributeValue::Int(42))])
+            .encode()
+            .unwrap();
+    let sst_path = sst_dir.path().join("col_patch.sst");
+    {
+        let opts = storage.cf_options(CF_COLUMNS).unwrap();
+        let mut writer = SstFileWriter::create(&opts);
+        writer.open(&sst_path).unwrap();
+        writer
+            .merge(column_key(0, score_id, 0), col_patch)
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    storage.ingest_sst_files(CF_COLUMNS, std::slice::from_ref(&sst_path)).unwrap();
+    let block = storage
+        .get_column_block_pinned(0, score_id, 0)
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    let view = crate::column::ColumnBlockView::parse(&block).unwrap();
+    assert_eq!(view.get_i64(5), Some(42));
+
+    // 3) SegPostingPatch via WriteBatch::merge_cf (no base posting yet).
+    let patch = SegPostingPatch::new([5], []).encode();
+    let mut batch = storage.new_batch();
+    batch.merge_attr_posting(&posting_key, &patch);
+    storage.write_batch(batch).unwrap();
+    let posting = storage.get_attr_posting(&posting_key).unwrap().unwrap();
+    assert_eq!(posting.as_bitmap(), &SegPosting::from_locals(&[5]).as_bitmap().clone());
+
+    // 4) Compaction folds merge operands into base values; reads stay identical.
+    storage.compact_range_all().unwrap();
+    let merged = storage.get_row_bytes(row).unwrap().unwrap();
+    let decoded = crate::codec::decode_row_attributes(&schema, &merged).unwrap();
+    assert_eq!(decoded.get("score"), Some(&AttributeValue::Int(42)));
+    let block = storage
+        .get_column_block_pinned(0, score_id, 0)
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    let view = crate::column::ColumnBlockView::parse(&block).unwrap();
+    assert_eq!(view.get_i64(5), Some(42));
+    let posting = storage.get_attr_posting(&posting_key).unwrap().unwrap();
+    assert!(posting.as_bitmap().contains(5));
 }
 
 #[test]

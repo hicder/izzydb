@@ -7,7 +7,7 @@ use crate::codec::RowFieldRef;
 
 use super::*;
 
-/// Typed 256-slot block builder + encoder for `cf_columns` and `cf_detached`.
+/// Typed 256-slot block builder + encoder for `cf_columns`.
 #[derive(Debug, Clone)]
 pub enum ColumnBlockBuilder {
     Bool {
@@ -82,25 +82,25 @@ impl ColumnBlockBuilder {
             },
             AttributeType::String => Self::String {
                 present: [0; 4],
-                offsets: [0; ROW_BLOCK_SIZE + 1],
+                offsets: [UNSET_OFFSET; ROW_BLOCK_SIZE + 1],
                 data: Vec::new(),
                 present_count: 0,
             },
             AttributeType::IntArray => Self::IntArray {
                 present: [0; 4],
-                offsets: [0; ROW_BLOCK_SIZE + 1],
+                offsets: [UNSET_OFFSET; ROW_BLOCK_SIZE + 1],
                 elems: Vec::new(),
                 present_count: 0,
             },
             AttributeType::UintArray => Self::UintArray {
                 present: [0; 4],
-                offsets: [0; ROW_BLOCK_SIZE + 1],
+                offsets: [UNSET_OFFSET; ROW_BLOCK_SIZE + 1],
                 elems: Vec::new(),
                 present_count: 0,
             },
             AttributeType::StringArray => Self::StringArray {
                 present: [0; 4],
-                elem_offsets: [0; ROW_BLOCK_SIZE + 1],
+                elem_offsets: [UNSET_OFFSET; ROW_BLOCK_SIZE + 1],
                 str_offsets: vec![0],
                 data: Vec::new(),
                 present_count: 0,
@@ -723,17 +723,18 @@ impl ColumnBlockBuilder {
     }
 }
 
+// Zero is a valid offset for leading empty strings and arrays, so unset
+// per-slot offsets need a sentinel that no real offset can equal in practice
+// (a block's data would have to reach `u32::MAX` bytes/elements first).
+const UNSET_OFFSET: u32 = u32::MAX;
+
 #[inline]
 pub(super) fn fill_pending_offsets(offsets: &mut [u32; ROW_BLOCK_SIZE + 1], upto_slot: usize, cur: u32) {
-    let mut i = upto_slot;
-    while i > 0 && offsets[i] == 0 {
-        offsets[i] = cur;
-        i -= 1;
-    }
-    if upto_slot == ROW_BLOCK_SIZE {
-        offsets[ROW_BLOCK_SIZE] = cur;
-    } else if offsets[upto_slot] == 0 {
-        offsets[upto_slot] = cur;
+    for offset in offsets[..=upto_slot].iter_mut().rev() {
+        if *offset != UNSET_OFFSET {
+            break;
+        }
+        *offset = cur;
     }
 }
 

@@ -111,12 +111,12 @@ let mut col = Collection::open("./my_collection", config)?;
 
 - **Path does not exist:** it is created and the schema is stored in the database.
 - **Path exists:** the stored schema is compared with your `CollectionConfig`:
-  - every attribute you declare that already exists must have the **same type, `filterable` flag, storage mode (`Inline`/`Detached`), `column` flag, and full-text config**, otherwise `Collection::open` fails with `TreeError::ConfigMismatch { field, expected, actual }`;
+  - every attribute you declare that already exists must have the **same type, `filterable` flag, `column` flag, and full-text config**, otherwise `Collection::open` fails with `TreeError::ConfigMismatch { field, expected, actual }`;
   - **new attributes are added.** Old documents simply read as missing for them. If a new attribute is full-text indexed, existing documents are back-filled into the FTS index during `open`.
 - Attributes that are in the database but **not** in your config are kept as-is. Still, pass your complete schema every time so the config in your code stays the source of truth.
 - Vector `dim` and `metric` (and `has_vectors`) must match the stored values.
 
-Things you **cannot** do in place: change an attribute's type, toggle `filterable`, change its `Inline`/`Detached` storage or `column` flag, change its full-text settings, or change `dim`/`metric`. To make such a change, create a new collection and re-ingest (see [Bulk Import](10-bulk-import.md)).
+Things you **cannot** do in place: change an attribute's type, toggle `filterable`, change its `column` flag, change its full-text settings, or change `dim`/`metric`. You **can** add a brand-new attribute in place (see [Column Ingest](12-column-ingest.md)). To make such a change, create a new collection and re-ingest (see [Bulk Import](10-bulk-import.md)).
 
 ## Inspecting a collection
 

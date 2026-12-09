@@ -126,5 +126,4 @@ pub struct StagedData {
     /// import assigns cluster-ordered [`RowId`](izzydb_core::config::RowId)s.
     pub rows_by_row_id_path: Option<PathBuf>,
     pub live_rows: Vec<u32>,
-    pub has_detached_staging: bool,
 }

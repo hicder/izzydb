@@ -407,7 +407,7 @@ impl<'a> ColumnBlockView<'a> {
         Ok(())
     }
 
-    /// Decode any `slot` into an owned [`AttributeValue`] (for `Collection::get` / detached reads).
+    /// Decode any `slot` into an owned [`AttributeValue`] (for `Collection::get` / column reads).
     pub fn decode_attr_value(&self, slot: u8) -> Result<AttributeValue> {
         if !self.is_present(slot) {
             return Ok(AttributeValue::Null);

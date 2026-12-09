@@ -78,6 +78,22 @@ impl AttrPostingCache {
         self.map.insert(key, bitmap);
     }
 
+    pub(crate) fn remove_attr(&mut self, attr_id: AttrId) {
+        let prefix = attr_id.to_be_bytes();
+        let removed: Vec<Vec<u8>> = self
+            .map
+            .keys()
+            .filter(|key| key.len() >= 2 && key[..2] == prefix)
+            .cloned()
+            .collect();
+        for key in removed {
+            if let Some(bm) = self.map.remove(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(Self::entry_bytes(&key, &bm));
+            }
+        }
+        self.order.retain(|key| !(key.len() >= 2 && key[..2] == prefix));
+    }
+
     pub(crate) fn remove_segment(&mut self, seg: SegmentId) {
         let removed: Vec<Vec<u8>> = self
             .map

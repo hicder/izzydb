@@ -109,3 +109,74 @@ fn column_block_roundtrip_all_types_and_for_widths() {
     );
     assert_eq!(vsa.decode_attr_value(0).unwrap(), AttributeValue::Null);
 }
+
+#[test]
+fn column_block_leading_empty_values_do_not_shift_following_offsets() {
+    // Regression: `0` is a valid start offset (leading empty string/array), so
+    // unset offsets must use a sentinel distinct from `0`. Otherwise filling
+    // pending offsets for a later slot walks past a legitimately-filled `0`
+    // boundary and corrupts the earlier slots' ranges.
+    let mut bs = ColumnBlockBuilder::new(AttributeType::String);
+    bs.set_attr_value(0, &AttributeValue::String(String::new()))
+        .unwrap();
+    bs.set_attr_value(1, &AttributeValue::String("a".into()))
+        .unwrap();
+    bs.set_attr_value(3, &AttributeValue::String(String::new()))
+        .unwrap();
+    bs.set_attr_value(5, &AttributeValue::String("bc".into()))
+        .unwrap();
+    let enc = bs.encode();
+    let vs = ColumnBlockView::parse(&enc).unwrap();
+    assert_eq!(vs.get_str(0), Some(b"".as_slice()));
+    assert_eq!(vs.get_str(1), Some(b"a".as_slice()));
+    assert_eq!(vs.get_str(2), None);
+    assert_eq!(vs.get_str(3), Some(b"".as_slice()));
+    assert_eq!(vs.get_str(4), None);
+    assert_eq!(vs.get_str(5), Some(b"bc".as_slice()));
+
+    let mut bia = ColumnBlockBuilder::new(AttributeType::IntArray);
+    bia.set_attr_value(0, &AttributeValue::IntArray(Vec::new()))
+        .unwrap();
+    bia.set_attr_value(1, &AttributeValue::IntArray(vec![7]))
+        .unwrap();
+    bia.set_attr_value(3, &AttributeValue::IntArray(Vec::new()))
+        .unwrap();
+    let enc = bia.encode();
+    let via = ColumnBlockView::parse(&enc).unwrap();
+    assert_eq!(
+        via.decode_attr_value(0).unwrap(),
+        AttributeValue::IntArray(Vec::new())
+    );
+    assert_eq!(
+        via.decode_attr_value(1).unwrap(),
+        AttributeValue::IntArray(vec![7])
+    );
+    assert_eq!(via.decode_attr_value(2).unwrap(), AttributeValue::Null);
+    assert_eq!(
+        via.decode_attr_value(3).unwrap(),
+        AttributeValue::IntArray(Vec::new())
+    );
+
+    let mut bsa = ColumnBlockBuilder::new(AttributeType::StringArray);
+    bsa.set_attr_value(0, &AttributeValue::StringArray(Vec::new()))
+        .unwrap();
+    bsa.set_attr_value(1, &AttributeValue::StringArray(vec!["a".into()]))
+        .unwrap();
+    bsa.set_attr_value(3, &AttributeValue::StringArray(Vec::new()))
+        .unwrap();
+    let enc = bsa.encode();
+    let vsa = ColumnBlockView::parse(&enc).unwrap();
+    assert_eq!(
+        vsa.decode_attr_value(0).unwrap(),
+        AttributeValue::StringArray(Vec::new())
+    );
+    assert_eq!(
+        vsa.decode_attr_value(1).unwrap(),
+        AttributeValue::StringArray(vec!["a".into()])
+    );
+    assert_eq!(vsa.decode_attr_value(2).unwrap(), AttributeValue::Null);
+    assert_eq!(
+        vsa.decode_attr_value(3).unwrap(),
+        AttributeValue::StringArray(Vec::new())
+    );
+}

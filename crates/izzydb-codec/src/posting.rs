@@ -480,7 +480,7 @@ impl<'a> RoaringLayout<'a> {
     }
 }
 
-// SegPosting (`cf_attr_postings`, `cf_detached_postings`)
+// SegPosting (`cf_attr_postings`)
 // ---------------------------------------------------------------------------
 
 /// Segment-local posting set (`LocalId`s within one segment).

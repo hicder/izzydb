@@ -4,7 +4,7 @@
 
 use izzydb_core::config::{RowBlock, RowId, TermId};
 use izzydb_core::error::Result;
-use izzydb_core::schema::{CollectionSchema, ColumnStorage};
+use izzydb_core::schema::CollectionSchema;
 use izzydb_fts::{
     DocLenBlock, FtsAnalyzer, FtsChunk, FtsChunkView, FtsMeta, INLINE_TERM_MAX_DF,
     PackedPositionBlock, PackedPostingBlock, PostingBlockHeader, TermRecord,
@@ -42,9 +42,6 @@ impl RowIndexHook for FtsIndex {
         let mut modified = false;
 
         for entry in schema.fts_entries() {
-            if entry.storage != ColumnStorage::Inline {
-                continue;
-            }
             let Some(val) = view.decode_field(entry.id)? else {
                 continue;
             };
@@ -111,9 +108,6 @@ impl RowIndexHook for FtsIndex {
         let mut modified = false;
 
         for entry in schema.fts_entries() {
-            if entry.storage != ColumnStorage::Inline {
-                continue;
-            }
             let Some(val) = view.decode_field(entry.id)? else {
                 continue;
             };

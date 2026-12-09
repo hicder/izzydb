@@ -9,7 +9,7 @@ use izzydb::codec::RowView;
 use izzydb::error::Result;
 use izzydb::node::PackedLeafNode;
 use izzydb::rabitq::RabitqQuantizer;
-use izzydb::schema::{CollectionSchema, ColumnStorage};
+use izzydb::schema::CollectionSchema;
 use izzydb::leaf_attrs::{LeafAttrBlockBuilder, LeafAttrSpec, LeafAttrView, NodeSummary};
 use izzydb::storage::{
     CF_LEAF_ENTRIES, CF_NODE_SUMMARIES, cf_options_for, default_sst_block_cache, node_key,
@@ -37,8 +37,7 @@ fn leaf_attr_specs(schema: &CollectionSchema) -> Vec<LeafAttrSpec> {
         .entries()
         .iter()
         .filter(|e| {
-            e.storage == ColumnStorage::Inline
-                && e.filterable
+            e.filterable
                 && LeafAttrSpec::is_supported(e.attr_type)
         })
         .map(|e| LeafAttrSpec {
@@ -57,7 +56,6 @@ pub(super) fn emit_ann_leaf_ssts(
     vectors_mmap: &[u8],
     docs_idx_mmap: &[u8],
     docs_shards: &[MappedFile],
-    has_detached_staging: bool,
     schema: &CollectionSchema,
     target_sst_bytes: u64,
     pool: &rayon::ThreadPool,
@@ -122,10 +120,7 @@ pub(super) fn emit_ann_leaf_ssts(
                                     docs_shards,
                                     entry.vec_idx,
                                 );
-                                let (inline_bytes, _) = decode_staged_doc(
-                                    staged_bytes,
-                                    has_detached_staging,
-                                )?;
+                                let inline_bytes = decode_staged_doc(staged_bytes);
                                 let view = RowView::parse(inline_bytes)?;
                                 builder.set_from_row_view(slot, &view)?;
                             }

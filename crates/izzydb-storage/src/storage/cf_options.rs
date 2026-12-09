@@ -137,11 +137,6 @@ pub(super) fn cf_tuning(cf_name: &str) -> CfTuning {
             tuning.uncompressed = true;
             tuning.data_block_hash = true;
         }
-        CF_DETACHED => {
-            tuning.two_level_index = true;
-            tuning.partition_filters = true;
-            tuning.uncompressed = true;
-        }
         _ => {}
     }
     tuning
@@ -157,7 +152,6 @@ pub(super) fn cf_options_with_filters(
         | CF_ID_MAP
         | CF_ROWS
         | CF_COLUMNS
-        | CF_DETACHED
         | CF_ROW_DOC_IDS
         | CF_VECTORS
         | CF_VECTOR_CHUNKS
@@ -166,7 +160,6 @@ pub(super) fn cf_options_with_filters(
         | CF_NODE_SUMMARIES
         | CF_BSI => point_lookup_cf_opts(block_cache, cf_tuning(cf_name)),
         CF_ATTR_POSTINGS => prefix_cf_opts(block_cache, ATTR_POSTING_PREFIX_LEN, true),
-        CF_DETACHED_POSTINGS => prefix_cf_opts(block_cache, DETACHED_POSTING_PREFIX_LEN, true),
         CF_FTS_TERMS => prefix_cf_opts(block_cache, 2, false),
         CF_FTS_SKIPS | CF_FTS_POSTINGS => prefix_cf_opts_no_filter(block_cache, 4, true),
         CF_FTS_POSITIONS => prefix_cf_opts(block_cache, 4, false),
@@ -177,7 +170,27 @@ pub(super) fn cf_options_with_filters(
         }
     };
 
-    if let Some((dropped, retired_detached)) = filters {
+    // Register merge operators for patchable CFs.
+    match cf_name {
+        CF_ROWS => opts.set_merge_operator(
+            "izzydb_row_patch_v1",
+            full_merge_rows,
+            partial_merge_rows,
+        ),
+        CF_COLUMNS => opts.set_merge_operator(
+            "izzydb_column_block_patch_v1",
+            full_merge_column_block,
+            partial_merge_column_block,
+        ),
+        CF_ATTR_POSTINGS => opts.set_merge_operator(
+            "izzydb_seg_posting_patch_v1",
+            full_merge_posting,
+            partial_merge_posting,
+        ),
+        _ => {}
+    }
+
+    if let Some(dropped) = filters {
         let kind = match cf_name {
             DEFAULT_COLUMN_FAMILY_NAME => Some(OrphanFilterKind::DefaultCf),
             CF_ROWS
@@ -188,8 +201,6 @@ pub(super) fn cf_options_with_filters(
             | CF_COLUMNS => Some(OrphanFilterKind::LeadingSeg),
             CF_ATTR_POSTINGS => Some(OrphanFilterKind::AttrPostings),
             CF_BSI => Some(OrphanFilterKind::LeadingSeg),
-            CF_DETACHED => Some(OrphanFilterKind::DetachedBlocks),
-            CF_DETACHED_POSTINGS => Some(OrphanFilterKind::DetachedPostings),
             CF_FTS_SKIPS | CF_FTS_POSTINGS | CF_FTS_POSITIONS => Some(OrphanFilterKind::FtsTermSeg),
             _ => None,
         };
@@ -197,7 +208,6 @@ pub(super) fn cf_options_with_filters(
             opts.set_compaction_filter_factory(OrphanCompactionFilterFactory {
                 kind,
                 dropped: Arc::clone(dropped),
-                retired_detached: Arc::clone(retired_detached),
             });
         }
     }
@@ -271,4 +281,67 @@ fn prefix_cf_opts_no_filter(
     bbo.set_pin_l0_filter_and_index_blocks_in_cache(true);
     opts.set_block_based_table_factory(&bbo);
     opts
+}
+
+
+// ---------------------------------------------------------------------------
+// Merge operator wrappers (RocksDB) delegating to pure codec/storage logic.
+// ---------------------------------------------------------------------------
+
+fn collect_operands(operands: &rocksdb::MergeOperands) -> Vec<&[u8]> {
+    operands.iter().collect()
+}
+
+fn full_merge_rows(
+    _key: &[u8],
+    existing: Option<&[u8]>,
+    operands: &rocksdb::MergeOperands,
+) -> Option<Vec<u8>> {
+    let ops = collect_operands(operands);
+    crate::codec::merge_row_operands(existing, &ops).ok()
+}
+
+fn partial_merge_rows(
+    _key: &[u8],
+    _existing: Option<&[u8]>,
+    operands: &rocksdb::MergeOperands,
+) -> Option<Vec<u8>> {
+    let ops = collect_operands(operands);
+    crate::codec::partial_merge_row_operands(&ops).ok()
+}
+
+fn full_merge_column_block(
+    _key: &[u8],
+    existing: Option<&[u8]>,
+    operands: &rocksdb::MergeOperands,
+) -> Option<Vec<u8>> {
+    let ops = collect_operands(operands);
+    crate::column::merge_column_operands(existing, &ops).ok()
+}
+
+fn partial_merge_column_block(
+    _key: &[u8],
+    _existing: Option<&[u8]>,
+    operands: &rocksdb::MergeOperands,
+) -> Option<Vec<u8>> {
+    let ops = collect_operands(operands);
+    crate::column::partial_merge_column_operands(&ops).ok()
+}
+
+fn full_merge_posting(
+    _key: &[u8],
+    existing: Option<&[u8]>,
+    operands: &rocksdb::MergeOperands,
+) -> Option<Vec<u8>> {
+    let ops = collect_operands(operands);
+    crate::codec::merge_posting_operands(existing, &ops).ok()
+}
+
+fn partial_merge_posting(
+    _key: &[u8],
+    _existing: Option<&[u8]>,
+    operands: &rocksdb::MergeOperands,
+) -> Option<Vec<u8>> {
+    let ops = collect_operands(operands);
+    crate::codec::partial_merge_posting_operands(&ops).ok()
 }

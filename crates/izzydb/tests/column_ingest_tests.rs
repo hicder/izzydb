@@ -1,14 +1,15 @@
-//! Phase 8 tests: detached columns (`cf_detached`, `cf_detached_postings`, `0x07/0x13/0x14`),
-//! atomic build/publish ingest (SST + WriteBatch), concurrent catch-up, crash recovery,
-//! CoW carry-over, point overwrites with `0x14` correction across filters/order_by/facets/RankBy,
-//! and `maintenance()` > 5% overwritten rebuild.
+//! Column ingest tests: merge-operator whole-column build/publish (Replace/Merge,
+//! duplicate policies), publish-time resolution of concurrent mutations, in-place point
+//! writes across open/sealed segments, and query parity (filters, ORDER BY, facets,
+//! RankBy, vector search) verified against a brute-force oracle before and after
+//! compaction.
 
 use std::collections::HashMap;
 
 use izzydb::facet::{FacetRange, FacetSpec};
 use izzydb::{
     AttributeType, AttributeValue, Attributes, Collection, CollectionConfig, DecayMode,
-    DetachedDuplicatePolicy, DetachedWriteMode, DistanceMetric, Document, DocumentPatch, Filter,
+    ColumnDuplicatePolicy, ColumnWriteMode, DistanceMetric, Document, DocumentPatch, Filter,
     FullTextSearchConfig, MaintenanceOptions, NullsOrder, OrderBySpec, RankBy, ScalarValue,
     SearchOptions, SortDirection, TreeConfig, TreeError,
 };
@@ -36,10 +37,10 @@ fn test_config(seal_rows: u32) -> CollectionConfig {
             false,
             FullTextSearchConfig::default(),
         )
-        .with_detached_attribute("pop", AttributeType::Float, true)
-        .with_detached_attribute("rank_i", AttributeType::Int, true)
-        .with_detached_attribute("labels", AttributeType::StringArray, true)
-        .with_detached_attribute("raw_score", AttributeType::Float, false)
+        .with_attribute("pop", AttributeType::Float, true)
+        .with_attribute("rank_i", AttributeType::Int, true)
+        .with_attribute("labels", AttributeType::StringArray, true)
+        .with_attribute("raw_score", AttributeType::Float, false)
 }
 
 fn vec4(x: f32, y: f32) -> Vec<f32> {
@@ -58,7 +59,7 @@ fn make_inline_doc(id: u64, cat: &str, title: &str, x: f32) -> Document {
 }
 
 #[test]
-fn detached_ingest_replace_merge_duplicates_and_sst_path() {
+fn column_ingest_ingest_replace_merge_duplicates_and_sst_path() {
     let dir = TempDir::new().unwrap();
     let mut col = Collection::open(dir.path(), test_config(16)).unwrap();
 
@@ -69,21 +70,20 @@ fn detached_ingest_replace_merge_duplicates_and_sst_path() {
 
     // 1. Duplicate policy Error rejects duplicate DocIds.
     let err = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
-        .duplicate_policy(DetachedDuplicatePolicy::Error)
+        .duplicate_policy(ColumnDuplicatePolicy::Error)
         .from_pairs([(1, AttributeValue::Float(1.0)), (1, AttributeValue::Float(2.0))])
         .build()
         .unwrap_err();
     assert!(matches!(err, TreeError::InvalidSchema(_)));
 
-    // 2. Duplicate policy FirstWins & SST ingest path (sst_threshold = 1).
+    // 2. Duplicate policy FirstWins.
     let job = col
-        .detached_ingest()
+        .column_ingest()
         .columns(["pop", "labels"])
-        .mode(DetachedWriteMode::Replace)
-        .duplicate_policy(DetachedDuplicatePolicy::FirstWins)
-        .sst_threshold(1)
+        .mode(ColumnWriteMode::Replace)
+        .duplicate_policy(ColumnDuplicatePolicy::FirstWins)
         .from_iter([
             (
                 10,
@@ -119,11 +119,10 @@ fn detached_ingest_replace_merge_duplicates_and_sst_path() {
     assert_eq!(job.stats.columns, 2);
     assert_eq!(job.stats.unknown_ids, 1);
     assert_eq!(job.stats.matched_rows, 2);
-    assert!(job.stats.used_sst);
-    // Before publish: staged generation must remain invisible!
+    // Before publish: staged job must remain invisible!
     assert!(!col.get(10).unwrap().unwrap().attributes.contains_key("pop"));
 
-    let pub_stats = col.publish_detached(job).unwrap();
+    let pub_stats = col.publish_columns(job).unwrap();
     assert_eq!(pub_stats.columns, 2);
     assert_eq!(
         col.get(10).unwrap().unwrap().attributes.get("pop"),
@@ -140,10 +139,10 @@ fn detached_ingest_replace_merge_duplicates_and_sst_path() {
 
     // 3. Merge overlays without wiping omitted docs; LastWins picks last value.
     let merge_job = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
-        .mode(DetachedWriteMode::Merge)
-        .duplicate_policy(DetachedDuplicatePolicy::LastWins)
+        .mode(ColumnWriteMode::Merge)
+        .duplicate_policy(ColumnDuplicatePolicy::LastWins)
         .from_pairs([
             (20, AttributeValue::Float(250.0)),
             (20, AttributeValue::Float(275.0)),
@@ -151,7 +150,7 @@ fn detached_ingest_replace_merge_duplicates_and_sst_path() {
         ])
         .build()
         .unwrap();
-    col.publish_detached(merge_job).unwrap();
+    col.publish_columns(merge_job).unwrap();
 
     assert_eq!(
         col.get(10).unwrap().unwrap().attributes.get("pop"),
@@ -169,13 +168,13 @@ fn detached_ingest_replace_merge_duplicates_and_sst_path() {
 
     // 4. Replace clears omitted docs (30 -> Null) when replaced cleanly.
     let rep_job = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
-        .mode(DetachedWriteMode::Replace)
+        .mode(ColumnWriteMode::Replace)
         .from_pairs([(10, AttributeValue::Float(50.0))])
         .build()
         .unwrap();
-    col.publish_detached(rep_job).unwrap();
+    col.publish_columns(rep_job).unwrap();
     assert_eq!(
         col.get(10).unwrap().unwrap().attributes.get("pop"),
         Some(&AttributeValue::Float(50.0))
@@ -190,7 +189,7 @@ fn detached_ingest_replace_merge_duplicates_and_sst_path() {
 }
 
 #[test]
-fn detached_concurrent_mutations_between_build_and_publish() {
+fn column_ingest_concurrent_mutations_between_build_and_publish() {
     let dir = TempDir::new().unwrap();
     let mut col = Collection::open(dir.path(), test_config(10)).unwrap();
 
@@ -202,9 +201,9 @@ fn detached_concurrent_mutations_between_build_and_publish() {
 
     // Build whole-column Replace job updating pop for docs 1..=35 (including not-yet-inserted 26..=32!).
     let job = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
-        .mode(DetachedWriteMode::Replace)
+        .mode(ColumnWriteMode::Replace)
         .from_pairs((1..=35).map(|i| (i, AttributeValue::Float(i as f64 * 10.0))))
         .build()
         .unwrap();
@@ -231,9 +230,9 @@ fn detached_concurrent_mutations_between_build_and_publish() {
         .collect();
     col.upsert_batch(&extra).unwrap();
 
-    let pub_stats = col.publish_detached(job).unwrap();
-    assert_eq!(pub_stats.post_snapshot_deletes, 5); // 3 deletes + 2 old RowIds of CoW docs 5 and 20
-    assert!(pub_stats.catchup_rows >= 8);
+    let pub_stats = col.publish_columns(job).unwrap();
+    assert_eq!(pub_stats.post_snapshot_deletes, 3); // docs 2, 3, 15 deleted before publish (CoW-moved docs owned DocIds still resolve)
+    assert_eq!(pub_stats.catchup_rows, 7); // CoW docs 5, 20 + inserted 26..=30
 
     // Every live doc in 1..=30 (except deleted 2,3,15) must have pop = id * 10.0; doc 99 must have Null.
     let mut expected_present = Vec::new();
@@ -261,9 +260,9 @@ fn detached_concurrent_mutations_between_build_and_publish() {
 
     // Same test for Merge mode with concurrent inline update carrying prior value when omitted from input.
     let merge_job = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
-        .mode(DetachedWriteMode::Merge)
+        .mode(ColumnWriteMode::Merge)
         .from_pairs([(10u64, AttributeValue::Float(999.0))])
         .build()
         .unwrap();
@@ -273,7 +272,7 @@ fn detached_concurrent_mutations_between_build_and_publish() {
         DocumentPatch::new().with_attribute("cat", AttributeValue::String("moved2".into())),
     )
     .unwrap();
-    col.publish_detached(merge_job).unwrap();
+    col.publish_columns(merge_job).unwrap();
     assert_eq!(
         col.get(6).unwrap().unwrap().attributes.get("pop"),
         Some(&AttributeValue::Float(60.0))
@@ -285,43 +284,39 @@ fn detached_concurrent_mutations_between_build_and_publish() {
 }
 
 #[test]
-fn detached_crash_recovery_discards_pending_generation() {
+fn column_ingest_dropped_job_has_no_effect_and_reopen_preserves_published_values() {
     let dir = TempDir::new().unwrap();
-    let pop_id;
     {
         let mut col = Collection::open(dir.path(), test_config(16)).unwrap();
-        pop_id = col.schema().get_by_name("pop").unwrap().id;
         let docs: Vec<Document> = (1..=20)
             .map(|i| make_inline_doc(i, "a", "t", i as f32))
             .collect();
         col.upsert_batch(&docs).unwrap();
 
         let job1 = col
-            .detached_ingest()
+            .column_ingest()
             .column("pop")
             .from_pairs((1..=20).map(|i| (i, AttributeValue::Float(1.5))))
             .build()
             .unwrap();
-        col.publish_detached(job1).unwrap();
+        col.publish_columns(job1).unwrap();
 
-        // Build gen 2 and drop without publishing (simulates crash before publish commit).
+        // Build a job and drop it without publishing: build is read-only, so the
+        // live values must be untouched.
         let _uncommitted = col
-            .detached_ingest()
+            .column_ingest()
             .column("pop")
             .from_pairs((1..=20).map(|i| (i, AttributeValue::Float(888.0))))
             .build()
             .unwrap();
-        let meta = col.storage().get_detached_meta(pop_id).unwrap().unwrap();
-        assert_eq!(meta.current_gen, 1);
-        assert_eq!(meta.pending_gen, 2);
+        assert_eq!(
+            col.get(1).unwrap().unwrap().attributes.get("pop"),
+            Some(&AttributeValue::Float(1.5))
+        );
     }
 
-    // Reopen must recover pending_gen = 0, bump retired_below >= 3, and preserve gen 1 reads.
+    // Reopen preserves the published values; the dropped job never landed.
     let mut col = Collection::open(dir.path(), test_config(16)).unwrap();
-    let meta = col.storage().get_detached_meta(pop_id).unwrap().unwrap();
-    assert_eq!(meta.current_gen, 1);
-    assert_eq!(meta.pending_gen, 0);
-    assert!(meta.retired_below >= 3);
     assert_eq!(
         col.get(1).unwrap().unwrap().attributes.get("pop"),
         Some(&AttributeValue::Float(1.5))
@@ -332,24 +327,23 @@ fn detached_crash_recovery_discards_pending_generation() {
         Vec::<u64>::new()
     );
 
-    // Subsequent build+publish picks gen >= 3 and works cleanly.
+    // Subsequent build+publish works cleanly.
     let job3 = col
-        .detached_ingest()
+        .column_ingest()
         .column("pop")
         .from_pairs((1..=20).map(|i| (i, AttributeValue::Float(3.5))))
         .build()
         .unwrap();
-    col.publish_detached(job3).unwrap();
-    let meta = col.storage().get_detached_meta(pop_id).unwrap().unwrap();
-    assert!(meta.current_gen >= 3);
+    col.publish_columns(job3).unwrap();
     assert_eq!(
         col.get(1).unwrap().unwrap().attributes.get("pop"),
         Some(&AttributeValue::Float(3.5))
     );
+    col.verify_invariants().unwrap();
 }
 
 #[test]
-fn detached_point_writes_preserve_rowid_and_cow_carryover() {
+fn column_ingest_point_writes_preserve_rowid_and_cow_carryover() {
     let dir = TempDir::new().unwrap();
     let mut col = Collection::open(dir.path(), test_config(8)).unwrap();
 
@@ -363,19 +357,39 @@ fn detached_point_writes_preserve_rowid_and_cow_carryover() {
 
     let row1_before = col.storage().get_id_map(1).unwrap().unwrap();
 
-    // 1. set_detached & detached-only patch/upsert keep RowId identical.
-    col.set_detached(1, "pop", AttributeValue::Float(25.0))
-        .unwrap();
+    // 1. set_columns patches in place and keeps the RowId identical.
+    col.set_columns(
+        1,
+        [("pop".to_string(), AttributeValue::Float(25.0))]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
     assert_eq!(col.storage().get_id_map(1).unwrap(), Some(row1_before));
 
+    // A regular patch is copy-on-write but carries every untouched attribute over.
     col.patch(
         1,
         DocumentPatch::new().with_attribute("pop", AttributeValue::Float(30.0)),
     )
     .unwrap();
-    assert_eq!(col.storage().get_id_map(1).unwrap(), Some(row1_before));
+    assert_ne!(
+        col.storage().get_id_map(1).unwrap(),
+        Some(row1_before),
+        "patch CoWs to a new RowId"
+    );
+    let row1_after_patch = col.storage().get_id_map(1).unwrap().unwrap();
+    assert_eq!(
+        col.get(1).unwrap().unwrap().attributes.get("pop"),
+        Some(&AttributeValue::Float(30.0))
+    );
+    assert_eq!(
+        col.get(1).unwrap().unwrap().attributes.get("rank_i"),
+        Some(&AttributeValue::Int(7)),
+        "untouched attribute must carry over on CoW patch"
+    );
 
-    // Upsert with identical inline attributes & vector preserves RowId and resets omitted detached attrs.
+    // Full upsert replacement: omitted attributes are cleared.
     col.upsert(1, Some(&vec4(1.0, 1.0)), {
         let mut a = Attributes::new();
         a.insert("cat".into(), AttributeValue::String("books".into()));
@@ -384,16 +398,20 @@ fn detached_point_writes_preserve_rowid_and_cow_carryover() {
         a
     })
     .unwrap();
-    assert_eq!(col.storage().get_id_map(1).unwrap(), Some(row1_before));
+    assert_ne!(
+        col.storage().get_id_map(1).unwrap(),
+        Some(row1_after_patch),
+        "full replacement CoWs to a new RowId"
+    );
     let doc1 = col.get(1).unwrap().unwrap();
     assert_eq!(doc1.attributes.get("pop"), Some(&AttributeValue::Float(40.0)));
     assert!(
         !doc1.attributes.contains_key("rank_i"),
-        "omitted detached attr must be cleared on upsert"
+        "omitted attribute must be cleared on upsert"
     );
 
-    // Re-set rank_i & raw_score, then perform an inline patch -> RowId moves and detached values carry over!
-    col.set_detached_batch(&[(1, {
+    // Re-set rank_i & raw_score, then perform an inline patch -> RowId moves and values carry over!
+    col.set_columns_batch(&[(1, {
         let mut a = Attributes::new();
         a.insert("rank_i".into(), AttributeValue::Int(42));
         a.insert("raw_score".into(), AttributeValue::Float(0.75));
@@ -424,7 +442,7 @@ fn detached_point_writes_preserve_rowid_and_cow_carryover() {
     assert_eq!(
         doc1_after.attributes.get("rank_i"),
         Some(&AttributeValue::Int(42)),
-        "untouched detached attr must carry over on CoW patch"
+        "untouched attribute must carry over on CoW patch"
     );
     assert_eq!(
         doc1_after.attributes.get("raw_score"),
@@ -443,7 +461,7 @@ fn detached_point_writes_preserve_rowid_and_cow_carryover() {
 }
 
 #[test]
-fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() {
+fn column_ingest_overwritten_queries_orderby_facets_rankby_and_maintenance() {
     let dir = TempDir::new().unwrap();
     let mut col = Collection::open(dir.path(), test_config(16)).unwrap();
 
@@ -497,7 +515,7 @@ fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() 
         }
         point_updates.push((id, a));
     }
-    col.set_detached_batch(&point_updates).unwrap();
+    col.set_columns_batch(&point_updates).unwrap();
 
     let check_all_queries = |c: &Collection| {
         // 1. Old overwritten value filter excludes overwritten docs, includes non-overwritten docs.
@@ -529,7 +547,7 @@ fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() 
             vec![5]
         );
 
-        // 3. ArrayContains on detached StringArray + mixed filter (inline + detached).
+        // 3. ArrayContains on StringArray + mixed filter.
         let mut expect_updated: Vec<u64> = truth_labels
             .iter()
             .filter_map(|(&id, ls)| ls.contains(&"updated".to_string()).then_some(id))
@@ -591,7 +609,7 @@ fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() 
             .unwrap();
         assert_eq!(top_nulls_first[0].id, 5);
 
-        // 5. Facets: unfiltered (global 0x07) & filtered (Strategy 4 postings / Strategy 3).
+        // 5. Facets: unfiltered (global 0x06 counts) & filtered (Strategy 4 postings / Strategy 3).
         let specs = [
             FacetSpec::terms("pop").with_limit(20),
             FacetSpec::stats("pop").with_alias("pop:stats"),
@@ -628,7 +646,7 @@ fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() 
             .count() as u64;
         assert_eq!(term_sum, expect_a_non_null);
 
-        // 6. RankBy with detached Attribute / Saturate / Decay + BM25 + Vector Search
+        // 6. RankBy with Attribute / Saturate / Decay + BM25 + Vector Search
         let rank_hits = c
             .query(
                 &RankBy::Sum(vec![
@@ -679,20 +697,325 @@ fn detached_overwritten_queries_orderby_facets_rankby_and_maintenance_rebuild() 
     };
 
     check_all_queries(&col);
+    col.verify_invariants().unwrap();
 
-    // maintenance() must detect >5% overwritten on pop & labels, rebuild them cleanly,
-    // clear 0x14 overwritten sets, and preserve all query results identically!
-    let mstats = col.maintenance(MaintenanceOptions::default()).unwrap();
-    assert_eq!(mstats.detached_rebuilt, 2);
+    // maintenance() compacts eligible segments; merge operands fold into base values
+    // and every query must still agree with the oracle.
+    let _mstats = col.maintenance(MaintenanceOptions::default()).unwrap();
+    check_all_queries(&col);
 
-    let pop_id = col.schema().get_by_name("pop").unwrap().id;
-    let pop_meta = col.storage().get_detached_meta(pop_id).unwrap().unwrap();
-    assert!(
-        col.storage()
-            .all_detached_overwritten(pop_id, pop_meta.current_gen)
-            .unwrap()
-            .is_empty()
+    // Force RocksDB compaction so merge operands fold permanently, then re-check.
+    col.storage().compact_range_all().unwrap();
+    check_all_queries(&col);
+    col.verify_invariants().unwrap();
+}
+
+#[test]
+fn column_ingest_new_field_via_reconcile_and_existing_field() {
+    let dir = TempDir::new().unwrap();
+    let base_cfg = || {
+        CollectionConfig::without_vectors()
+            .with_seal_rows(8)
+            .with_attribute("cat", AttributeType::String, true)
+    };
+    let mut col = Collection::open(dir.path(), base_cfg()).unwrap();
+    let docs: Vec<Document> = (1..=24)
+        .map(|i| {
+            let mut attrs = Attributes::new();
+            attrs.insert(
+                "cat".into(),
+                AttributeValue::String(if i % 2 == 0 { "even".into() } else { "odd".into() }),
+            );
+            Document {
+                id: i,
+                embedding: None,
+                attributes: attrs,
+            }
+        })
+        .collect();
+    col.upsert_batch(&docs).unwrap();
+    drop(col);
+
+    // Reopen with a brand-new attribute: existing rows read it as Null until populated.
+    let cfg2 = base_cfg().with_attribute("extra", AttributeType::Int, true);
+    let mut col = Collection::open(dir.path(), cfg2).unwrap();
+    assert!(!col.get(1).unwrap().unwrap().attributes.contains_key("extra"));
+
+    // Bulk-ingest the new field across sealed + open segments.
+    let job = col
+        .column_ingest()
+        .column("extra")
+        .mode(ColumnWriteMode::Replace)
+        .from_pairs((1..=24u64).map(|i| (i, AttributeValue::Int((i * 10) as i64))))
+        .build()
+        .unwrap();
+    let stats = col.publish_columns(job).unwrap();
+    assert_eq!(stats.matched_rows, 24);
+    assert_eq!(
+        col.get(7).unwrap().unwrap().attributes.get("extra"),
+        Some(&AttributeValue::Int(70))
+    );
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Gt("extra".into(), ScalarValue::Int(200)))
+            .unwrap(),
+        vec![21, 22, 23, 24]
+    );
+    col.verify_invariants().unwrap();
+
+    // Point updates and Merge-mode ingest on the same (now existing) field.
+    col.set_columns(
+        3,
+        [("extra".to_string(), AttributeValue::Int(999))]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        col.get(3).unwrap().unwrap().attributes.get("extra"),
+        Some(&AttributeValue::Int(999))
+    );
+    let job = col
+        .column_ingest()
+        .column("extra")
+        .mode(ColumnWriteMode::Merge)
+        .from_pairs([(5u64, AttributeValue::Int(555))])
+        .build()
+        .unwrap();
+    col.publish_columns(job).unwrap();
+    assert_eq!(
+        col.get(5).unwrap().unwrap().attributes.get("extra"),
+        Some(&AttributeValue::Int(555))
+    );
+    assert_eq!(
+        col.get(3).unwrap().unwrap().attributes.get("extra"),
+        Some(&AttributeValue::Int(999)),
+        "Merge must preserve omitted rows"
     );
 
-    check_all_queries(&col);
+    // Replace on the new field clears omitted rows.
+    let job = col
+        .column_ingest()
+        .column("extra")
+        .mode(ColumnWriteMode::Replace)
+        .from_pairs([(5u64, AttributeValue::Int(1))])
+        .build()
+        .unwrap();
+    col.publish_columns(job).unwrap();
+    assert!(!col.get(3).unwrap().unwrap().attributes.contains_key("extra"));
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::IsNotNull("extra".into()))
+            .unwrap(),
+        vec![5]
+    );
+    col.verify_invariants().unwrap();
+
+    // FTS attributes are rejected by both bulk ingest and point writes.
+    let fts_cfg = base_cfg()
+        .with_attribute("extra", AttributeType::Int, true)
+        .with_fts_attribute(
+            "body",
+            AttributeType::String,
+            false,
+            FullTextSearchConfig::default(),
+        );
+    drop(col);
+    let mut col = Collection::open(dir.path(), fts_cfg).unwrap();
+    let err = col
+        .column_ingest()
+        .column("body")
+        .from_pairs([(1u64, AttributeValue::String("x".into()))])
+        .build()
+        .unwrap_err();
+    assert!(matches!(err, TreeError::InvalidSchema(_)));
+    let err = col
+        .set_columns(
+            1,
+            [("body".to_string(), AttributeValue::String("x".into()))]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, TreeError::InvalidSchema(_)));
+}
+
+#[test]
+fn column_ingest_and_point_updates_keep_bsi_consistent() {
+    let dir = TempDir::new().unwrap();
+    let cfg = CollectionConfig::without_vectors()
+        .with_seal_rows(16)
+        .with_bit_sliced_index(true)
+        .with_attribute("score", AttributeType::Int, true);
+    let mut col = Collection::open(dir.path(), cfg).unwrap();
+
+    let docs: Vec<Document> = (1..=40)
+        .map(|i| {
+            let mut attrs = Attributes::new();
+            attrs.insert("score".into(), AttributeValue::Int((i % 7) as i64));
+            Document {
+                id: i,
+                embedding: None,
+                attributes: attrs,
+            }
+        })
+        .collect();
+    col.upsert_batch(&docs).unwrap();
+    col.seal().unwrap();
+    col.verify_invariants().unwrap();
+
+    // Bulk-replace score on sealed segments: BSI chunks must be rebuilt.
+    let job = col
+        .column_ingest()
+        .column("score")
+        .mode(ColumnWriteMode::Replace)
+        .from_pairs((1..=40u64).map(|i| (i, AttributeValue::Int((i % 5) as i64))))
+        .build()
+        .unwrap();
+    col.publish_columns(job).unwrap();
+    let expect: Vec<u64> = (1..=40u64).filter(|i| i % 5 == 3).collect();
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Eq("score".into(), ScalarValue::Int(3)))
+            .unwrap(),
+        expect
+    );
+    let expect_range: Vec<u64> = (1..=40u64).filter(|i| (i % 5) >= 3).collect();
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Gte("score".into(), ScalarValue::Int(3)))
+            .unwrap(),
+        expect_range
+    );
+    col.verify_invariants().unwrap();
+
+    // Point-update one sealed row: existing BSI chunk must refresh.
+    col.set_columns(
+        1,
+        [("score".to_string(), AttributeValue::Int(100))]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Gt("score".into(), ScalarValue::Int(50)))
+            .unwrap(),
+        vec![1]
+    );
+    col.verify_invariants().unwrap();
+
+    // Brand-new numeric field on sealed segments: publish builds the missing BSI.
+    let cfg2 = CollectionConfig::without_vectors()
+        .with_seal_rows(16)
+        .with_bit_sliced_index(true)
+        .with_attribute("score", AttributeType::Int, true)
+        .with_attribute("boost", AttributeType::Float, true);
+    drop(col);
+    let mut col = Collection::open(dir.path(), cfg2).unwrap();
+    let job = col
+        .column_ingest()
+        .column("boost")
+        .mode(ColumnWriteMode::Replace)
+        .from_pairs((1..=40u64).map(|i| (i, AttributeValue::Float(i as f64))))
+        .build()
+        .unwrap();
+    col.publish_columns(job).unwrap();
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Lt("boost".into(), ScalarValue::Float(3.0)))
+            .unwrap(),
+        vec![1, 2]
+    );
+    col.verify_invariants().unwrap();
+}
+
+#[test]
+fn column_ingest_bsi_backfills_all_chunks_of_multi_chunk_segment() {
+    use izzydb::bsi_codec::{BSI_BASE_PLANE, BSI_PRESENT_PLANE};
+
+    let dir = TempDir::new().unwrap();
+    let base_cfg = || {
+        CollectionConfig::without_vectors()
+            .with_seal_rows(100_000)
+            .with_bit_sliced_index(true)
+            .with_attribute("cat", AttributeType::String, true)
+    };
+    // One full 65,536-row BSI chunk plus 4 rows in chunk 1, in a single segment.
+    let total: u64 = 65_540;
+    {
+        let mut col = Collection::open(dir.path(), base_cfg()).unwrap();
+        let mut next = 1u64;
+        while next <= total {
+            let end = (next + 5_000).min(total + 1);
+            let docs: Vec<Document> = (next..end)
+                .map(|i| {
+                    let mut attrs = Attributes::new();
+                    attrs.insert("cat".into(), AttributeValue::String("x".into()));
+                    Document {
+                        id: i,
+                        embedding: None,
+                        attributes: attrs,
+                    }
+                })
+                .collect();
+            col.upsert_batch(&docs).unwrap();
+            next = end;
+        }
+        col.seal().unwrap();
+    }
+
+    // Brand-new numeric field, touched only in chunk 1 (the last 4 docs). Publish
+    // must backfill chunk 0 as well, or load_bsi_segment would fall back to
+    // postings for the whole segment.
+    let cfg2 = base_cfg().with_attribute("boost", AttributeType::Float, true);
+    let mut col = Collection::open(dir.path(), cfg2).unwrap();
+    let job = col
+        .column_ingest()
+        .column("boost")
+        .mode(ColumnWriteMode::Merge)
+        .from_pairs((65_537..=total).map(|i| (i, AttributeValue::Float(i as f64 % 100.0))))
+        .build()
+        .unwrap();
+    col.publish_columns(job).unwrap();
+
+    let boost_id = col.schema().get_by_name("boost").unwrap().id;
+    for chunk in [0u32, 1] {
+        assert!(
+            col.storage()
+                .get_bsi_plane(0, boost_id, chunk, BSI_BASE_PLANE)
+                .unwrap()
+                .is_some(),
+            "chunk {chunk} base plane must be backfilled"
+        );
+        assert!(
+            col.storage()
+                .get_bsi_plane(0, boost_id, chunk, BSI_PRESENT_PLANE)
+                .unwrap()
+                .is_some(),
+            "chunk {chunk} present plane must be backfilled"
+        );
+    }
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Gt("boost".into(), ScalarValue::Float(39.0)))
+            .unwrap(),
+        vec![65_540]
+    );
+    col.verify_invariants().unwrap();
+}
+
+#[test]
+fn column_ingest_job_rejects_publish_into_different_collection() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let mut col_a = Collection::open(dir_a.path(), test_config(16)).unwrap();
+    let mut col_b = Collection::open(dir_b.path(), test_config(16)).unwrap();
+    col_a.upsert_batch(&[make_inline_doc(1, "alpha", "alpha", 1.0)]).unwrap();
+    col_b.upsert_batch(&[make_inline_doc(1, "alpha", "alpha", 1.0)]).unwrap();
+
+    let job = col_a
+        .column_ingest()
+        .column("pop")
+        .from_pairs([(1, AttributeValue::Float(9.0))])
+        .build()
+        .unwrap();
+    let err = col_b.publish_columns(job).unwrap_err();
+    assert!(matches!(err, TreeError::InvalidConfig(_)), "got {err:?}");
+    // The rejected publish must not have modified the target collection.
+    assert!(!col_b.get(1).unwrap().unwrap().attributes.contains_key("pop"));
+    col_b.verify_invariants().unwrap();
 }

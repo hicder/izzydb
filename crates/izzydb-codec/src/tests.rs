@@ -40,11 +40,6 @@ fn key_ordering_and_splitting() {
     assert_eq!((a, tag, seg), (7, TAG_STRING, 2));
     assert_eq!(decode_str_ordered(vb).unwrap(), s);
 
-    // detached posting key
-    let dpk = detached_posting_key(3, 99, TAG_STRING, &val_bytes, 5);
-    let (dpre, dseg) = split_detached_posting_key(&dpk).unwrap();
-    assert_eq!(dseg, 5);
-    assert!(dpre.starts_with(&detached_posting_prefix(3, 99, TAG_STRING)));
 }
 
 #[test]
@@ -79,14 +74,6 @@ fn fixed_codecs_roundtrip_and_corruption() {
     assert!(!ze.widen(b"mid"));
     assert_eq!(ZoneEntry::decode(&ze.encode()).unwrap(), ze);
 
-    let dm = DetachedMeta {
-        state: 1,
-        current_gen: 4,
-        pending_gen: 5,
-        retired_below: 3,
-        built_against_watermark: RowId::new(2, 99),
-    };
-    assert_eq!(DetachedMeta::decode(&dm.encode()).unwrap(), dm);
 
     let mut block = [0u64; ROW_BLOCK_SIZE];
     block[0] = 11;
@@ -100,7 +87,7 @@ fn fixed_codecs_roundtrip_and_corruption() {
         let buf = vec![0u8; bad_len];
         assert!(Manifest::decode(&buf).is_err());
         assert!(SegmentMeta::decode(&buf).is_err());
-        assert!(DetachedMeta::decode(&buf).is_err());
+        assert!(Manifest::decode(&buf).is_err());
         assert!(decode_doc_id_block(&buf).is_err());
     }
     assert!(ZoneEntry::decode(&[0u8; 3]).is_err());
@@ -134,11 +121,11 @@ fn seg_posting_roundtrip_sparse_and_roaring() {
 }
 
 #[test]
-fn row_view_v3_roundtrip_and_detached_skip() {
+fn row_view_v3_roundtrip_all_attrs_in_row() {
     let cfg = CollectionConfig::new(TreeConfig::new(4, DistanceMetric::L2Squared))
         .with_attribute("tag", AttributeType::String, true)
         .with_attribute("score", AttributeType::Float, true)
-        .with_detached_attribute("pop", AttributeType::Float, true);
+        .with_attribute("pop", AttributeType::Float, true);
     let schema = CollectionSchema::from_config(&cfg).unwrap();
 
     let mut attrs = Attributes::new();
@@ -149,10 +136,10 @@ fn row_view_v3_roundtrip_and_detached_skip() {
     let bytes = encode_row(&schema, &attrs, true).unwrap();
     let view = RowView::parse(&bytes).unwrap();
     assert!(view.has_vector());
-    assert_eq!(view.len(), 2); // detached 'pop' omitted from row
+    assert_eq!(view.len(), 3); // all attributes encoded in the row
 
     let decoded = decode_row_attributes(&schema, &bytes).unwrap();
-    assert!(!decoded.contains_key("pop"));
+    assert_eq!(decoded.get("pop"), Some(&AttributeValue::Float(99.0)));
     assert_eq!(decoded.get("tag"), Some(&AttributeValue::String("alpha".into())));
     assert_eq!(
         view.get_numeric_f64(schema.get_by_name("score").unwrap().id).unwrap(),

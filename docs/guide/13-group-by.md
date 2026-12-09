@@ -5,7 +5,7 @@ Two features share the name:
 1. **Grouped search** collapses the ranked hits of a query into groups: "the 10 best *documents*, each with its 3 best *chunks*", or "the top product per brand". It works for vector search, lexical/`RankBy` search, hybrid search and `order_by`.
 2. **Grouped aggregation** is SQL-style `GROUP BY`: counts, sums, averages and extremes per group over any filtered population. It does no ranking.
 
-Group keys are scalar attributes (`String`, `Int`, `Uint`, `Float`, `Bool`), inline or detached, filterable or not. Array attributes are rejected: a document in several groups has no well-defined deduplication. A key may name one attribute or several (a composite key such as `["tenant", "category"]`).
+Group keys are scalar attributes (`String`, `Int`, `Uint`, `Float`, `Bool`), filterable or not, including values written via column ingest / `set_columns`. Array attributes are rejected: a document in several groups has no well-defined deduplication. A key may name one attribute or several (a composite key such as `["tenant", "category"]`).
 
 ## Grouped search
 

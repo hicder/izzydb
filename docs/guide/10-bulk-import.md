@@ -5,7 +5,7 @@ Calling `upsert` once per document is right for live traffic, but slow for loadi
 Three modes are supported:
 - **`bulk_import` / `izzydb-import import`**: Populate a **new or empty** collection (vectored or vectorless).
 - **`bulk_append` / `izzydb-import append`**: Append new Parquet files as new sealed segments into an **existing populated** collection (replacing any colliding `DocId`s).
-- **`izzydb-import columns`**: Bulk-update [Detached Columns](12-detached-columns.md) from Parquet on an existing collection.
+- **`izzydb-import columns`**: Bulk-update columns in place via merge operators ([Column Ingest](12-column-ingest.md)) from Parquet on an existing collection.
 
 ---
 
@@ -15,7 +15,7 @@ One or more Parquet files with:
 
 - an **id column** — integer (`Int32/64`, `UInt32/64`), one per document (nulls and negative values are rejected; duplicates follow `on_duplicate_id`);
 - an optional **vector column** — `FixedSizeList<Float32|Float64>` or `List<Float32|Float64>` with `dim` elements per row (required unless the collection uses `CollectionConfig::without_vectors()`);
-- one column per schema attribute (inline and/or detached), with a compatible Arrow type:
+- one column per schema attribute, with a compatible Arrow type:
 
 | `AttributeType` | Accepted Parquet / Arrow types |
 |---|---|
@@ -120,7 +120,7 @@ cargo run --release -p izzydb-bulk --bin izzydb-import -- append \
   --dim 128 --metric cosine \
   --on-duplicate-id last-wins
 
-# 3. Bulk-ingest detached columns from Parquet into an existing collection
+# 3. Bulk-ingest columns from Parquet into an existing collection
 cargo run --release -p izzydb-bulk --bin izzydb-import -- columns \
   --target /data/my_collection \
   --input scores.parquet \

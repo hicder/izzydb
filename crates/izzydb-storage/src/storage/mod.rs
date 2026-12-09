@@ -2,7 +2,6 @@ mod attr_postings;
 pub mod batch;
 mod cf_options;
 mod compaction_filter;
-mod detached;
 mod fts;
 pub mod fts_cursors;
 mod rabitq_cache;
@@ -24,9 +23,9 @@ use rocksdb::{
     IngestExternalFileOptions, IteratorMode, Options, WriteBatch, WriteOptions,
 };
 
-use izzydb_core::config::{AttrId, ColumnGen, DocId, NodeId, ROW_BLOCK_SIZE, RowId, SegmentId};
+use izzydb_core::config::{AttrId, DocId, NodeId, ROW_BLOCK_SIZE, SegmentId};
 use izzydb_core::error::{Result, TreeError};
-use izzydb_core::schema::{CollectionConfig, ColumnStorage};
+use izzydb_core::schema::CollectionConfig;
 
 use crate::codec::{
     Manifest, SEG_DELETES_TAG, SEG_META_TAG, SegmentMeta, SegmentState, ZONE_TAG,
@@ -66,8 +65,6 @@ pub const CF_RABITQ_CODES: &str = "cf_rabitq_codes";
 pub const CF_LEAF_ENTRIES: &str = "cf_leaf_entries";
 pub const CF_ATTR_POSTINGS: &str = "cf_attr_postings";
 pub const CF_COLUMNS: &str = "cf_columns";
-pub const CF_DETACHED: &str = "cf_detached";
-pub const CF_DETACHED_POSTINGS: &str = "cf_detached_postings";
 pub const CF_FTS_TERMS: &str = "cf_fts_terms";
 pub const CF_FTS_SKIPS: &str = "cf_fts_skips";
 pub const CF_FTS_POSTINGS: &str = "cf_fts_postings";
@@ -75,7 +72,7 @@ pub const CF_FTS_POSITIONS: &str = "cf_fts_positions";
 pub const CF_NODE_SUMMARIES: &str = "cf_node_summaries";
 pub const CF_BSI: &str = "cf_bsi";
 
-pub const ALL_DATA_CF_NAMES: [&str; 17] = [
+pub const ALL_DATA_CF_NAMES: [&str; 15] = [
     CF_ID_MAP,
     CF_ROWS,
     CF_ROW_DOC_IDS,
@@ -87,8 +84,6 @@ pub const ALL_DATA_CF_NAMES: [&str; 17] = [
     CF_ATTR_POSTINGS,
     CF_COLUMNS,
     CF_BSI,
-    CF_DETACHED,
-    CF_DETACHED_POSTINGS,
     CF_FTS_TERMS,
     CF_FTS_SKIPS,
     CF_FTS_POSTINGS,
@@ -106,7 +101,6 @@ pub const BULK_IMPORT_MARKER_KEY: &[u8] = b"\x01bulk_import_v3";
 
 const DB_WRITE_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const ATTR_POSTING_PREFIX_LEN: usize = 3;
-const DETACHED_POSTING_PREFIX_LEN: usize = 7;
 /// Default bounded `cf_row_doc_ids` cache: 16,384 blocks × 2,048 B = 32 MiB.
 const DOC_ID_BLOCK_CACHE_CAP: usize = 16_384;
 
@@ -164,7 +158,6 @@ pub struct Storage {
     pub(super) rabitq_words: usize,
     pub(super) segments: SegmentTable,
     pub(super) dropped_segments: Arc<RwLock<Arc<RoaringBitmap>>>,
-    pub(super) retired_detached: Arc<RwLock<Arc<HashMap<AttrId, ColumnGen>>>>,
     pub(super) doc_id_block_cache: RwLock<DocIdBlockCache>,
     /// Bounded cache of decoded sealed-segment attribute postings.
     pub(super) attr_posting_cache: RwLock<attr_postings::AttrPostingCache>,
@@ -321,7 +314,6 @@ impl Storage {
         };
 
         storage.load_segment_state()?;
-        storage.recover_pending_detached()?;
         storage.recover_building_segments()?;
         Ok((storage, manifest, ann_meta))
     }
@@ -343,7 +335,6 @@ impl Storage {
         }
 
         let dropped_segments = Arc::new(RwLock::new(Arc::new(RoaringBitmap::new())));
-        let retired_detached = Arc::new(RwLock::new(Arc::new(HashMap::new())));
 
         let mut cf_names = Vec::with_capacity(1 + ALL_DATA_CF_NAMES.len());
         cf_names.push(DEFAULT_COLUMN_FAMILY_NAME);
@@ -356,7 +347,7 @@ impl Storage {
                 cf_options_with_filters(
                     name,
                     block_cache,
-                    Some((&dropped_segments, &retired_detached)),
+                    Some(&dropped_segments),
                 )?,
             ));
         }
@@ -377,7 +368,6 @@ impl Storage {
             rabitq_words,
             segments: SegmentTable::new(SegmentTableSnapshot::default()),
             dropped_segments,
-            retired_detached,
             doc_id_block_cache: RwLock::new(DocIdBlockCache::new(DOC_ID_BLOCK_CACHE_CAP)),
             attr_posting_cache: RwLock::new(attr_postings::AttrPostingCache::new(
                 attr_postings::ATTR_POSTING_CACHE_BYTES,
@@ -401,11 +391,7 @@ impl Storage {
             .attributes
             .iter()
             .enumerate()
-            .filter(|(_, a)| {
-                a.storage == ColumnStorage::Inline
-                    && a.filterable
-                    && LeafAttrSpec::is_supported(a.attr_type)
-            })
+            .filter(|(_, a)| a.filterable && LeafAttrSpec::is_supported(a.attr_type))
             .map(|(idx, a)| LeafAttrSpec {
                 attr_id: idx as AttrId,
                 attr_type: a.attr_type,
@@ -601,6 +587,20 @@ impl Storage {
         self.ingest_cf_with_move(cf_name, files, true)
     }
 
+    /// Ingest externally built SST files into `cf_name` (reuses [`Self::ingest_cf`]).
+    pub fn ingest_sst_files(&self, cf_name: &str, paths: &[PathBuf]) -> Result<()> {
+        self.ingest_cf(cf_name, paths)
+    }
+
+    /// Evict every cached posting for `attr_id` from the `AttrPostingCache`.
+    pub fn invalidate_attr_postings(&self, attr_id: AttrId) {
+        let mut cache = self
+            .attr_posting_cache
+            .write()
+            .expect("attr_posting_cache poisoned");
+        cache.remove_attr(attr_id);
+    }
+
     pub fn ingest_cf_with_move(
         &self,
         cf_name: &str,
@@ -681,35 +681,6 @@ impl Storage {
         Ok(())
     }
 
-    /// Discard any uncommitted `pending_gen != 0` detached builds left behind by a crash before publish.
-    fn recover_pending_detached(&self) -> Result<()> {
-        let metas = self.all_detached_metas()?;
-        let mut to_fix = Vec::new();
-        let mut retired_map = HashMap::with_capacity(metas.len());
-        for (attr_id, mut meta) in metas {
-            if meta.pending_gen != 0 {
-                meta.retired_below = meta.retired_below.max(meta.pending_gen.saturating_add(1));
-                meta.pending_gen = 0;
-                meta.built_against_watermark = RowId(0);
-                to_fix.push((attr_id, meta.clone()));
-            }
-            if meta.retired_below > 0 {
-                retired_map.insert(attr_id, meta.retired_below);
-            }
-        }
-        if !to_fix.is_empty() {
-            let mut batch = self.new_batch();
-            for (attr_id, meta) in to_fix {
-                batch.put_detached_meta(attr_id, &meta);
-            }
-            self.write_batch_sync(batch)?;
-        }
-        *self
-            .retired_detached
-            .write()
-            .expect("retired_detached poisoned") = Arc::new(retired_map);
-        Ok(())
-    }
 
     /// Discard any `SegmentState::Building` segments left by a crash mid-compaction.
     fn recover_building_segments(&self) -> Result<()> {

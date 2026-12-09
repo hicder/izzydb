@@ -27,16 +27,16 @@ New to IzzyDB? Read 1 → 3, then jump to whichever search mode you need.
 9. [Faceting](09-faceting.md) — `Terms`, `Ranges`, `Stats`, `Histogram`, multi-select facets.
 10. [Bulk Import](10-bulk-import.md) — loading or appending millions of rows from Parquet with `izzydb-bulk`.
 11. [Operations & Troubleshooting](11-operations.md) — segments, compaction, `maintenance`, durability, verification, errors, tuning.
-12. [Detached Columns](12-detached-columns.md) — out-of-row columnar fields with fast whole-column replacement and in-place updates.
+12. [Column Ingest](12-column-ingest.md) — whole-column replacement and in-place point updates via merge operators, for any attribute.
 13. [Group By](13-group-by.md) — grouped search (result collapsing) and `GROUP BY` aggregation with `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`.
 
 ## Mental model in 60 seconds
 
 - A **`Collection`** is a directory on disk. You open it with a `CollectionConfig` that optionally declares a vector index (`TreeConfig` or `CollectionConfig::without_vectors()`) and a typed **schema** of attributes.
-- Documents append into **segments** (`RowId = (SegmentId, LocalId)`), keyed by `DocId: u64`. Inline attributes live in row/columnar segment storage; **detached columns** live separately in versioned columnar blocks.
+- Documents append into **segments** (`RowId = (SegmentId, LocalId)`), keyed by `DocId: u64`. Attributes live in row/columnar segment storage, with in-place updates patched via RocksDB merge operators.
 - Attributes can be **filterable** (indexed per segment for `Filter`, `order_by`, and facets) and/or **full-text** (indexed for BM25 and token predicates).
-- Every write (`upsert`, `patch`, `delete`, `set_detached`, …) commits in **one atomic RocksDB write batch**. There is no "refresh" step: after a write returns, the next query sees it.
-- Writes take `&mut Collection`; searches (and the build phase of `detached_ingest`) take `&self`.
+- Every write (`upsert`, `patch`, `delete`, `set_columns`, …) commits in **one atomic RocksDB write batch**. There is no "refresh" step: after a write returns, the next query sees it.
+- Writes take `&mut Collection`; searches (and the build phase of `column_ingest`) take `&self`.
 
 ## Where to go for internals
 

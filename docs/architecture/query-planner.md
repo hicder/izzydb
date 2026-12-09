@@ -11,7 +11,7 @@ Implementation sources:
 
 ```text
  request ─► LogicalFilter   validate + compile once (FilterExpr with pre-order ids)
-         ─► PlanContext     one segment snapshot; detached generations; zones, segment
+         ─► PlanContext     one segment snapshot; zones, segment
                             classes, leaf specs and live rows loaded on first use
          ─► planner         memoized estimates; access path per predicate x segment class;
                             query strategy
@@ -54,7 +54,7 @@ Access paths are chosen per **segment class** (`open` or `sealed`, with or witho
 | Decision | Paths | Rule |
 |---|---|---|
 | Range | `Bsi`, `Postings`, `ZonePruned` | `Bsi` for sealed classes of inline numeric attributes when the range covers at least 1,024 distinct values. Segment metadata does not record BSI presence, so a segment without planes falls back to postings at run time. |
-| Residual | `ColumnBlocks`, `MixedDetached`, `RowView`, `PostingMembership` | Detached filters use the mixed batch; scalar-only filters read `cf_columns` on columnized segments; everything else reads rows. Vector post-filtering prefers posting membership for a single inline equality or its negation. |
+| Residual | `ColumnBlocks`, `RowView`, `PostingMembership` | Scalar-only filters read `cf_columns` on columnized segments; everything else reads rows (`RowView`, with merge operands folded transparently by RocksDB). Vector post-filtering prefers posting membership for a single equality or its negation. |
 
 Executing a source yields a `RowOutcome`: `All`, `Empty`, `Rows`, or `Lazy { residual, seed, estimate }`.
 

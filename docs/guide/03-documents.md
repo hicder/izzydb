@@ -4,7 +4,7 @@ A document is `(DocId, embedding, attributes)`:
 
 - `DocId` is a `u64` that **you** choose. It is the primary key.
 - `embedding` is `Option<&[f32]>` (`Some(&vec)` for vectored collections with `dim` finite values, or `None` for collections created with `CollectionConfig::without_vectors()`).
-- `attributes` is `Attributes = BTreeMap<String, AttributeValue>`. Every key must be declared in the schema (inline or detached).
+- `attributes` is `Attributes = BTreeMap<String, AttributeValue>`. Every key must be declared in the schema.
 
 All write methods are on `Collection` and take `&mut self`. Each call is **atomic** across the vector index, attribute indexes, and full-text index; if it returns `Err`, nothing was written.
 
@@ -33,7 +33,7 @@ col.upsert(42, Some(&embedding), attrs)?;
 // col.upsert(42, None, attrs)?;
 ```
 
-Documents append into the active segment (`RowId = (SegmentId, LocalId)`). If `42` already exists, its previous row is **tombstoned** and a new copy-on-write (CoW) row is appended: any inline or detached attribute you omit from `attrs` becomes missing (`Null`). Re-upserting an identical vector still updates the document by appending a new row and marking the old slot stale until `vacuum_ann` / `compact`.
+Documents append into the active segment (`RowId = (SegmentId, LocalId)`). If `42` already exists, its previous row is **tombstoned** and a new copy-on-write (CoW) row is appended: any attribute you omit from `attrs` becomes missing (`Null`). Re-upserting an identical vector still updates the document by appending a new row and marking the old slot stale until `vacuum_ann` / `compact`.
 
 Errors: `DimensionMismatch`, `NonFiniteVector`, `InvalidAttribute`.
 
@@ -50,7 +50,7 @@ match col.get(42)? {
 
 ## `patch` — partial update
 
-Use `DocumentPatch` when you want to change some fields on an existing document. Omitted attributes (both inline and detached) and an omitted embedding (`None`) are **preserved**.
+Use `DocumentPatch` when you want to change some fields on an existing document. Omitted attributes and an omitted embedding (`None`) are **preserved**.
 
 ```rust
 use izzydb::DocumentPatch;
@@ -67,7 +67,7 @@ col.patch(42, DocumentPatch::new().with_embedding(new_embedding))?;
 ```
 
 - Returns `TreeError::DocumentNotFound(id)` if the document does not exist (unlike `upsert`, `patch` never creates).
-- **Copy-on-write note:** Because sealed and open inline rows are append-only, `patch` tombstones the old `RowId` and appends a new CoW row carrying forward omitted fields. For attributes you mutate frequently (counters, popularity, moderation flags) without touching vectors or text, declare them as [Detached Columns](12-detached-columns.md) and update them in place with [`set_detached`](12-detached-columns.md#point-updates-with-set_detached).
+- **Copy-on-write note:** Because sealed and open rows are append-only, `patch` tombstones the old `RowId` and appends a new CoW row carrying forward omitted fields. For attributes you mutate frequently (counters, popularity, moderation flags) without touching vectors or text, update them in place with [`set_columns`](12-column-ingest.md#point-updates-with-set_columns) — see [Column Ingest](12-column-ingest.md).
 
 ### `patch_batch`
 

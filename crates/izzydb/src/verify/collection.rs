@@ -566,17 +566,6 @@ pub fn verify_collection_invariants(
         &mut expected_zones,
     )?;
 
-    // 5. Detached columns, counts (0x07), and detached zones.
-    verify_detached_columns(
-        storage,
-        mem_schema,
-        &seg_snap,
-        &dropped,
-        &live_by_seg,
-        &live_rows,
-        &mut expected_zones,
-    )?;
-
     verify_zones(storage, &seg_snap, &dropped, &expected_zones)?;
 
     // 6. Full-text index.

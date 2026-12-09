@@ -139,20 +139,7 @@ pub(super) fn bulk_append_checked(
     let docs_replaced = replaced_old_rows.len() as u64;
     let replaced_set: HashSet<RowId> = replaced_old_rows.iter().copied().collect();
 
-    // Collect existing detached gens & FTS terms / meta.
-    let mut detached_gens: HashMap<AttrId, ColumnGen> = HashMap::new();
-    for e in schema
-        .entries()
-        .iter()
-        .filter(|e| e.storage == ColumnStorage::Detached)
-    {
-        let g = col
-            .storage()
-            .get_detached_meta(e.id)?
-            .map_or(0, |m| m.current_gen);
-        detached_gens.insert(e.id, g);
-    }
-
+    // Collect existing FTS terms / meta.
     let existing_fts_meta = if schema.has_fts() {
         match col.storage().get_fts_meta_bytes()? {
             Some(b) => FtsMeta::decode(&b)?,
@@ -363,7 +350,6 @@ pub(super) fn bulk_append_checked(
         has_vectors,
         config.collection.vector.as_ref().map_or(0, |v| v.dim),
         seg_rabitq_ctx.as_ref().map(|(q, r)| (q, r.as_slice())),
-        &detached_gens,
         &existing_fts_terms,
         existing_fts_meta.next_term_id,
         false,
@@ -441,16 +427,6 @@ pub(super) fn bulk_append_checked(
             for (ak, cnt) in seg_out.attr_count_deltas {
                 tx.adjust_attr_count(&ak, cnt as i64);
             }
-            for (suffix, cnt) in seg_out.detached_count_deltas {
-                if suffix.len() >= 7 {
-                    let col_gen = u32::from_be_bytes(suffix[2..6].try_into().unwrap());
-                    let mut ak = Vec::with_capacity(suffix.len() - 4);
-                    ak.extend_from_slice(&suffix[0..2]);
-                    ak.extend_from_slice(&suffix[6..]);
-                    tx.adjust_detached_count(col_gen, &ak, cnt as i64);
-                }
-            }
-
             if schema.has_fts() {
                 for (tk, bytes) in seg_out.new_fts_terms {
                     tx.put_fts_term_bytes(tk, bytes);

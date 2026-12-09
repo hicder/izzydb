@@ -7,9 +7,8 @@ use izzydb_core::error::Result;
 use izzydb_core::filter::Filter;
 use izzydb_core::rank::{DecayMode, RankBy, eval_decay, eval_saturate};
 use izzydb_core::rowset::RowSet;
-use izzydb_core::schema::{CollectionSchema, ColumnStorage};
+use izzydb_core::schema::CollectionSchema;
 use izzydb_storage::codec::RowView;
-use izzydb_storage::column::ColumnBlockView;
 
 use crate::collection::Collection;
 use crate::planner::PlanContext;
@@ -371,15 +370,6 @@ impl<'c, 'b> RowCtx<'c, 'b> {
     }
 
     pub(crate) fn filter_matches(&self, f: &Filter) -> Result<bool> {
-        if crate::detached::filter_mentions_detached(&self.coll.schema, f) {
-            return Ok(crate::detached::filter_rows_mixed_batch(
-                &self.coll.storage,
-                &self.coll.schema,
-                &self.coll.fts_index,
-                f,
-                &[self.row_id],
-            )?[0]);
-        }
         self.view.matches_filter(
             &self.coll.schema,
             f,
@@ -397,25 +387,6 @@ impl<'c, 'b> RowCtx<'c, 'b> {
     }
 
     pub(crate) fn get_numeric_f64(&self, id: AttrId) -> Result<Option<f64>> {
-        if self
-            .coll
-            .schema
-            .get_by_id(id)
-            .is_some_and(|e| e.storage == ColumnStorage::Detached)
-        {
-            let col_gen = crate::detached::current_detached_gen(&self.coll.storage, id)?;
-            let Some(slice) = self.coll.storage.get_detached_block_pinned(
-                id,
-                col_gen,
-                self.row_id.seg(),
-                self.row_id.block_idx(),
-            )?
-            else {
-                return Ok(None);
-            };
-            let blk = ColumnBlockView::parse(&slice)?;
-            return Ok(blk.get_numeric_f64(self.row_id.slot()));
-        }
         self.view.get_numeric_f64(id)
     }
 }

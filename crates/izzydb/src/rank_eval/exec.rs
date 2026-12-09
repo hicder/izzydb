@@ -7,7 +7,7 @@ use izzydb_core::error::Result;
 use izzydb_core::filter::Filter;
 use izzydb_core::rank::RankBy;
 use izzydb_core::rowset::RowSet;
-use izzydb_core::schema::{AttributeType, ColumnStorage, ScalarValue};
+use izzydb_core::schema::{AttributeType, ScalarValue};
 use izzydb_fts::{Bm25Result, RankModifier};
 use izzydb_storage::codec::{RowView, decode_scalar_val_bytes, ordered_type_tag};
 
@@ -30,7 +30,7 @@ impl Collection {
     /// Sound upper bound of a numeric `filterable` attribute using live counts in `default[0x06]`.
     pub(super) fn attr_max_numeric(
         &self,
-        ctx: &PlanContext<'_>,
+        _ctx: &PlanContext<'_>,
         attr_id: AttrId,
     ) -> Result<Option<f32>> {
         let Some(entry) = self.schema.get_by_id(attr_id) else {
@@ -45,12 +45,7 @@ impl Collection {
             return Ok(None);
         }
         let tag = ordered_type_tag(entry.attr_type)?;
-        let vbytes_opt = if entry.storage == ColumnStorage::Detached {
-            let col_gen = ctx.detached_gen(attr_id);
-            self.storage.max_detached_count_key(attr_id, col_gen, tag)?
-        } else {
-            self.storage.max_attr_count_key(attr_id, tag)?
-        };
+        let vbytes_opt = self.storage.max_attr_count_key(attr_id, tag)?;
         let Some(vbytes) = vbytes_opt else {
             return Ok(Some(0.0));
         };

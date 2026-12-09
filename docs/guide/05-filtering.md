@@ -16,7 +16,7 @@ Values inside predicates are `ScalarValue`s; use `.into()` from `&str`, `String`
 
 ## Requirements
 
-- Attributes used in scalar/array predicates must be declared `filterable = true` (works for both **inline** and **detached** attributes).
+- Attributes used in scalar/array predicates must be declared `filterable = true`.
 - Attributes used in token predicates (`ContainsAllTokens`, …) must have a full-text config (inline attributes only).
 - Filters are validated against the schema before they run; unknown attributes, type mismatches, and unsupported combinations return `TreeError::InvalidFilter`.
 
@@ -128,9 +128,9 @@ let ids = col.resolve_filter_doc_ids(&f)?;   // also validates the filter
 
 ## Performance tips
 
-- Filters on `filterable` attributes are answered from value-major **per-segment** inverted postings (`cf_attr_postings` / `cf_detached_postings`), global exact live counts (`0x06` / `0x07`), and per-segment min/max zone maps (`0x12`).
+- Filters on `filterable` attributes are answered from value-major **per-segment** inverted postings (`cf_attr_postings`), global exact live counts (`0x06`), and per-segment min/max zone maps (`0x12`). In-place column updates patch postings and counts exactly via merge operators (see [Column Ingest](12-column-ingest.md)).
 - Selective filters ($\le$ `exact_scan_threshold`, default `4,096`) switch vector search to exact distance scoring (`ExactScan`), low-selectivity filters within `rabitq_scan_threshold` (`200,000`) and `rabitq_scan_max_selectivity` (`0.015`) scan 4-bit RaBitQ codes directly (`RabitqScan`), and broader filters use leaf-colocated vectorized scalar predicates, candidate bitmaps, or lazy `RowView` evaluation.
-- Mixed filters are fine: `And`/`Or`/`Not` may combine inline attribute, detached attribute, and FTS token predicates freely.
+- Mixed filters are fine: `And`/`Or`/`Not` may combine attribute and FTS token predicates freely.
 - If you filter on the same text pattern constantly, consider a derived `filterable` attribute (a `category` or tag array) instead of a token predicate.
 
 [`Filter`]: ../../crates/izzydb-core/src/filter.rs

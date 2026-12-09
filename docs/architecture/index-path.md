@@ -1,6 +1,6 @@
 # Index Path
 
-This document describes how `Collection` coordinates `SegmentStore`, `AnnIndex`, `AttributeIndex`, `FtsIndex`, and detached columns during live mutations (`upsert`, `patch`, `delete`) and background maintenance (`seal`, `compact`, `vacuum_ann`).
+This document describes how `Collection` coordinates `SegmentStore`, `AnnIndex`, `AttributeIndex`, and `FtsIndex` during live mutations (`upsert`, `patch`, `delete`) and background maintenance (`seal`, `compact`, `vacuum_ann`).
 
 Implementation sources:
 - Top-level write coordinator: [`crates/izzydb/src/collection/mod.rs`](../../crates/izzydb/src/collection/mod.rs)
@@ -9,7 +9,7 @@ Implementation sources:
 - Value-major segment attribute index: [`crates/izzydb/src/attr_index.rs`](../../crates/izzydb/src/attr_index.rs)
 - Segment-scoped FTS index: [`crates/izzydb/src/fts_index/mod.rs`](../../crates/izzydb/src/fts_index/mod.rs)
 
-*(For offline compaction and forwarding details, see [`segments-and-compaction.md`](segments-and-compaction.md); for detached columns, see [`detached-columns.md`](detached-columns.md).)*
+*(For offline compaction and forwarding details, see [`segments-and-compaction.md`](segments-and-compaction.md); for in-place column updates, see [`column-ingest.md`](column-ingest.md).)*
 
 ---
 
@@ -28,17 +28,17 @@ Implementation sources:
 ## 2. Copy-on-Write (`upsert`, `patch`, `delete`)
 
 ### `upsert(id, embedding, attributes)`
-1. Validates vector (`Some` required when `has_vectors`, rejected or ignored cleanly when vectorless) and `Inline` vs `Detached` attributes against `CollectionSchema`.
+1. Validates vector (`Some` required when `has_vectors`, rejected or ignored cleanly when vectorless) and attributes against `CollectionSchema`.
 2. Allocates a fresh `new_row` via `SegmentStore::alloc_row`.
 3. If `id` already exists at `old_row`:
-   - Reads `old_row` from `cf_rows` (`RowView`) and runs delete hooks (tombstoning `old_row` in `default[0x10 || old_seg]`, decrementing `0x06` and FTS `doc_freq`, decrementing `0x07` detached counts, incrementing `AnnMeta.stale_rows` if `old_row` had a vector).
-   - `upsert` replaces the whole document (`carry_over = false`): any unmentioned detached column resets to `Null` at `new_row` unless provided in `attributes`.
-4. Writes `cf_rows[new_row]` (`Inline` attrs), `cf_id_map[id] = new_row`, `cf_row_doc_ids`, optional `cf_vectors`, runs `AttributeIndex::on_insert` + `FtsIndex::on_insert`, writes any detached values in `attributes` to `cf_detached` / `cf_detached_postings` / `0x07`, and inserts `new_row` into `AnnIndex` (running SPFresh LIRE rounds if splits occur).
+   - Reads `old_row` from `cf_rows` (`RowView`) and runs delete hooks (tombstoning `old_row` in `default[0x10 || old_seg]`, decrementing `0x06` and FTS `doc_freq`, incrementing `AnnMeta.stale_rows` if `old_row` had a vector).
+   - `upsert` replaces the whole document: any unmentioned attribute resets to `Null` at `new_row` unless provided in `attributes`.
+4. Writes `cf_rows[new_row]` (all attrs), `cf_id_map[id] = new_row`, `cf_row_doc_ids`, optional `cf_vectors`, runs `AttributeIndex::on_insert` + `FtsIndex::on_insert`, and inserts `new_row` into `AnnIndex` (running SPFresh LIRE rounds if splits occur).
 
 ### `patch(id, patch)` / `patch_batch`
 1. Looks up existing `old_row` via `cf_id_map` (`DocumentNotFound` if missing).
 2. Reads `old_row`'s `RowView` (and old vector from `cf_vector_chunks` for sealed segments or `cf_vectors` for open segments when `patch.embedding` is `None` and `has_vectors`).
-3. Merges `patch.attributes` onto old `Inline` attributes, allocates `new_row`, and tombstones `old_row` as above (`carry_over = true`, preserving unmodified detached columns on `new_row`).
+3. Merges `patch.attributes` onto the old row's attributes, allocates `new_row`, and tombstones `old_row` as above (unmodified attributes carry over on the merged row).
 4. **FTS diffing:** if FTS attributes are unchanged, raw FTS token analysis can still follow standard segment row hooks cleanly while inline/vector state moves atomically in `TxContext`.
 5. `patch_batch` validates and applies all patches inside one `TxContext`; `update_by_filter` resolves matching `DocId`s first and applies patches in bounded atomic chunks (`512` docs/commit).
 

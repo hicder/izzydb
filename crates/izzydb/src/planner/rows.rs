@@ -2,7 +2,7 @@
 
 use izzydb_core::error::Result;
 use izzydb_core::filter::Filter;
-use izzydb_core::schema::{AttributeType, ColumnStorage, SchemaEntry};
+use izzydb_core::schema::{AttributeType, SchemaEntry};
 use izzydb_storage::codec::{encode_present_attr_key, encode_scalar_attr_key};
 use roaring::RoaringBitmap;
 
@@ -12,20 +12,16 @@ use super::estimate::{Estimator, in_keys};
 use super::keys::{EncodedRange, lookup};
 use super::logical::{ExprKind, FilterExpr};
 use super::physical::{RangeAccess, RangeAccessPlan, ResidualEval, ResidualPlan, RowSource};
-use crate::detached::filter_mentions_detached;
 use crate::filter_plan::filter_is_columnar_scalar_only;
 
 /// Evaluators for a residual that is materialized, per segment class.
 pub(crate) fn plan_residual(ctx: &PlanContext<'_>, filter: Filter) -> ResidualPlan {
-    let detached = filter_mentions_detached(ctx.schema, &filter);
-    let columnar = !detached && filter_is_columnar_scalar_only(ctx.schema, &filter);
+    let columnar = filter_is_columnar_scalar_only(ctx.schema, &filter);
     let eval = ctx
         .seg_classes()
         .iter()
         .map(|(_, class, _)| {
-            if detached {
-                ResidualEval::MixedDetached
-            } else if columnar && class.has_columns {
+            if columnar && class.has_columns {
                 ResidualEval::ColumnBlocks
             } else {
                 ResidualEval::RowView
@@ -258,7 +254,6 @@ fn plan_range_access(
         AttributeType::Int | AttributeType::Uint | AttributeType::Float
     );
     let bsi = !eligible.is_empty()
-        && entry.storage == ColumnStorage::Inline
         && numeric
         && spans_distinct_values(ctx, range, params.bsi_min_distinct)?;
     let by_class = ctx

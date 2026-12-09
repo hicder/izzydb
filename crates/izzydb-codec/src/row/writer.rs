@@ -2,7 +2,7 @@
 use izzydb_core::config::AttrId;
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{
-    AttributeValue, Attributes, CollectionSchema, ColumnStorage,
+    AttributeValue, Attributes, CollectionSchema,
 };
 use super::super::*;
 
@@ -62,7 +62,6 @@ impl<'a> ByteReader<'a> {
 /// Encode inline document attributes into compact v3 binary form (`cf_rows`) with an
 /// `AttrId`-sorted offset directory for O(log F) zero-copy field access.
 ///
-/// Detached attributes in `attrs` are skipped (they live in `cf_detached`).
 pub fn encode_row(
     schema: &CollectionSchema,
     attrs: &Attributes,
@@ -76,9 +75,6 @@ pub fn encode_row(
                 name: name.clone(),
                 reason: "attribute is not declared in collection schema".into(),
             })?;
-        if entry.storage == ColumnStorage::Detached {
-            continue;
-        }
         items.push((entry.id, val));
     }
     items.sort_unstable_by_key(|&(id, _)| id);

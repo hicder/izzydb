@@ -10,7 +10,6 @@ use roaring::RoaringBitmap;
 
 use super::columnar::{CompiledColumnFilter, eval_column_filter_segment};
 use super::postings::{load_postings_for_keys, load_postings_range};
-use crate::detached::filter_rows_mixed_batch;
 use crate::planner::{ExecStats, NodeRows, PlanContext, ResidualEval, ResidualPlan, RowSource};
 
 const ROW_BATCH: usize = 1024;
@@ -269,25 +268,6 @@ pub(crate) fn materialize_residual(
                     e.meta.state == SegmentState::Sealed && e.meta.flags & SEG_FLAG_HAS_COLUMNS != 0
                 }));
                 eval_column_filter_segment(ctx.storage, compiled, seg, &candidates)?
-            }
-            (ResidualEval::MixedDetached, _, Some(candidates)) => {
-                let mut bitmap = RoaringBitmap::new();
-                for_each_batch(seg, &candidates, |batch| {
-                    let matched = filter_rows_mixed_batch(
-                        ctx.storage,
-                        ctx.schema,
-                        ctx.fts,
-                        &residual.filter,
-                        batch,
-                    )?;
-                    for (&row, ok) in batch.iter().zip(matched) {
-                        if ok {
-                            bitmap.insert(row.local());
-                        }
-                    }
-                    Ok(())
-                })?;
-                bitmap
             }
             // Without a seed, scanning the segment's rows beats point lookups.
             (_, _, candidates) if seed.is_none() => {

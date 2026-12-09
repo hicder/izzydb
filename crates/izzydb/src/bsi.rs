@@ -7,12 +7,12 @@
 
 use izzydb_core::config::{AttrId, SegmentId};
 use izzydb_core::error::Result;
-use izzydb_core::schema::{AttributeType, CollectionSchema, ColumnStorage};
+use izzydb_core::schema::{AttributeType, CollectionSchema};
 use izzydb_storage::bsi::{BsiChunkBuilder, BSI_CHUNK_ROWS};
 use izzydb_storage::codec::RowView;
 use izzydb_storage::TxContext;
 
-/// Ordered numeric inline attributes eligible for a bit-sliced index.
+/// Ordered numeric attributes eligible for a bit-sliced index.
 ///
 /// ```text
 /// BsiSpec { attr_id: 4, attr_type: AttributeType::Float }
@@ -25,14 +25,13 @@ pub(crate) struct BsiSpec {
     pub attr_type: AttributeType,
 }
 
-/// Return the ordered numeric inline attributes of `schema` that get a BSI.
+/// Return the ordered numeric attributes of `schema` that get a BSI.
 pub(crate) fn bsi_specs(schema: &CollectionSchema) -> Vec<BsiSpec> {
     let mut specs: Vec<BsiSpec> = schema
         .entries()
         .iter()
         .filter(|e| {
-            e.storage == ColumnStorage::Inline
-                && e.filterable
+            e.filterable
                 && matches!(
                     e.attr_type,
                     AttributeType::Int | AttributeType::Uint | AttributeType::Float

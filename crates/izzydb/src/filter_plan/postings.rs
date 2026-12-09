@@ -7,7 +7,7 @@ use roaring::RoaringBitmap;
 use izzydb_core::config::{AttrId, SegmentId};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::rowset::{Liveness, RowSet};
-use izzydb_core::schema::{ColumnStorage, SchemaEntry};
+use izzydb_core::schema::SchemaEntry;
 use izzydb_storage::codec::{SegBitsetAccum, SegPostingView};
 use izzydb_storage::bsi::{
     BSI_BASE_PLANE, BSI_CHUNK_ROWS, BSI_PRESENT_PLANE, BSI_WORDS, BsiChunk, decode_base,
@@ -15,62 +15,15 @@ use izzydb_storage::bsi::{
 };
 use izzydb_storage::{SegmentTableSnapshot, Storage};
 
-use crate::detached::{apply_overwritten_correction_for_filter, block_slot_matches_any_encoded};
 use crate::planner::{EncodedRange, ExecStats, PlanContext, RangeAccess, RangeAccessPlan};
 
 pub(super) fn load_postings_for_keys(
     ctx: &PlanContext<'_>,
-    entry: &SchemaEntry,
+    _entry: &SchemaEntry,
     attr_keys: &[Vec<u8>],
 ) -> Result<RowSet> {
     let (storage, snap): (&Storage, &SegmentTableSnapshot) = (ctx.storage, &ctx.snap);
-    let mut by_seg: BTreeMap<SegmentId, RoaringBitmap> = BTreeMap::new();
-    if entry.storage == ColumnStorage::Detached {
-        if attr_keys.is_empty() {
-            return Ok(RowSet::empty());
-        }
-        let col_gen = ctx.detached_gen(entry.id);
-        let is_present_only = attr_keys.iter().any(|k| k.len() == 3);
-        let mut enc_targets: Vec<Vec<u8>> = if is_present_only {
-            Vec::new()
-        } else {
-            attr_keys.iter().map(|k| k[3..].to_vec()).collect()
-        };
-        enc_targets.sort_unstable();
-        enc_targets.dedup();
-        for key in attr_keys {
-            let tag = key[2];
-            storage.visit_detached_postings_for_value(
-                entry.id,
-                col_gen,
-                tag,
-                &key[3..],
-                |seg, bytes| {
-                    if !snap.is_visible_segment(seg) {
-                        return Ok(());
-                    }
-                    let dst = by_seg.entry(seg).or_default();
-                    SegPostingView::parse(bytes)?.or_into(dst)?;
-                    Ok(())
-                },
-            )?;
-        }
-        apply_overwritten_correction_for_filter(
-            storage,
-            snap,
-            entry,
-            col_gen,
-            &mut by_seg,
-            |view, slot| {
-                if is_present_only {
-                    Ok(true)
-                } else {
-                    block_slot_matches_any_encoded(view, slot, &enc_targets)
-                }
-            },
-        )?;
-        Ok(finalize_seg_map(snap, by_seg))
-    } else if let [attr_key] = attr_keys {
+    if let [attr_key] = attr_keys {
         let mut by_seg: BTreeMap<SegmentId, RoaringBitmap> = BTreeMap::new();
         storage.visit_attr_postings_for_value(attr_key, |seg, bytes| {
             if !snap.is_visible_segment(seg) {
@@ -134,7 +87,7 @@ pub(super) fn load_postings_range(
     access: &RangeAccessPlan,
     stats: &mut ExecStats,
 ) -> Result<RowSet> {
-    let entry = ctx.schema.get_by_id(range.attr).ok_or_else(|| {
+    let _entry = ctx.schema.get_by_id(range.attr).ok_or_else(|| {
         TreeError::InvariantViolation(format!("planned attribute {} is not in schema", range.attr))
     })?;
     let (attr_id, tag) = (range.attr, range.tag);
@@ -152,7 +105,7 @@ pub(super) fn load_postings_range(
         if access.by_class.get(id) != Some(&RangeAccess::Bsi) {
             continue;
         }
-        debug_assert!(class.sealed && entry.storage == ColumnStorage::Inline);
+        debug_assert!(class.sealed);
         for seg in eligible_segs & members {
             if let Some(bm) = load_bsi_segment(ctx.storage, &ctx.snap, seg, attr_id, range)? {
                 resolved_segs.insert(seg);
@@ -167,47 +120,7 @@ pub(super) fn load_postings_range(
     let start_val = range.start();
     let mut visited_segs = resolved_segs.clone();
 
-    if entry.storage == ColumnStorage::Detached {
-        let col_gen = ctx.detached_gen(attr_id);
-        ctx.storage.visit_detached_postings_range(
-            attr_id,
-            col_gen,
-            tag,
-            start_val,
-            |val_bytes, seg, bytes| {
-                if range.before(val_bytes) {
-                    return Ok(true);
-                }
-                if range.past(val_bytes) {
-                    return Ok(false);
-                }
-                if !eligible_segs.contains(seg) {
-                    return Ok(true);
-                }
-                visited_segs.insert(seg);
-                let dst = by_seg.entry(seg).or_default();
-                SegPostingView::parse(bytes)?.or_into(dst)?;
-                Ok(true)
-            },
-        )?;
-        let mut buf = Vec::new();
-        apply_overwritten_correction_for_filter(
-            ctx.storage,
-            &ctx.snap,
-            entry,
-            col_gen,
-            &mut by_seg,
-            |view, slot| {
-                let mut matched = false;
-                view.for_each_encoded_value(slot, &mut buf, |val_bytes| {
-                    if !range.before(val_bytes) && !range.past(val_bytes) {
-                        matched = true;
-                    }
-                })?;
-                Ok(matched)
-            },
-        )?;
-    } else if resolved_segs != *eligible_segs {
+    if resolved_segs != *eligible_segs {
         // Skipped entirely when the bit-sliced index answered every eligible segment.
         let mut accum: BTreeMap<SegmentId, SegBitsetAccum> = BTreeMap::new();
         ctx.storage.visit_attr_postings_range(

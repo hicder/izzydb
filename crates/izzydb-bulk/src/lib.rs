@@ -19,15 +19,15 @@ use rayon::prelude::*;
 
 use izzydb::Collection;
 use izzydb::codec::{SegmentMeta, SegmentState};
-use izzydb::config::{AttrId, ColumnGen, DocId, LocalId, NodeId, RowId, SegmentId};
+use izzydb::config::{AttrId, DocId, LocalId, NodeId, RowId, SegmentId};
 use izzydb::error::{Result, TreeError};
 use izzydb::fts::{FtsChunk, FtsMeta, PackedPostingBlock, TermRecord};
 use izzydb::node::PackedLeafNode;
 use izzydb::rabitq::{EncodeScratch, RabitqQuantizer};
-use izzydb::schema::{CollectionConfig, CollectionSchema, ColumnStorage};
+use izzydb::schema::{CollectionConfig, CollectionSchema};
 use izzydb::storage::{ALL_DATA_CF_NAMES, DEFAULT_CF_NAME, Storage};
 
-pub use common::parquet_reader::scan_detached_from_parquet;
+pub use common::parquet_reader::scan_columns_from_parquet;
 pub use common::sst::{
     ManifestAnnMeta, ManifestSegmentInfo, SST_BUNDLE_FORMAT_VERSION, SstBundle, SstManifest,
 };

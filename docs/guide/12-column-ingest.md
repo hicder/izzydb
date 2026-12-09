@@ -1,0 +1,120 @@
+# Column Ingest
+
+**Column ingest** refreshes fields that are **computed or refreshed independently from documents** — such as offline PageRank / popularity scores, ML ranking signals, moderation states, inventory flags, or daily batch updates — without rewriting whole documents.
+
+Because updates land directly in the row store (`cf_rows`), column blocks (`cf_columns`), and attribute postings (`cf_attr_postings`) via RocksDB merge operators, **every attribute is uniform**: there is no separate storage mode to declare up front, and ingested fields automatically gain filtering, ordering, faceting, ranking, bit-sliced range indexes, and leaf-colocated ANN pruning.
+
+- **Whole-column replacement:** Replace or merge an entire column across all live rows without copying vectors or re-indexing FTS.
+- **In-place point writes:** `set_columns` / `set_columns_batch` update values without allocating new `RowId`s or tombstoning rows.
+- **Add fields later:** declare a new attribute on reopen and bulk-ingest it into existing documents.
+
+*(Constraint: columns with `FullTextSearchConfig` cannot be bulk-ingested or point-updated this way — FTS requires full tokenization. They are rejected with `TreeError::InvalidSchema`.)*
+
+---
+
+## Declaring attributes
+
+Attributes are declared exactly like any other attribute — there is no storage-mode flag:
+
+```rust
+use izzydb::{AttributeType, Collection, CollectionConfig, DistanceMetric, TreeConfig};
+
+let config = CollectionConfig::new(TreeConfig::new(128, DistanceMetric::Cosine))
+    .with_attribute("category", AttributeType::String, true)
+    .with_attribute("popularity", AttributeType::Int, true)
+    .with_attribute("score_tier", AttributeType::String, true);
+
+let mut col = Collection::open("/tmp/col", config)?;
+```
+
+You can also add a **new** attribute to an existing collection simply by adding `.with_attribute(...)` to `CollectionConfig` and reopening (`CollectionSchema::reconcile` registers it; existing rows read it as `Null` until populated via `column_ingest`, `set_columns`, `patch`, or `upsert`, and `verify_invariants` stays green throughout).
+
+---
+
+## Whole-column bulk ingest (`column_ingest` + `publish_columns`)
+
+Ingest splits building (`&self`, read-only) from the atomic publish (`&mut self`):
+
+```rust
+use izzydb::{AttributeValue, ColumnDuplicatePolicy, ColumnWriteMode, DocId};
+
+let updates: Vec<(DocId, Vec<AttributeValue>)> = vec![
+    (1, vec![950_i64.into(), "gold".into()]),
+    (2, vec![120_i64.into(), "silver".into()]),
+];
+
+// Phase 1 (&self): validate + de-duplicate the input.
+let job = col
+    .column_ingest()
+    .columns(["popularity", "score_tier"])
+    .mode(ColumnWriteMode::Replace)                // or ColumnWriteMode::Merge
+    .duplicate_policy(ColumnDuplicatePolicy::LastWins)
+    .from_iter(updates)
+    .build()?;
+
+// Phase 2 (&mut self): resolve DocIds as they are now and commit atomically.
+let pub_stats = col.publish_columns(job)?;
+println!("Published {} columns (updated_rows={})", pub_stats.columns, pub_stats.updated_rows);
+```
+
+### `ColumnWriteMode`
+
+| Mode | Unmentioned live `DocId`s | Unknown `DocId`s |
+|---|---|---|
+| `ColumnWriteMode::Replace` (default) | Reset to `Null` | Ignored (`stats.unknown_ids`) |
+| `ColumnWriteMode::Merge` | Preserve prior value | Ignored |
+
+For a single column, you can also use `.column("popularity")` with `.from_pairs(iter_of_doc_id_and_value)` instead of `.columns([...]).from_iter(...)`. Duplicate input `DocId`s follow `ColumnDuplicatePolicy::LastWins` (default), `FirstWins`, or `Error`.
+
+### Concurrent writes between `build()` and publish
+
+Writes (`upsert`, `patch`, `delete`, `seal`, `compact`) remain valid while a job is staged. `publish_columns` resolves every `DocId` **at publish time**, so rows inserted, deleted, moved, sealed, or compacted since `build()` are handled correctly with no catch-up bookkeeping: inserted rows in the input receive values, deleted rows are skipped, and `Replace` clearing uses the live population at publish. A job must be published into the same collection it was built on — publishing into a different collection returns `TreeError::InvalidConfig`.
+
+Derived indexes stay consistent in the same atomic commit: attribute postings and live counts are patched exactly, zone maps widen, affected `cf_bsi` chunks rebuild, and ANN leaf attribute blocks/summaries refresh when the tree is present.
+
+### From the CLI (`izzydb-import columns`)
+
+```bash
+cargo run --release -p izzydb-bulk --bin izzydb-import -- columns \
+  --target /data/my_collection \
+  --input metrics.parquet \
+  --id-column id \
+  --columns popularity score_tier \
+  --mode replace \
+  --dim 128 --metric cosine
+```
+
+---
+
+## Point updates with `set_columns`
+
+```rust
+use izzydb::{AttributeValue, Attributes};
+
+let mut patch = Attributes::new();
+patch.insert("popularity".into(), 999_i64.into());
+col.set_columns(1, patch)?;
+
+// Clear a value to Null:
+let mut clear = Attributes::new();
+clear.insert("score_tier".into(), AttributeValue::Null);
+col.set_columns(2, clear)?;
+
+// Batch multiple documents atomically:
+col.set_columns_batch(&[(1, attrs_1), (2, attrs_2)])?;
+```
+
+`set_columns` patches the row, its sealed column block (when present), and — for `filterable` attributes — postings and counts in place, without CoW row duplication or ANN/FTS writes. Unknown attributes and FTS attributes are rejected; a missing document returns `TreeError::DocumentNotFound`.
+
+---
+
+## Interaction with `upsert` and `patch`
+
+- **`patch(id, DocumentPatch)`:** copy-on-write as usual — the merged row carries every untouched attribute (including previously ingested values) to the new `RowId`, unless overwritten or cleared in `patch.attributes`.
+- **`upsert(id, embedding, attrs)`:** **full document replacement.** Unmentioned attributes are not carried over — they become `Null` unless included in `attrs`.
+
+---
+
+## Housekeeping
+
+There is no generation/fragmentation bookkeeping to rebuild: merge operands are folded into base values by normal RocksDB compaction. [`Collection::maintenance`](11-operations.md#segment-lifecycle--maintenance) and `compact_range_all` (via `col.storage().compact_range_all()`) reclaim space as usual, and queries return identical results before and after compaction — call `verify_invariants()` in tests to confirm posting/count/column parity.

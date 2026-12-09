@@ -79,7 +79,6 @@ impl Default for MaintenanceOptions {
 pub struct MaintenanceStats {
     pub vacuum: Option<VacuumStats>,
     pub columns_built: usize,
-    pub detached_rebuilt: usize,
     pub compaction: crate::compaction::CompactionStats,
 }
 

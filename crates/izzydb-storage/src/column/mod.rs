@@ -1,4 +1,4 @@
-//! 256-row columnar block codec (`cf_columns`, `cf_detached`).
+//! 256-row columnar block codec (`cf_columns`).
 //!
 //! Wire layout (`storage-format.md` §4.4):
 //! - Header (8 B): `[version u8 = 1][kind u8][width u8][flags u8][present_count u16 LE][reserved u16 = 0]`
@@ -9,11 +9,13 @@
 //! - Payload per `kind` (slot-indexed over `0..256`).
 
 mod builder;
+mod patch;
 mod view;
 #[cfg(test)]
 mod tests;
 
 pub use builder::*;
+pub use patch::*;
 pub use view::*;
 
 

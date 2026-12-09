@@ -7,7 +7,7 @@ use roaring::RoaringBitmap;
 use izzydb_core::config::{AttrId, RowId, SegmentId, for_each_set_bit_256};
 use izzydb_core::error::Result;
 use izzydb_core::filter::Filter;
-use izzydb_core::schema::{AttributeType, CollectionSchema, ColumnStorage, ScalarValue};
+use izzydb_core::schema::{AttributeType, CollectionSchema, ScalarValue};
 use izzydb_storage::column::ColumnBlockView;
 use izzydb_storage::Storage;
 
@@ -378,7 +378,7 @@ fn rhs_cmp(
 pub(crate) fn filter_is_columnar_scalar_only(schema: &CollectionSchema, filter: &Filter) -> bool {
     let is_col_scalar = |attr: &str| {
         schema.get_by_name(attr).is_some_and(|e| {
-            e.storage == ColumnStorage::Inline && e.is_columnar() && !e.attr_type.is_array()
+            e.is_columnar() && !e.attr_type.is_array()
         })
     };
     match filter {

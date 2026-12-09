@@ -107,7 +107,6 @@ pub(super) fn validate_and_bind_file_schema(
                 schema_attr_name: entry.name.clone(),
                 attr_id: entry.id,
                 attr_type: entry.attr_type,
-                storage: entry.storage,
             });
         }
     }

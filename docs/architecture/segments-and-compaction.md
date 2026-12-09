@@ -26,7 +26,7 @@ SkipChunk:    (SegmentId, chunk = block >> 8)   // 256 blocks = 65,536 rows
 - **`SegmentId`s are strictly monotonic** (`Manifest.next_segment_id`) and **never reused**.
 - **`LocalId`s are dense and append-only** inside a segment (`0..row_count`, max `MAX_SEGMENT_ROWS = 1 << 20`).
 
-Because every `RowId` is immutable until compaction retires its segment, sealed-segment inverted postings (`cf_attr_postings`), FTS chunks (`cf_fts_skips`), columnar blocks (`cf_columns`), and detached blocks (`cf_detached`) are **write-once** for sealed rows.
+Because every `RowId` is immutable until compaction retires its segment, sealed-segment inverted postings (`cf_attr_postings`), FTS chunks (`cf_fts_skips`), and columnar blocks (`cf_columns`) are **write-once** for sealed rows (in-place column updates land as merge operands folded on read/compaction — see [column-ingest.md](column-ingest.md)).
 
 ---
 
@@ -79,10 +79,10 @@ Every mutation (`upsert`, `patch`, `delete`, and `*_batch`) executes inside one 
   3. If the collection has vectors and the old row had one, marks it stale by incrementing `AnnMeta.stale_rows` (deferred leaf vacuum; the vector is only deleted from the ANN tree eagerly if the old leaf happens to split/repack or when `vacuum_ann` scans it).
 - **Append new row (on `upsert` or `patch`):**
   1. Allocates a fresh `new_row = (open_seg, local)` via `SegmentStore::alloc_row`, seals `open_seg` if `row_count >= seal_rows` (building `cf_columns`, chunked `cf_vector_chunks`, 4-bit `cf_rabitq_codes` relative to `AnnMeta.routing_ref`, and when `bit_sliced_index` is enabled `cf_bsi` planes unless `defer_column_build` is true, then range-deleting sealed `cf_vectors` entries).
-  2. Writes `cf_rows[new_row]`, `cf_id_map[doc_id] = new_row`, `cf_row_doc_ids`, optional `cf_vectors[new_row]`, inline `cf_attr_postings` + `0x06` counts + `0x12` zone widening, FTS blocks, and (on `patch`) carries over per-row detached attribute values from `old_row` to `new_row` (`upsert` does **not** carry over unmentioned detached columns).
+  2. Writes `cf_rows[new_row]`, `cf_id_map[doc_id] = new_row`, `cf_row_doc_ids`, optional `cf_vectors[new_row]`, `cf_attr_postings` + `0x06` counts + `0x12` zone widening, and FTS blocks. On `patch`, untouched attribute values carry over in the merged row; `upsert` does **not** carry over unmentioned attributes.
   3. Routes into the global ANN tree (`ClusteringTree`), inserting `(new_row, quant_code)` (and reusing/evicting any dead slot in the target leaf).
 
-**Cost implication:** Updating a single attribute via `patch` rewrites the row's inline attributes (CoW) and leaves sealed segments untouched except for tombstones. Frequently mutated attributes that shouldn't force CoW row rewrites can be marked `ColumnStorage::Detached` (see [detached-columns.md](detached-columns.md)).
+**Cost implication:** Updating a single attribute via `patch` rewrites the row (CoW) and leaves sealed segments untouched except for tombstones. Frequently mutated attributes that shouldn't force CoW row rewrites can be updated in place with `set_columns` / whole-column ingest merge patches (see [column-ingest.md](column-ingest.md)).
 
 ---
 
@@ -92,7 +92,7 @@ Over time, tombstones accumulate in sealed segments and sparse deletions leave u
 
 1. **Pre-flight & Recovery:** Any leftover `Building` segment from a crashed prior compaction run is deleted via `drop_segments` before starting.
 2. **Step A (Build target segment — invisible):**
-   - Allocates one or more target segments (`SegmentState::Building`), copying all live rows (`cf_rows`, `cf_vector_chunks`, `cf_rabitq_codes`, `cf_columns`), live inline `cf_attr_postings` / `0x12` zones, FTS blocks, and live `cf_detached` / `cf_detached_postings` / `0x14` slices across all active detached generations into dense `0..M` locals.
+   - Allocates one or more target segments (`SegmentState::Building`), copying all live rows (`cf_rows` — iterator folds any merge operands into base values — `cf_vector_chunks`, `cf_rabitq_codes`, `cf_columns`), live `cf_attr_postings` / `0x12` zones, and FTS blocks into dense `0..M` locals.
    - Commits Step A so `Building` rows exist durably while source segments are still live.
 3. **Step B (Atomic cutover):**
    - Atomically switches `target` from `Building -> Sealed`, updates `cf_id_map` for every moved `DocId`, marks source segments as `SegmentState::Forwarding { forward_target, forward_base, forwarded_at_epoch }` (or deletes vectorless segments immediately), and deletes `0x10` tombstones / `0x12` zones on forwarded sources.
@@ -110,12 +110,11 @@ Over time, tombstones accumulate in sealed segments and sparse deletions leave u
   - Resolves every `RowId` in each leaf through forwarding chains: drops dead/retired entries, rewrites forwarded `RowId`s to their current target `(T, new_local)`, re-packs `PackedLeafNode`, merges underflowing leaves, and decrements `AnnMeta.stale_rows`.
   - When `vacuum_cursor` wraps around `next_node_id`, it increments `AnnMeta.vacuum_epoch += 1` (`completed_pass = true`).
 - **Retiring `Forwarding` segments:** Once `AnnMeta.vacuum_epoch > seg_meta.forwarded_at_epoch`, **no** ANN leaf anywhere in the tree can still hold a reference to that `Forwarding` segment. Compaction/vacuum immediately transitions it to `dropped_segments` (`\x01dropped_segments`), issues bounded `delete_range`s, and lets the RocksDB compaction filter finish physical key reclamation.
-- **RocksDB Compaction Filter:** Installed on `cf_rows`, `cf_row_doc_ids`, `cf_vectors`, `cf_vector_chunks`, `cf_rabitq_codes`, `cf_columns`, `cf_bsi`, `cf_detached`, `cf_attr_postings`, `cf_detached_postings`, `cf_fts_skips`, `cf_fts_positions`, `default[0x05]` (and deprecated `cf_fts_postings`). Each filter shares an `Arc<ArcSwap<RoaringBitmap>>` of `dropped_segments` (plus retired detached generations) and drops keys belonging to dead segments/generations during normal RocksDB SST compaction—race-free because segment IDs and generation IDs are never reused.
+- **RocksDB Compaction Filter:** Installed on `cf_rows`, `cf_row_doc_ids`, `cf_vectors`, `cf_vector_chunks`, `cf_rabitq_codes`, `cf_columns`, `cf_bsi`, `cf_attr_postings`, `cf_fts_skips`, `cf_fts_positions`, `default[0x05]` (and deprecated `cf_fts_postings`). Each filter shares an `Arc<ArcSwap<RoaringBitmap>>` of `dropped_segments` and drops keys belonging to dead segments during normal RocksDB SST compaction—race-free because segment IDs are never reused. Merge operands on `cf_rows`/`cf_columns`/`cf_attr_postings` resolve to base values before the filter runs at the bottommost level, and retirement range-deletes reclaim them.
 
 ## 6. Combined Maintenance (`Collection::maintenance`)
 
 `Collection::maintenance(MaintenanceOptions)` runs one bounded housekeeping cycle:
 1. Materializes `cf_columns` for any `Sealed` segment missing `SEG_FLAG_HAS_COLUMNS` (when `defer_column_build` was set) and builds any missing `cf_bsi` planes.
 2. Runs `vacuum_ann` when `stale_rows / (num_vectors + stale_rows) > vacuum_stale_ratio` (default `0.2`).
-3. Runs `compact` (unless a detached column build has `pending_gen != 0`, preventing races) and tightens FTS `TermRecord` upper bounds if segments were forwarded or retired.
-4. Rebuilds detached columns whose `0x14` overwritten sets accumulated significant churn.
+3. Runs `compact` and tightens FTS `TermRecord` upper bounds if segments were forwarded or retired.

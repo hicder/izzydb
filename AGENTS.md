@@ -49,7 +49,7 @@ IzzyDB is an embedded (in-process, no server) hybrid search engine library in Ru
   - `collection/` — public `Collection` API split by concern: `write.rs` (upsert/patch/delete/by-filter), `read.rs` (get, vector `search`), `query.rs` (BM25, hybrid, `order_by`), `facets.rs`, `explain.rs` (`explain`, `run_with_trace`), `maintenance.rs` (compact, vacuum, maintenance), `types.rs` (`Document`, `HybridSearchOptions`, …).
   - `planner/` (`pub(crate)`) — logical → physical plans, cost/estimates, `explain` output, `test_hooks.rs`.
   - `search/` (ANN traversal, filtered search, rerank), `filter_plan/` (filter execution over postings/columns/BSI), `fts_index/`, `rank_eval/`, `order_by.rs`, `facet/` (`strat_*.rs` strategies), `group_by/`.
-  - `segments.rs`, `compaction.rs`, `detached/`, `tree/` (ANN tree + split/rebalance), `lire.rs`, `columns.rs`, `bsi.rs`, `attr_index.rs`.
+  - `segments.rs`, `compaction.rs`, `column_ingest/` (merge-operator whole-column ingest + point writes), `tree/` (ANN tree + split/rebalance), `lire.rs`, `columns.rs`, `bsi.rs`, `attr_index.rs`.
   - `verify/` — exhaustive invariant checker behind `Collection::verify_invariants`.
 - `izzydb-bulk` — offline Parquet importer/appender building external SSTs; `izzydb-import` CLI in `src/bin/`.
 - `izzydb-bench` (`publish = false`) — one benchmark per file in `src/bin/*_bench.rs`, shared helpers in `src/lib.rs`.
@@ -85,7 +85,7 @@ CI does not run `cargo fmt` or Clippy; run Clippy yourself. Always run benches w
 
 - **New public `Collection` method:** implement it in the matching `collection/*.rs` file, put its option/result types in `collection/types.rs` or the feature module, re-export them from `crates/izzydb/src/lib.rs`, and add it to `README.md` Quick Start and the relevant `docs/guide/` page.
 - **New query feature (planned path):** add spec types to `izzydb-core`, execution to an `izzydb` module, and wire it into `planner/` (`query.rs`, `physical.rs`, `explain.rs`) so `Collection::explain` shows it. Follow `group_by/` (#50) or `planner/` (#49) as the template.
-- **New `Filter` variant:** `izzydb-core/src/filter.rs` (enum + `validate` + `matches`), then `planner/logical.rs`, `planner/explain.rs`, `filter_plan/`, `detached/filter_eval.rs`, and codec row matching (`izzydb-codec/src/row/view.rs`). `grep -rn "Filter::ContainsAny" crates` lists the match sites.
+- **New `Filter` variant:** `izzydb-core/src/filter.rs` (enum + `validate` + `matches`), then `planner/logical.rs`, `planner/explain.rs`, `filter_plan/`, and codec row matching (`izzydb-codec/src/row/view.rs`; rows now carry every attribute, so `RowView::matches_filter` covers all predicates). `grep -rn "Filter::ContainsAny" crates` lists the match sites.
 - **New `AttributeType`:** `izzydb-core/src/schema/` (`attr_type.rs`, `entry.rs`, `value.rs`), codec row encode/decode (`row/`), column blocks (`izzydb-storage/src/column/`), facet strategies (`facet/strat_*.rs`), and the Parquet reader (`izzydb-bulk/src/common/parquet_reader/`).
 - **New `RankBy` node:** `izzydb-core/src/rank.rs`, `rank_eval/node.rs`, `planner/rank.rs`, and `fts_index/query.rs` if it touches BM25.
 - **New column family or on-disk format change:** CF constant + open list in `izzydb-storage/src/storage/mod.rs`, tuning in `cf_options.rs`, key builders in `izzydb-codec/src/keys.rs`, writes in `storage/tx/`, a check in `crates/izzydb/src/verify/`, the bulk importer's SST pipeline (`izzydb-bulk/src/pipeline/`), and `docs/architecture/key-encoding.md`.

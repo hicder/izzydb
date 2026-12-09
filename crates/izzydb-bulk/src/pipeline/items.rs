@@ -129,7 +129,6 @@ pub struct SegmentPassOutputs {
     pub zones: Vec<(SegmentId, AttrId, u8, ZoneEntry)>,
     pub doc_len_blocks: Vec<(AttrId, RowBlock, Vec<u8>)>,
     pub attr_count_deltas: Vec<(Vec<u8>, u64)>,
-    pub detached_count_deltas: Vec<(Vec<u8>, u64)>,
     pub fts_attr_stats: BTreeMap<AttrId, AttrFtsStats>,
     pub new_fts_terms: Vec<(Vec<u8>, Vec<u8>)>,
     pub updated_fts_terms: Vec<FtsTermAppendDelta>,
