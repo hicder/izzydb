@@ -20,7 +20,7 @@ In v2, `AttributeIndex` indexed documents by ANN `(cluster_id, local_id)`, causi
 
 - **No cross-index churn on ANN splits/LIRE:** Moving a vector between ANN leaves changes zero attribute index keys.
 - **Value-major postings (`cf_attr_postings`):** Storing `encoded_val` *before* `seg` groups all segments holding a given `(attr_id, type_tag, encoded_val)` together so `OrderBy`, `Terms` facets, and range scans stream values in sorted order without scattering across hundreds of ANN leaves.
-- **Append-only sealed postings + RAM liveness:** Once a segment seals (`Open -> Sealed`), `cf_attr_postings` and `0x12` zone entries are immutable; deletions decrement `default[0x06]` live counts and mark `0x10` tombstones. Compaction reclaims dead postings cleanly via `dropped_segments`.
+- **Write-once sealed postings + RAM liveness:** Once a segment seals (`Open -> Sealed`), base `cf_attr_postings` and `0x12` zone entries are write-once; in-place attribute updates patch them via `SegPostingPatch` merge operands and zone widening (folded on read/compaction), while deletions decrement `default[0x06]` live counts and mark `0x10` tombstones. Compaction reclaims dead postings cleanly via `dropped_segments`.
 
 ---
 
@@ -67,10 +67,10 @@ The colocated scalar block and `cf_node_summaries` are maintained automatically 
 ### 4.1 Column Families & Keys
 
 - **`cf_attr_postings`:** `attr_id (u16 BE) || type_tag (u8) || encoded_val || seg (u32 BE)` $\to$ `SegPosting` (`0x00` Sparse `[u32; len]` LE for `<= 32` locals; `0x01` `RoaringBitmap`). Prefix extractor: 3 B (`attr_id || type_tag`). Uncompressed (`None`). `SegPostingView` adds zero-allocation `contains(local)` (binary search over sparse/array values, direct container bit tests) and ORs raw serialized containers into a flat `SegBitsetAccum` for `In` / range / `Or` unions.
-- **Sealed posting cache:** `Storage::attr_posting_cache` is a bounded 64 MiB FIFO of decoded sealed-segment bitmaps keyed by the full `(attr_key, seg)` posting key. Entries are immutable and dropped only when the segment retires; open-segment postings bypass the cache.
+- **Sealed posting cache:** `Storage::attr_posting_cache` is a bounded 64 MiB FIFO of decoded sealed-segment bitmaps keyed by the full `(attr_key, seg)` posting key. Entries are immutable snapshots, dropped when the segment retires or when an in-place update touches the attribute (post-commit `AttrPostingCache` invalidation); open-segment postings bypass the cache.
 - **`default[0x06]` / `default[0x07]`:** Global live-doc counts (`u64` LE; deleted at `0`) keyed identically to `(attr_id, [gen], type_tag, encoded_val)`. Gives $O(1)$ cardinality estimation for the query planner, `"global"`/`"complement"` facets, and exact `TotalHits` without scanning postings.
 - **`default[0x12]` (`ZoneEntry`):** `0x12 || seg (u32 BE) || attr_id (u16 BE) || type_tag (u8)` $\to$ `(min_bytes, max_bytes)` for ordered scalar attributes. Cached in `Storage::zone_cache` to prune segments with zero posting I/O on range predicates.
-- **In-place patches (`SegPostingPatch` merge operands):** `set_columns` / whole-column publish remove the row's `LocalId` from its old-value posting and insert it into the new-value posting in the same atomic batch, so value-major scans stay 100% exact with no correction sets. See [column-ingest.md](column-ingest.md).
+- **In-place patches (`SegPostingPatch` merge operands):** `set_columns`, whole-column publish, and in-place document attribute updates (`patch` / `patch_batch` / `update_by_filter` / same-vector `upsert` when no FTS attribute actually changes) remove the row's `LocalId` from its old-value posting and insert it into the new-value posting in the same atomic batch, so value-major scans stay 100% exact with no correction sets. See [column-ingest.md](column-ingest.md).
 
 ### 4.2 Order-Preserving Inverted Key Encoding
 

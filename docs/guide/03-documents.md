@@ -33,7 +33,7 @@ col.upsert(42, Some(&embedding), attrs)?;
 // col.upsert(42, None, attrs)?;
 ```
 
-Documents append into the active segment (`RowId = (SegmentId, LocalId)`). If `42` already exists, its previous row is **tombstoned** and a new copy-on-write (CoW) row is appended: any attribute you omit from `attrs` becomes missing (`Null`). Re-upserting an identical vector still updates the document by appending a new row and marking the old slot stale until `vacuum_ann` / `compact`.
+Documents append into the active segment (`RowId = (SegmentId, LocalId)`). If `42` already exists and only non-FTS attributes change with an identical (bitwise-equal) vector, the existing row is **patched in place** via RocksDB merge operators — same `RowId`, no tombstone, no ANN stale entries, no vector rewrite — and any attribute you omit from `attrs` becomes missing (`Null`). If the vector changes (including `None` ↔ `Some`) or an FTS-indexed attribute's value actually changes, the previous row is **tombstoned** and a new copy-on-write (CoW) row is appended instead.
 
 Errors: `DimensionMismatch`, `NonFiniteVector`, `InvalidAttribute`.
 
@@ -67,7 +67,7 @@ col.patch(42, DocumentPatch::new().with_embedding(new_embedding))?;
 ```
 
 - Returns `TreeError::DocumentNotFound(id)` if the document does not exist (unlike `upsert`, `patch` never creates).
-- **Copy-on-write note:** Because sealed and open rows are append-only, `patch` tombstones the old `RowId` and appends a new CoW row carrying forward omitted fields. For attributes you mutate frequently (counters, popularity, moderation flags) without touching vectors or text, update them in place with [`set_columns`](12-column-ingest.md#point-updates-with-set_columns) — see [Column Ingest](12-column-ingest.md).
+- **In-place vs copy-on-write:** When the embedding is omitted or bitwise-equal to the existing vector and no FTS-indexed attribute actually changes value, `patch` (including `patch_batch` and `update_by_filter`) updates the existing row **in place** via merge operators — preserving `RowId`, with no tombstone or ANN churn — carrying forward omitted fields. When the vector changes or an FTS attribute actually changes, `patch` falls back to copy-on-write: it tombstones the old `RowId` and appends a new row carrying forward omitted fields. Idempotent patches (no attribute or vector actually changes) are zero-write no-ops. [`set_columns`](12-column-ingest.md#point-updates-with-set_columns) remains the explicit in-place API that rejects FTS attributes — see [Column Ingest](12-column-ingest.md).
 
 ### `patch_batch`
 

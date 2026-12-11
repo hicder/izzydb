@@ -98,6 +98,22 @@ impl<'a> TxContext<'a> {
         }
     }
 
+    /// Resolve the effective BSI plane bytes for `(seg, attr_id, chunk, plane)`
+    /// inside this transaction, overlaying staged `dirty_bsi` puts/deletes on
+    /// the committed value.
+    pub fn get_bsi_plane_bytes(
+        &self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+        plane: u8,
+    ) -> Result<Option<Vec<u8>>> {
+        if let Some(staged) = self.dirty_bsi.get(&(attr_id, seg, chunk, plane)) {
+            return Ok(staged.clone());
+        }
+        self.storage.get_bsi_plane(seg, attr_id, chunk, plane)
+    }
+
     /// Delete one BSI plane inside this transaction.
     pub fn delete_bsi_plane_bytes(
         &mut self,

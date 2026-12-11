@@ -8,10 +8,11 @@ use std::collections::HashMap;
 
 use izzydb::facet::{FacetRange, FacetSpec};
 use izzydb::{
-    AttributeType, AttributeValue, Attributes, Collection, CollectionConfig, DecayMode,
-    ColumnDuplicatePolicy, ColumnWriteMode, DistanceMetric, Document, DocumentPatch, Filter,
-    FullTextSearchConfig, MaintenanceOptions, NullsOrder, OrderBySpec, RankBy, ScalarValue,
-    SearchOptions, SortDirection, TreeConfig, TreeError,
+    AggregateSpec, AggregateValue, AttributeType, AttributeValue, Attributes, Collection,
+    CollectionConfig, DecayMode, ColumnDuplicatePolicy, ColumnWriteMode, DistanceMetric,
+    Document, DocumentPatch, Filter, FullTextSearchConfig, GroupAggregateSpec,
+    MaintenanceOptions, NullsOrder, OrderBySpec, RankBy, ScalarValue, SearchOptions,
+    SortDirection, TreeConfig, TreeError,
 };
 use tempfile::TempDir;
 
@@ -211,7 +212,7 @@ fn column_ingest_concurrent_mutations_between_build_and_publish() {
     // Mutate concurrently before publish:
     // - Delete docs 2, 3, 15 (< watermark)
     col.delete_batch(&[2, 3, 15]).unwrap();
-    // - Inline-update docs 5 and 20 (moves their RowIds >= watermark!)
+    // - Inline-update docs 5 (in place, RowId unchanged) and 20 (vector-changing upsert, CoW moves RowId >= watermark)
     col.patch(
         5,
         DocumentPatch::new().with_attribute("cat", AttributeValue::String("moved".into())),
@@ -232,7 +233,7 @@ fn column_ingest_concurrent_mutations_between_build_and_publish() {
 
     let pub_stats = col.publish_columns(job).unwrap();
     assert_eq!(pub_stats.post_snapshot_deletes, 3); // docs 2, 3, 15 deleted before publish (CoW-moved docs owned DocIds still resolve)
-    assert_eq!(pub_stats.catchup_rows, 7); // CoW docs 5, 20 + inserted 26..=30
+    assert_eq!(pub_stats.catchup_rows, 6); // CoW doc 20 + inserted 26..=30 (doc 5 patched in place)
 
     // Every live doc in 1..=30 (except deleted 2,3,15) must have pop = id * 10.0; doc 99 must have Null.
     let mut expected_present = Vec::new();
@@ -266,7 +267,7 @@ fn column_ingest_concurrent_mutations_between_build_and_publish() {
         .from_pairs([(10u64, AttributeValue::Float(999.0))])
         .build()
         .unwrap();
-    // Doc 6 is moved to >= watermark before publish while NOT in merge_job's input -> must keep 60.0!
+    // Doc 6 is patched in place before publish while NOT in merge_job's input -> must keep 60.0!
     col.patch(
         6,
         DocumentPatch::new().with_attribute("cat", AttributeValue::String("moved2".into())),
@@ -367,16 +368,16 @@ fn column_ingest_point_writes_preserve_rowid_and_cow_carryover() {
     .unwrap();
     assert_eq!(col.storage().get_id_map(1).unwrap(), Some(row1_before));
 
-    // A regular patch is copy-on-write but carries every untouched attribute over.
+    // An attribute-only patch now updates in place and carries every untouched attribute over.
     col.patch(
         1,
         DocumentPatch::new().with_attribute("pop", AttributeValue::Float(30.0)),
     )
     .unwrap();
-    assert_ne!(
+    assert_eq!(
         col.storage().get_id_map(1).unwrap(),
         Some(row1_before),
-        "patch CoWs to a new RowId"
+        "attribute-only patch stays in place via merge operator"
     );
     let row1_after_patch = col.storage().get_id_map(1).unwrap().unwrap();
     assert_eq!(
@@ -389,7 +390,8 @@ fn column_ingest_point_writes_preserve_rowid_and_cow_carryover() {
         "untouched attribute must carry over on CoW patch"
     );
 
-    // Full upsert replacement: omitted attributes are cleared.
+    // Full upsert replacement with the same vector: omitted attributes are
+    // cleared in place (same RowId, no CoW).
     col.upsert(1, Some(&vec4(1.0, 1.0)), {
         let mut a = Attributes::new();
         a.insert("cat".into(), AttributeValue::String("books".into()));
@@ -398,10 +400,10 @@ fn column_ingest_point_writes_preserve_rowid_and_cow_carryover() {
         a
     })
     .unwrap();
-    assert_ne!(
+    assert_eq!(
         col.storage().get_id_map(1).unwrap(),
         Some(row1_after_patch),
-        "full replacement CoWs to a new RowId"
+        "same-vector upsert stays in place and clears omitted attrs"
     );
     let doc1 = col.get(1).unwrap().unwrap();
     assert_eq!(doc1.attributes.get("pop"), Some(&AttributeValue::Float(40.0)));
@@ -410,7 +412,7 @@ fn column_ingest_point_writes_preserve_rowid_and_cow_carryover() {
         "omitted attribute must be cleared on upsert"
     );
 
-    // Re-set rank_i & raw_score, then perform an inline patch -> RowId moves and values carry over!
+    // Re-set rank_i & raw_score, then perform an inline patch -> RowId stays and values carry over!
     col.set_columns_batch(&[(1, {
         let mut a = Attributes::new();
         a.insert("rank_i".into(), AttributeValue::Int(42));
@@ -428,7 +430,10 @@ fn column_ingest_point_writes_preserve_rowid_and_cow_carryover() {
     .unwrap();
 
     let row1_after = col.storage().get_id_map(1).unwrap().unwrap();
-    assert_ne!(row1_after, row1_before, "inline change must CoW RowId");
+    assert_eq!(
+        row1_after, row1_before,
+        "attribute-only patch must stay in place"
+    );
 
     let doc1_after = col.get(1).unwrap().unwrap();
     assert_eq!(
@@ -458,6 +463,116 @@ fn column_ingest_point_writes_preserve_rowid_and_cow_carryover() {
             .unwrap(),
         vec![1]
     );
+
+    // Vector-changing patch falls back to CoW and carries untouched attrs.
+    let row_before_vec_patch = col.storage().get_id_map(1).unwrap().unwrap();
+    col.patch(
+        1,
+        DocumentPatch::new()
+            .with_embedding(vec4(9.0, 9.0))
+            .with_attribute("pop", AttributeValue::Float(56.0)),
+    )
+    .unwrap();
+    let row_after_vec_patch = col.storage().get_id_map(1).unwrap().unwrap();
+    assert_ne!(row_after_vec_patch, row_before_vec_patch);
+    assert_eq!(
+        col.get(1).unwrap().unwrap().attributes.get("rank_i"),
+        Some(&AttributeValue::Int(42))
+    );
+
+    // Passing the same FTS value stays in place.
+    col.patch(
+        1,
+        DocumentPatch::new()
+            .with_attribute("title", AttributeValue::String("rust".into()))
+            .with_attribute("pop", AttributeValue::Float(57.0)),
+    )
+    .unwrap();
+    assert_eq!(
+        col.storage().get_id_map(1).unwrap(),
+        Some(row_after_vec_patch),
+        "unchanged FTS value must not force CoW"
+    );
+
+    // Changing an FTS attribute falls back to CoW and updates BM25.
+    col.patch(
+        1,
+        DocumentPatch::new().with_attribute("title", AttributeValue::String("golang".into())),
+    )
+    .unwrap();
+    let row_after_fts_patch = col.storage().get_id_map(1).unwrap().unwrap();
+    assert_ne!(row_after_fts_patch, row_after_vec_patch);
+    assert_eq!(
+        col.get(1).unwrap().unwrap().attributes.get("pop"),
+        Some(&AttributeValue::Float(57.0))
+    );
+    let bm25_golang = col
+        .query(
+            &RankBy::Bm25 {
+                attr: "title".into(),
+                query: "golang".into(),
+                params: None,
+            },
+            None,
+            5,
+        )
+        .unwrap();
+    assert_eq!(bm25_golang.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
+    let bm25_rust = col
+        .query(
+            &RankBy::Bm25 {
+                attr: "title".into(),
+                query: "rust".into(),
+                params: None,
+            },
+            None,
+            5,
+        )
+        .unwrap();
+    assert!(bm25_rust.iter().all(|h| h.id != 1));
+
+    // Same-vector upsert (same FTS) stays in place and clears omitted attrs.
+    col.upsert(1, Some(&vec4(9.0, 9.0)), {
+        let mut a = Attributes::new();
+        a.insert("cat".into(), AttributeValue::String("tech".into()));
+        a.insert("title".into(), AttributeValue::String("golang".into()));
+        a.insert("pop".into(), AttributeValue::Float(60.0));
+        a
+    })
+    .unwrap();
+    assert_eq!(
+        col.storage().get_id_map(1).unwrap(),
+        Some(row_after_fts_patch),
+        "same-vector/same-FTS upsert must stay in place"
+    );
+    assert!(!col.get(1).unwrap().unwrap().attributes.contains_key("rank_i"));
+
+    // Vector-changing upsert CoWs.
+    col.upsert(1, Some(&vec4(7.0, 7.0)), {
+        let mut a = Attributes::new();
+        a.insert("cat".into(), AttributeValue::String("tech".into()));
+        a.insert("title".into(), AttributeValue::String("golang".into()));
+        a.insert("pop".into(), AttributeValue::Float(61.0));
+        a
+    })
+    .unwrap();
+    let row_after_vec_upsert = col.storage().get_id_map(1).unwrap().unwrap();
+    assert_ne!(row_after_vec_upsert, row_after_fts_patch);
+
+    // FTS-changing upsert (same vector) CoWs.
+    col.upsert(1, Some(&vec4(7.0, 7.0)), {
+        let mut a = Attributes::new();
+        a.insert("cat".into(), AttributeValue::String("tech".into()));
+        a.insert("title".into(), AttributeValue::String("python".into()));
+        a.insert("pop".into(), AttributeValue::Float(62.0));
+        a
+    })
+    .unwrap();
+    assert_ne!(
+        col.storage().get_id_map(1).unwrap(),
+        Some(row_after_vec_upsert)
+    );
+    col.verify_invariants().unwrap();
 }
 
 #[test]
@@ -1018,4 +1133,354 @@ fn column_ingest_job_rejects_publish_into_different_collection() {
     // The rejected publish must not have modified the target collection.
     assert!(!col_b.get(1).unwrap().unwrap().attributes.contains_key("pop"));
     col_b.verify_invariants().unwrap();
+}
+
+#[test]
+fn document_attribute_inplace_updates_preserve_rowid_and_queries() {
+    let dir = TempDir::new().unwrap();
+    let cfg = test_config(8).with_bit_sliced_index(true);
+    let mut col = Collection::open(dir.path(), cfg.clone()).unwrap();
+
+    // 20 docs across sealed (8+8) and open (4) segments.
+    let docs: Vec<Document> = (1..=20u64)
+        .map(|i| {
+            let mut d = make_inline_doc(
+                i,
+                if i % 2 == 0 { "even" } else { "odd" },
+                if i == 3 { "zebras" } else { "plain" },
+                i as f32,
+            );
+            d.attributes
+                .insert("pop".into(), AttributeValue::Float(i as f64));
+            d.attributes
+                .insert("rank_i".into(), AttributeValue::Int(i as i64));
+            d
+        })
+        .collect();
+    col.upsert_batch(&docs).unwrap();
+    let rows_before: HashMap<u64, izzydb::RowId> = (1..=20u64)
+        .map(|i| (i, col.storage().get_id_map(i).unwrap().unwrap()))
+        .collect();
+    let stale_before = col
+        .verify_ann_invariants()
+        .unwrap()
+        .unwrap()
+        .stale_rows;
+
+    // patch (sealed doc 1), patch_batch (sealed doc 2 + open doc 19),
+    // update_by_filter (cat == odd), same-vector upsert (sealed doc 4),
+    // upsert_batch (open doc 20 + sealed doc 5, same vectors).
+    col.patch(
+        1,
+        DocumentPatch::new().with_attribute("pop", AttributeValue::Float(100.0)),
+    )
+    .unwrap();
+    col.patch_batch(&[
+        (
+            2,
+            DocumentPatch::new().with_attribute("cat", AttributeValue::String("patched".into())),
+        ),
+        (
+            19,
+            DocumentPatch::new().with_attribute("pop", AttributeValue::Float(119.0)),
+        ),
+    ])
+    .unwrap();
+    let n = col
+        .update_by_filter(
+            &Filter::Eq("cat".into(), ScalarValue::String("odd".into())),
+            &DocumentPatch::new().with_attribute("rank_i", AttributeValue::Int(500)),
+        )
+        .unwrap();
+    assert_eq!(n, 10);
+    // Doc 4: same embedding as inserted (vec4(4, 4 % 7)), same FTS title.
+    col.upsert(4, Some(&vec4(4.0, 4.0)), {
+        let mut a = Attributes::new();
+        a.insert("cat".into(), AttributeValue::String("even".into()));
+        a.insert("title".into(), AttributeValue::String("plain".into()));
+        a.insert("pop".into(), AttributeValue::Float(104.0));
+        a.insert("rank_i".into(), AttributeValue::Int(44));
+        a
+    })
+    .unwrap();
+    col.upsert_batch(&[
+        {
+            let mut a = Attributes::new();
+            a.insert("cat".into(), AttributeValue::String("even".into()));
+            a.insert("title".into(), AttributeValue::String("plain".into()));
+            a.insert("pop".into(), AttributeValue::Float(120.0));
+            a.insert("rank_i".into(), AttributeValue::Int(20));
+            Document {
+                id: 20,
+                embedding: Some(vec4(20.0, 6.0)),
+                attributes: a,
+            }
+        },
+        {
+            let mut a = Attributes::new();
+            a.insert("cat".into(), AttributeValue::String("odd".into()));
+            a.insert("title".into(), AttributeValue::String("plain".into()));
+            a.insert("pop".into(), AttributeValue::Float(105.0));
+            a.insert("rank_i".into(), AttributeValue::Int(55));
+            Document {
+                id: 5,
+                embedding: Some(vec4(5.0, 5.0)),
+                attributes: a,
+            }
+        },
+    ])
+    .unwrap();
+
+    for id in [1u64, 2, 4, 5, 19, 20] {
+        assert_eq!(
+            col.storage().get_id_map(id).unwrap(),
+            Some(rows_before[&id]),
+            "doc {id} must stay in place"
+        );
+    }
+    // Untouched docs also unchanged; odd docs got rank_i=500 via update_by_filter in place.
+    assert_eq!(
+        col.storage().get_id_map(3).unwrap(),
+        Some(rows_before[&3])
+    );
+    assert_eq!(
+        col.get(3).unwrap().unwrap().attributes.get("rank_i"),
+        Some(&AttributeValue::Int(500))
+    );
+    assert_eq!(
+        col.verify_ann_invariants().unwrap().unwrap().stale_rows,
+        stale_before
+    );
+
+    let check_queries = |c: &Collection| {
+        assert_eq!(
+            c.resolve_filter_doc_ids(&Filter::Eq(
+                "pop".into(),
+                ScalarValue::Float(100.0)
+            ))
+            .unwrap(),
+            vec![1]
+        );
+        assert_eq!(
+            c.resolve_filter_doc_ids(&Filter::Gt("pop".into(), ScalarValue::Float(118.0)))
+                .unwrap(),
+            vec![19, 20]
+        );
+        // BSI / range on rank_i (sealed segments): odd docs are 500, except
+        // doc 5 which was same-vector upserted afterwards with rank_i=55.
+        let expect_500: Vec<u64> = (1..=20u64)
+            .filter(|i| i % 2 == 1 && *i != 5)
+            .collect();
+        assert_eq!(
+            c.resolve_filter_doc_ids(&Filter::Eq("rank_i".into(), ScalarValue::Int(500)))
+                .unwrap(),
+            expect_500
+        );
+        let top = c.order_by(&[OrderBySpec::desc("pop")], None, 2).unwrap();
+        assert_eq!(top.iter().map(|r| r.id).collect::<Vec<_>>(), vec![20, 19]);
+        let facet = c
+            .facet(
+                None,
+                &[FacetSpec::terms("cat").with_limit(10)],
+            )
+            .unwrap();
+        let patched_count = facet
+            .terms("cat")
+            .unwrap()
+            .buckets
+            .iter()
+            .find(|b| b.value == ScalarValue::String("patched".into()))
+            .map(|b| b.count)
+            .unwrap_or(0);
+        assert_eq!(patched_count, 1);
+        let grouped = c
+            .group_by(
+                None,
+                &GroupAggregateSpec::new(
+                    vec!["cat".into()],
+                    vec![AggregateSpec::count()],
+                ),
+            )
+            .unwrap();
+        let patched_group = grouped
+            .groups
+            .iter()
+            .find(|g| g.key == vec![ScalarValue::String("patched".into())])
+            .expect("patched group");
+        assert_eq!(
+            patched_group.aggregates.get("count"),
+            Some(&AggregateValue::Count(1))
+        );
+        // Vector search still finds doc 1 by its unchanged embedding.
+        let hits = c.search(&vec4(1.0, 1.0), SearchOptions::new(3, 8), None).unwrap();
+        assert_eq!(hits[0].id, 1);
+        // BM25 still matches the untouched FTS attribute on doc 3.
+        let bm25 = c
+            .query(
+                &RankBy::Bm25 {
+                    attr: "title".into(),
+                    query: "zebras".into(),
+                    params: None,
+                },
+                None,
+                5,
+            )
+            .unwrap();
+        assert_eq!(bm25.iter().map(|h| h.id).collect::<Vec<_>>(), vec![3]);
+    };
+    check_queries(&col);
+    col.verify_invariants().unwrap();
+
+    // Merge operands fold under RocksDB compaction; queries + RowIds unchanged.
+    col.storage().compact_range_all().unwrap();
+    check_queries(&col);
+    for id in [1u64, 2, 4, 5, 19, 20] {
+        assert_eq!(col.storage().get_id_map(id).unwrap(), Some(rows_before[&id]));
+    }
+    col.verify_invariants().unwrap();
+    drop(col);
+
+    // Reopen preserves in-place values.
+    let col = Collection::open(dir.path(), cfg).unwrap();
+    check_queries(&col);
+    assert_eq!(
+        col.get(1).unwrap().unwrap().attributes.get("pop"),
+        Some(&AttributeValue::Float(100.0))
+    );
+    col.verify_invariants().unwrap();
+}
+
+#[test]
+fn document_attribute_mixed_batches_and_seal_then_inplace() {
+    // Same DocId twice in one batch: in-place -> in-place.
+    let dir = TempDir::new().unwrap();
+    let mut col = Collection::open(dir.path(), test_config(8)).unwrap();
+    let mut d1 = make_inline_doc(1, "books", "rust", 1.0);
+    d1.attributes.insert("pop".into(), AttributeValue::Float(10.0));
+    col.upsert_batch(&[d1]).unwrap();
+    let row0 = col.storage().get_id_map(1).unwrap().unwrap();
+
+    col.patch_batch(&[
+        (
+            1,
+            DocumentPatch::new().with_attribute("pop", AttributeValue::Float(111.0)),
+        ),
+        (
+            1,
+            DocumentPatch::new().with_attribute("pop", AttributeValue::Float(122.0)),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(col.storage().get_id_map(1).unwrap(), Some(row0));
+    assert_eq!(
+        col.get(1).unwrap().unwrap().attributes.get("pop"),
+        Some(&AttributeValue::Float(122.0))
+    );
+
+    // In-place -> CoW (second patch changes the vector).
+    col.patch_batch(&[
+        (
+            1,
+            DocumentPatch::new().with_attribute("pop", AttributeValue::Float(133.0)),
+        ),
+        (
+            1,
+            DocumentPatch::new()
+                .with_embedding(vec4(9.0, 9.0))
+                .with_attribute("pop", AttributeValue::Float(144.0)),
+        ),
+    ])
+    .unwrap();
+    let row_cow = col.storage().get_id_map(1).unwrap().unwrap();
+    assert_ne!(row_cow, row0);
+    assert_eq!(
+        col.get(1).unwrap().unwrap().attributes.get("pop"),
+        Some(&AttributeValue::Float(144.0))
+    );
+    assert_eq!(
+        col.get(1).unwrap().unwrap().attributes.get("cat"),
+        Some(&AttributeValue::String("books".into()))
+    );
+
+    // CoW -> in-place (first patch changes the vector, second is attribute-only).
+    col.patch_batch(&[
+        (
+            1,
+            DocumentPatch::new()
+                .with_embedding(vec4(8.0, 8.0))
+                .with_attribute("pop", AttributeValue::Float(155.0)),
+        ),
+        (
+            1,
+            DocumentPatch::new().with_attribute("pop", AttributeValue::Float(166.0)),
+        ),
+    ])
+    .unwrap();
+    let row_cow2 = col.storage().get_id_map(1).unwrap().unwrap();
+    assert_ne!(row_cow2, row_cow);
+    assert_eq!(
+        col.get(1).unwrap().unwrap().attributes.get("pop"),
+        Some(&AttributeValue::Float(166.0))
+    );
+    col.verify_invariants().unwrap();
+    drop(col);
+
+    // Seal-then-in-place within one transaction (BSI enabled): the batch
+    // seals seg 0 (docs 3,4 fill it), then same-vector-upserts doc 1 in place.
+    let dir2 = TempDir::new().unwrap();
+    let cfg2 = test_config(4).with_bit_sliced_index(true);
+    let mut col = Collection::open(dir2.path(), cfg2).unwrap();
+    let mut d1 = make_inline_doc(1, "books", "rust", 1.0);
+    d1.attributes.insert("pop".into(), AttributeValue::Float(10.0));
+    d1.attributes.insert("rank_i".into(), AttributeValue::Int(1));
+    col.upsert_batch(&[d1, make_inline_doc(2, "music", "jazz", 2.0)])
+        .unwrap();
+    let row1 = col.storage().get_id_map(1).unwrap().unwrap();
+
+    let upsert_doc = |id: u64, cat: &str, title: &str, x: f32, pop: f64| {
+        let mut a = Attributes::new();
+        a.insert("cat".into(), AttributeValue::String(cat.into()));
+        a.insert("title".into(), AttributeValue::String(title.into()));
+        a.insert("pop".into(), AttributeValue::Float(pop));
+        if id == 1 {
+            a.insert("rank_i".into(), AttributeValue::Int(1));
+        }
+        Document {
+            id,
+            embedding: Some(vec4(x, (id % 7) as f32)),
+            attributes: a,
+        }
+    };
+    col.upsert_batch(&[
+        upsert_doc(3, "a", "t3", 3.0, 3.0),
+        upsert_doc(4, "a", "t4", 4.0, 4.0), // fills seg 0 to seal_rows=4 -> seals
+        // Same vector/title for doc 1, pop changed: in-place on just-sealed seg.
+        upsert_doc(1, "books", "rust", 1.0, 999.0),
+        upsert_doc(5, "a", "t5", 5.0, 5.0),
+    ])
+    .unwrap();
+
+    assert_eq!(col.storage().get_id_map(1).unwrap(), Some(row1));
+    assert_eq!(
+        col.get(1).unwrap().unwrap().attributes.get("pop"),
+        Some(&AttributeValue::Float(999.0))
+    );
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Gt("pop".into(), ScalarValue::Float(900.0)))
+            .unwrap(),
+        vec![1]
+    );
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Eq("pop".into(), ScalarValue::Float(10.0)))
+            .unwrap(),
+        Vec::<u64>::new()
+    );
+    col.verify_invariants().unwrap();
+    col.storage().compact_range_all().unwrap();
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Gt("pop".into(), ScalarValue::Float(900.0)))
+            .unwrap(),
+        vec![1]
+    );
+    col.verify_invariants().unwrap();
 }

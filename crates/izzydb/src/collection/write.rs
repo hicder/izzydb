@@ -13,6 +13,10 @@ use izzydb_storage::node::{AnnMeta, PackedInternalNode};
 use izzydb_storage::TxContext;
 
 use crate::attr_index::AttributeIndex;
+use crate::column_ingest::{
+    CellChangeCtx, apply_cell_changes_in_tx, attr_values_exact_eq, invalidate_touched_postings,
+    mark_affected_leaves_dirty, rebuild_affected_bsi,
+};
 use crate::filter_plan::{FilterPlanTrace, materialize};
 use crate::planner::{CostParams, ExecStats, FilterQuery};
 use crate::fts_index::FtsIndex;
@@ -31,7 +35,6 @@ impl Collection {
     ) -> Result<()> {
         self.schema.validate_attributes(&attributes)?;
         let prepared_vec = self.prepare_optional_vector(embedding)?;
-        let new_row_bytes = encode_row(&self.schema, &attributes, prepared_vec.is_some())?;
 
         let hooks = collect_hooks(self.ann.as_ref(), &self.attr_index, &self.fts_index);
         let mut tx = TxContext::new(
@@ -41,19 +44,30 @@ impl Collection {
             self.manifest.clone(),
             self.ann_meta.clone(),
         );
+        let mut cell_ctx = CellChangeCtx::default();
         let changed = upsert_one_in_tx(
             &self.segments,
             &self.schema,
             &mut tx,
             id,
             prepared_vec.as_deref(),
-            new_row_bytes,
+            &attributes,
             &hooks,
+            &mut cell_ctx,
         )?;
         if changed {
+            flush_cell_changes_in_tx(
+                &mut tx,
+                &self.schema,
+                &self.storage,
+                self.ann.is_some(),
+                self.config.bit_sliced_index,
+                &cell_ctx,
+            )?;
             let (manifest, ann_meta) = tx.commit()?;
             self.manifest = manifest;
             self.ann_meta = ann_meta;
+            invalidate_touched_postings(&self.storage, &cell_ctx);
         }
         Ok(())
     }
@@ -68,8 +82,7 @@ impl Collection {
         for doc in docs {
             self.schema.validate_attributes(&doc.attributes)?;
             let pvec = self.prepare_optional_vector(doc.embedding.as_deref())?;
-            let row_bytes = encode_row(&self.schema, &doc.attributes, pvec.is_some())?;
-            prepared.push((doc.id, pvec, row_bytes));
+            prepared.push((doc.id, pvec, doc.attributes.clone()));
         }
 
         let hooks = collect_hooks(self.ann.as_ref(), &self.attr_index, &self.fts_index);
@@ -80,24 +93,35 @@ impl Collection {
             self.manifest.clone(),
             self.ann_meta.clone(),
         );
+        let mut cell_ctx = CellChangeCtx::default();
         let mut any_changed = false;
-        for (id, pvec, row_bytes) in prepared {
+        for (id, pvec, attributes) in &prepared {
             if upsert_one_in_tx(
                 &self.segments,
                 &self.schema,
                 &mut tx,
-                id,
+                *id,
                 pvec.as_deref(),
-                row_bytes,
+                attributes,
                 &hooks,
+                &mut cell_ctx,
             )? {
                 any_changed = true;
             }
         }
         if any_changed {
+            flush_cell_changes_in_tx(
+                &mut tx,
+                &self.schema,
+                &self.storage,
+                self.ann.is_some(),
+                self.config.bit_sliced_index,
+                &cell_ctx,
+            )?;
             let (manifest, ann_meta) = tx.commit()?;
             self.manifest = manifest;
             self.ann_meta = ann_meta;
+            invalidate_touched_postings(&self.storage, &cell_ctx);
         }
         Ok(())
     }
@@ -115,6 +139,7 @@ impl Collection {
             self.manifest.clone(),
             self.ann_meta.clone(),
         );
+        let mut cell_ctx = CellChangeCtx::default();
         let changed = apply_patch_in_tx(
             &self.segments,
             &self.schema,
@@ -123,11 +148,21 @@ impl Collection {
             prepared_vec.as_deref(),
             &patch.attributes,
             &hooks,
+            &mut cell_ctx,
         )?;
         if changed {
+            flush_cell_changes_in_tx(
+                &mut tx,
+                &self.schema,
+                &self.storage,
+                self.ann.is_some(),
+                self.config.bit_sliced_index,
+                &cell_ctx,
+            )?;
             let (manifest, ann_meta) = tx.commit()?;
             self.manifest = manifest;
             self.ann_meta = ann_meta;
+            invalidate_touched_postings(&self.storage, &cell_ctx);
         }
         Ok(())
     }
@@ -160,6 +195,7 @@ impl Collection {
             self.manifest.clone(),
             self.ann_meta.clone(),
         );
+        let mut cell_ctx = CellChangeCtx::default();
         let mut any_changed = false;
         for (&(id, ref patch), pv) in patches.iter().zip(prepared_vecs.iter())
         {
@@ -171,14 +207,24 @@ impl Collection {
                 pv.as_deref(),
                 &patch.attributes,
                 &hooks,
+                &mut cell_ctx,
             )? {
                 any_changed = true;
             }
         }
         if any_changed {
+            flush_cell_changes_in_tx(
+                &mut tx,
+                &self.schema,
+                &self.storage,
+                self.ann.is_some(),
+                self.config.bit_sliced_index,
+                &cell_ctx,
+            )?;
             let (manifest, ann_meta) = tx.commit()?;
             self.manifest = manifest;
             self.ann_meta = ann_meta;
+            invalidate_touched_postings(&self.storage, &cell_ctx);
         }
         Ok(())
     }
@@ -303,6 +349,7 @@ impl Collection {
                 self.manifest.clone(),
                 self.ann_meta.clone(),
             );
+            let mut cell_ctx = CellChangeCtx::default();
             let mut any_changed = false;
             for &id in chunk {
                 if apply_patch_in_tx(
@@ -313,14 +360,24 @@ impl Collection {
                     prepared_vec.as_deref(),
                     &patch.attributes,
                     &hooks,
+                    &mut cell_ctx,
                 )? {
                     any_changed = true;
                 }
             }
             if any_changed {
+                flush_cell_changes_in_tx(
+                    &mut tx,
+                    &self.schema,
+                    &self.storage,
+                    self.ann.is_some(),
+                    self.config.bit_sliced_index,
+                    &cell_ctx,
+                )?;
                 let (manifest, ann_meta) = tx.commit()?;
                 self.manifest = manifest;
                 self.ann_meta = ann_meta;
+                invalidate_touched_postings(&self.storage, &cell_ctx);
             }
         }
         Ok(matched)
@@ -424,6 +481,21 @@ pub(super) fn collect_hooks<'a>(
     hooks
 }
 
+fn flush_cell_changes_in_tx(
+    tx: &mut TxContext<'_>,
+    schema: &CollectionSchema,
+    storage: &izzydb_storage::Storage,
+    has_ann: bool,
+    bit_sliced_enabled: bool,
+    cell_ctx: &CellChangeCtx,
+) -> Result<()> {
+    rebuild_affected_bsi(tx, schema, &cell_ctx.bsi_chunks, false, bit_sliced_enabled)?;
+    if has_ann {
+        mark_affected_leaves_dirty(tx, storage, &cell_ctx.leaf_rows)?;
+    }
+    Ok(())
+}
+
 fn vectors_bitwise_equal(
     tx: &TxContext<'_>,
     old_row: RowId,
@@ -455,8 +527,9 @@ fn upsert_one_in_tx(
     tx: &mut TxContext<'_>,
     id: DocId,
     prepared_vec: Option<&[f32]>,
-    new_row_bytes: Vec<u8>,
+    attributes: &Attributes,
     hooks: &[&dyn RowIndexHook],
+    cell_ctx: &mut CellChangeCtx,
 ) -> Result<bool> {
     let prev_row = tx.get_id_map(id)?;
     if let Some(old_row) = prev_row {
@@ -464,10 +537,63 @@ fn upsert_one_in_tx(
             TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_rows"))
         })?;
         let old_view = RowView::parse(&old_bytes)?;
-        if old_bytes == new_row_bytes
-            && vectors_bitwise_equal(tx, old_row, old_view.has_vector(), prepared_vec)?
-        {
-            return Ok(false);
+        let vec_equal = vectors_bitwise_equal(tx, old_row, old_view.has_vector(), prepared_vec)?;
+        if vec_equal {
+            // Diff old entries against the new attributes (omitted / Null => Null).
+            let old_entries = decode_row_entries(&old_bytes)?;
+            let mut new_by_id: std::collections::BTreeMap<
+                izzydb_core::config::AttrId,
+                AttributeValue,
+            > = std::collections::BTreeMap::new();
+            for (name, val) in attributes {
+                if let Some(entry) = schema.get_by_name(name)
+                    && !matches!(val, AttributeValue::Null)
+                {
+                    new_by_id.insert(entry.id, val.clone());
+                }
+            }
+            let mut old_by_id: std::collections::BTreeMap<
+                izzydb_core::config::AttrId,
+                AttributeValue,
+            > = std::collections::BTreeMap::new();
+            for (attr_id, val) in old_entries {
+                old_by_id.insert(attr_id, val);
+            }
+            let mut attr_ids: std::collections::BTreeSet<izzydb_core::config::AttrId> =
+                std::collections::BTreeSet::new();
+            attr_ids.extend(old_by_id.keys().copied());
+            attr_ids.extend(new_by_id.keys().copied());
+            let mut changes: Vec<(izzydb_core::config::AttrId, AttributeValue)> = Vec::new();
+            let mut fts_changed = false;
+            for attr_id in attr_ids {
+                let old_val = old_by_id
+                    .get(&attr_id)
+                    .cloned()
+                    .unwrap_or(AttributeValue::Null);
+                let new_val = new_by_id
+                    .get(&attr_id)
+                    .cloned()
+                    .unwrap_or(AttributeValue::Null);
+                if attr_values_exact_eq(&old_val, &new_val) {
+                    continue;
+                }
+                if let Some(entry) = schema.get_by_id(attr_id)
+                    && entry.full_text_search.is_some()
+                {
+                    fts_changed = true;
+                    break;
+                }
+                changes.push((attr_id, new_val));
+            }
+            if changes.is_empty() && !fts_changed {
+                return Ok(false);
+            }
+            if !fts_changed {
+                changes.sort_unstable_by_key(|&(attr_id, _)| attr_id);
+                let changed = apply_cell_changes_in_tx(tx, schema, old_row, &changes, cell_ctx);
+                return changed;
+            }
+            // FTS changed: fall through to CoW below.
         }
         segments.tombstone(tx, old_row)?;
         for hook in hooks {
@@ -475,6 +601,7 @@ fn upsert_one_in_tx(
         }
     }
 
+    let new_row_bytes = encode_row(schema, attributes, prepared_vec.is_some())?;
     let new_row = segments.alloc_row(tx)?;
     segments.write_row(tx, new_row, id, new_row_bytes, prepared_vec)?;
     let new_bytes = tx.get_row_bytes(new_row)?.expect("just written");
@@ -495,6 +622,7 @@ fn apply_patch_in_tx(
     prepared_vec: Option<&[f32]>,
     inline_patch_attrs: &Attributes,
     hooks: &[&dyn RowIndexHook],
+    cell_ctx: &mut CellChangeCtx,
 ) -> Result<bool> {
     let Some(old_row) = tx.get_id_map(id)? else {
         return Err(TreeError::DocumentNotFound(id));
@@ -503,6 +631,45 @@ fn apply_patch_in_tx(
         TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_rows"))
     })?;
     let old_view = RowView::parse(&old_bytes)?;
+
+    // In-place path: vector omitted/equal and no FTS attribute actually changes.
+    let vec_changed = match prepared_vec {
+        None => false,
+        Some(nv) => !vectors_bitwise_equal(tx, old_row, old_view.has_vector(), Some(nv))?,
+    };
+    if !vec_changed {
+        if inline_patch_attrs.is_empty() {
+            return Ok(false);
+        }
+        let mut changes: Vec<(izzydb_core::config::AttrId, AttributeValue)> = Vec::new();
+        let mut fts_changed = false;
+        for (name, new_val) in inline_patch_attrs {
+            let Some(entry) = schema.get_by_name(name) else {
+                return Err(TreeError::InvalidSchema(format!(
+                    "unknown attribute '{name}'"
+                )));
+            };
+            let old_val = old_view
+                .decode_field(entry.id)?
+                .unwrap_or(AttributeValue::Null);
+            if attr_values_exact_eq(&old_val, new_val) {
+                continue;
+            }
+            if entry.full_text_search.is_some() {
+                fts_changed = true;
+                break;
+            }
+            changes.push((entry.id, new_val.clone()));
+        }
+        if !fts_changed {
+            if changes.is_empty() {
+                return Ok(false);
+            }
+            changes.sort_unstable_by_key(|&(attr_id, _)| attr_id);
+            return apply_cell_changes_in_tx(tx, schema, old_row, &changes, cell_ctx);
+        }
+        // FTS changed: fall through to CoW below.
+    }
 
     let effective_vec: Option<Vec<f32>> = match prepared_vec {
         Some(nv) => Some(nv.to_vec()),

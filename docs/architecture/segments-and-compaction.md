@@ -1,6 +1,6 @@
-# Segments, CoW Updates, Compaction & ANN Vacuum
+# Segments, In-Place & CoW Updates, Compaction & ANN Vacuum
 
-This document specifies IzzyDB v3's append-only segment store, copy-on-write (CoW) document lifecycle, background segment compaction, ANN vacuuming, and RocksDB compaction filter reclamation.
+This document specifies IzzyDB v3's append-only segment store, in-place merge-operator and copy-on-write (CoW) document lifecycle, background segment compaction, ANN vacuuming, and RocksDB compaction filter reclamation.
 
 Implementation sources:
 - Write-path segment store & hooks: [`crates/izzydb/src/segments.rs`](../../crates/izzydb/src/segments.rs)
@@ -69,20 +69,20 @@ A row `(seg, local)` is live iff:
 
 ---
 
-## 3. Copy-on-Write (`upsert`, `patch`, `delete`)
+## 3. In-Place Updates & Copy-on-Write (`upsert`, `patch`, `delete`)
 
-Every mutation (`upsert`, `patch`, `delete`, and `*_batch`) executes inside one `TxContext` atomic `WriteBatch`:
+Every mutation (`upsert`, `patch`, `delete`, and `*_batch`) executes inside one `TxContext` atomic `WriteBatch`. Document attribute updates stay in place — no tombstone, no new row, no ANN stale entry — when the vector is unchanged and no FTS attribute actually changes: `apply_cell_changes_in_tx` stages merge operands on `cf_rows` (and `cf_columns` for sealed segments with columns), diffs `cf_attr_postings` membership and `0x06` counts, widens `0x12` zones, and records affected BSI chunks / leaves to refresh before commit (see [column-ingest.md](column-ingest.md)). This covers `patch`, `patch_batch`, `update_by_filter`, and existing-document `upsert`/`upsert_batch` with a bitwise-equal vector and no changed FTS attribute (omitted attributes are cleared to `Null` on `upsert`). A changed vector or changed FTS attribute takes the copy-on-write path:
 
-- **Tombstone old row (on `delete` or existing `upsert`/`patch`):**
+- **Tombstone old row (on `delete` or CoW `upsert`/`patch`):**
   1. Adds `old_row.local()` to `default[0x10 || old_seg]` (incrementing `SegmentMeta.deleted_count` and decrementing `Manifest.live_rows`).
   2. Reads `old_row` from `cf_rows` (`RowView`) to decrement `default[0x06]` live attribute counts and FTS `TermRecord.doc_freq` + `FtsMeta` stats; never modifies sealed `cf_attr_postings`, `0x12` zone maps, or sealed `cf_fts_skips` chunks.
   3. If the collection has vectors and the old row had one, marks it stale by incrementing `AnnMeta.stale_rows` (deferred leaf vacuum; the vector is only deleted from the ANN tree eagerly if the old leaf happens to split/repack or when `vacuum_ann` scans it).
-- **Append new row (on `upsert` or `patch`):**
+- **Append new row (on CoW `upsert` or `patch`):**
   1. Allocates a fresh `new_row = (open_seg, local)` via `SegmentStore::alloc_row`, seals `open_seg` if `row_count >= seal_rows` (building `cf_columns`, chunked `cf_vector_chunks`, 4-bit `cf_rabitq_codes` relative to `AnnMeta.routing_ref`, and when `bit_sliced_index` is enabled `cf_bsi` planes unless `defer_column_build` is true, then range-deleting sealed `cf_vectors` entries).
   2. Writes `cf_rows[new_row]`, `cf_id_map[doc_id] = new_row`, `cf_row_doc_ids`, optional `cf_vectors[new_row]`, `cf_attr_postings` + `0x06` counts + `0x12` zone widening, and FTS blocks. On `patch`, untouched attribute values carry over in the merged row; `upsert` does **not** carry over unmentioned attributes.
   3. Routes into the global ANN tree (`ClusteringTree`), inserting `(new_row, quant_code)` (and reusing/evicting any dead slot in the target leaf).
 
-**Cost implication:** Updating a single attribute via `patch` rewrites the row (CoW) and leaves sealed segments untouched except for tombstones. Frequently mutated attributes that shouldn't force CoW row rewrites can be updated in place with `set_columns` / whole-column ingest merge patches (see [column-ingest.md](column-ingest.md)).
+**Cost implication:** Updating a single non-FTS attribute via `patch` (or same-vector `upsert`) with an unchanged vector now patches the row in place via merge operators and leaves sealed segments untouched except for the merge operand itself — no CoW rewrite, tombstone, or ANN churn. Only vector changes and actually-changed FTS attributes force CoW; `set_columns` / whole-column ingest use the same in-place engine (see [column-ingest.md](column-ingest.md)).
 
 ---
 

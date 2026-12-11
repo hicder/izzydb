@@ -765,9 +765,11 @@ fn test_patch_and_patch_batch_semantics_and_atomicity() {
         let snap = storage.segment_snapshot();
         let row1_after = storage.get_id_map(1).unwrap().unwrap();
         let row2_after = storage.get_id_map(2).unwrap().unwrap();
-        assert_ne!(row1_after, row1_before);
+        // Doc 1 only had attribute-only patches: it stays in place.
+        assert_eq!(row1_after, row1_before);
+        assert_eq!(snap.resolve_row(row1_before), Some(row1_before));
+        // Doc 2 had a vector-changing patch: it copy-on-writes to a new row.
         assert_ne!(row2_after, row2_before);
-        assert_eq!(snap.resolve_row(row1_before), None);
         assert_eq!(snap.resolve_row(row2_before), None);
         assert_eq!(snap.resolve_row(row1_after), Some(row1_after));
         assert_eq!(snap.resolve_row(row2_after), Some(row2_after));

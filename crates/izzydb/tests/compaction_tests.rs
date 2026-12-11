@@ -150,7 +150,7 @@ fn compaction_churn_forwarding_queries_and_physical_orphan_removal() {
     // Delete ~40% of docs across sealed segments so every sealed segment becomes eligible.
     let to_delete: Vec<u64> = (1..=70).filter(|i| i % 5 == 0 || i % 7 == 0).collect();
     col.delete_batch(&to_delete).unwrap();
-    // Patch doc 18 (moves to open seg)
+    // Patch doc 18 (attribute-only: updates in place via merge operator)
     col.patch(
         18,
         DocumentPatch::new().with_attribute("cat", AttributeValue::String("gamma".into())),

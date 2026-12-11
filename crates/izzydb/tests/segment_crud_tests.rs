@@ -191,9 +191,27 @@ fn test_segment_rollover_updates_and_tombstones() {
         assert_eq!(snap.get(2).unwrap().meta.state, SegmentState::Open);
         assert_eq!(snap.get(2).unwrap().meta.row_count, 2);
 
-        // Update doc 1 (in sealed seg 0) -> tombstones (0, 1), appends to open seg 2
+        // Attribute-only patch on doc 1 (in sealed seg 0) updates in place:
+        // preserves RowId, creates no tombstone, and does not append to seg 2.
+        let row1_before = col.storage().get_id_map(1).unwrap().unwrap();
         col.patch(1, DocumentPatch::new().with_attribute("rank", 100i64.into()))
             .unwrap();
+        assert_eq!(col.storage().get_id_map(1).unwrap(), Some(row1_before));
+        let snap_inplace = col.segment_snapshot();
+        assert_eq!(snap_inplace.get(0).unwrap().meta.deleted_count, 0);
+        assert_eq!(snap_inplace.get(2).unwrap().meta.row_count, 2);
+        assert_eq!(
+            col.get(1).unwrap().unwrap().attributes.get("rank"),
+            Some(&AttributeValue::Int(100))
+        );
+
+        // Vector-changing patch CoWs: tombstones (0, 1) and appends to open seg 2.
+        col.patch(
+            1,
+            DocumentPatch::new().with_embedding(vec![9.0, 0.0, 0.0, 0.0]),
+        )
+        .unwrap();
+        assert_ne!(col.storage().get_id_map(1).unwrap(), Some(row1_before));
         // Delete doc 5 (in sealed seg 1)
         assert!(col.delete(5).unwrap());
 

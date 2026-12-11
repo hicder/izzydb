@@ -26,7 +26,7 @@ Each operand format is versioned, associative, and last-writer-wins per cell (pe
 
 ## 2. One Change Engine, One Atomic Transaction
 
-`publish_columns` and `set_columns_batch` share `apply_cell_changes_in_tx`, which stages merge operands through `TxContext` and commits a single `WriteBatch`:
+`publish_columns`, `set_columns_batch`, and document attribute updates (`patch`, `patch_batch`, `update_by_filter`, and same-vector/same-FTS existing-document `upsert`/`upsert_batch`) share `apply_cell_changes_in_tx`, which stages merge operands through `TxContext` and commits a single `WriteBatch`:
 
 - `cf_rows`: `RowPatch` cell per changed `(row, attr_id)`.
 - `cf_columns`: `ColumnBlockPatch` slot when the segment is sealed with `SEG_FLAG_HAS_COLUMNS` and the attribute is columnar.
@@ -53,7 +53,7 @@ Adding a brand-new attribute needs no special path: declare it in `CollectionCon
 
 ## 4. Point Writes & CoW Interaction
 
-- **`set_columns(id, attrs)` / `set_columns_batch`:** in-place merge-operator patches; the `RowId` never moves and no vector/FTS work happens. Missing documents return `TreeError::DocumentNotFound`.
-- **`patch`:** unchanged copy-on-write semantics — the merged row carries every untouched attribute (including previously ingested values) to the new `RowId`.
-- **`upsert`:** full replacement; omitted attributes become `Null`.
+- **`set_columns(id, attrs)` / `set_columns_batch`:** in-place merge-operator patches; the `RowId` never moves and no vector/FTS work happens. Missing documents return `TreeError::DocumentNotFound`. FTS attributes are rejected (`TreeError::InvalidSchema`).
+- **`patch` / `patch_batch` / `update_by_filter`:** in-place via `apply_cell_changes_in_tx` when the embedding is omitted/bitwise-equal and no FTS attribute actually changes (same-value FTS attributes do not force CoW; idempotent patches are zero-write no-ops). Otherwise copy-on-write semantics — the merged row carries every untouched attribute (including previously ingested values) to the new `RowId`.
+- **`upsert` / `upsert_batch`:** full replacement; omitted attributes become `Null`. For existing documents with a bitwise-equal vector and no actually-changed FTS attribute, the replacement is applied in place (omitted attributes cleared to `Null`); a changed vector or changed FTS attribute copy-on-writes.
 - **Compaction:** rows are copied through the iterator fold, so ingested values (and their postings, columns, BSI planes, zones) carry into the target segment uniformly; retired segments are reclaimed by the usual range-delete + orphan compaction filter.
