@@ -32,7 +32,7 @@ Keys in RocksDB:
 
 ### Deletes, Updates, and Compaction
 
-- **Live mutations:** Because `RowId`s are append-only in `Open` segments and immutable once sealed, sealed FTS chunks/position blocks never undergo random deletes. Tombstoning a row decrements `TermRecord.doc_freq` and `FtsMeta` live `(doc_count, total_tokens)`; `LivenessMaskProvider` masks out deleted slots in RAM during MAXSCORE and filter evaluation at `[u64; 4]` bitmask speed.
+- **Live mutations:** Because `RowId`s are append-only in `Open` segments and immutable once sealed, sealed FTS chunks/position blocks never undergo random deletes. In-place non-FTS attribute updates (`patch` / same-vector `upsert` / `set_columns`) never touch FTS structures; an actually-changed FTS attribute copy-on-writes, moving its token postings to the new `RowId`. Tombstoning a row decrements `TermRecord.doc_freq` and `FtsMeta` live `(doc_count, total_tokens)`; `LivenessMaskProvider` masks out deleted slots in RAM during MAXSCORE and filter evaluation at `[u64; 4]` bitmask speed.
 - **Compaction (`Collection::compact`):** Copies live FTS terms/chunks/positions/doc-lens densely into new target segments and re-computes tight `TermStats` (`max_tf`, `min_dl_over_tf`); old segments' `cf_fts_skips` / `cf_fts_positions` / `default[0x05]` (and any legacy `cf_fts_postings`) keys are dropped automatically by the `dropped_segments` compaction filter.
 - **`Collection::compact_fts_stats`:** Recomputes exact `TermStats` across all terms on demand.
 

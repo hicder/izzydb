@@ -146,5 +146,5 @@ All fallible calls return `izzydb::Result<T>` (`Result<T, TreeError>`):
 | `io-uring` | `izzydb`, `izzydb-storage`, `izzydb-bulk`, `izzydb-bench` | Enables `rocksdb/io-uring` for async Linux I/O (opt-in; requires `liburing` development headers on Linux). |
 
 - **Can I create a collection without vector embeddings?** Yes: use `CollectionConfig::without_vectors()` and pass `None` as the embedding to `upsert`.
-- **How do I update an attribute across millions of docs without rewriting documents or vectors?** Load updates with `column_ingest().build()` + `publish_columns()`, or patch single docs with `set_columns` (see [Column Ingest](12-column-ingest.md)).
+- **How do I update an attribute across millions of docs without rewriting documents or vectors?** Load updates with `column_ingest().build()` + `publish_columns()`, or patch single docs with `set_columns` or an in-place `patch` (unchanged vector, no FTS change) (see [Column Ingest](12-column-ingest.md)).
 - **Do I need to flush after writing?** No; committed `WriteBatch`es are visible to the next read immediately.

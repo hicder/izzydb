@@ -1,6 +1,6 @@
-# Segments, CoW Updates, Compaction & ANN Vacuum
+# Segments, In-Place & CoW Updates, Compaction & ANN Vacuum
 
-This document specifies IzzyDB v3's append-only segment store, copy-on-write (CoW) document lifecycle, background segment compaction, ANN vacuuming, and RocksDB compaction filter reclamation.
+This document specifies IzzyDB v3's append-only segment store, in-place merge-operator and copy-on-write (CoW) document lifecycle, background segment compaction, ANN vacuuming, and RocksDB compaction filter reclamation.
 
 Implementation sources:
 - Write-path segment store & hooks: [`crates/izzydb/src/segments.rs`](../../crates/izzydb/src/segments.rs)
