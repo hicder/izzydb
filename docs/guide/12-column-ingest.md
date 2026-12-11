@@ -110,8 +110,9 @@ col.set_columns_batch(&[(1, attrs_1), (2, attrs_2)])?;
 
 ## Interaction with `upsert` and `patch`
 
-- **`patch(id, DocumentPatch)`:** copy-on-write as usual — the merged row carries every untouched attribute (including previously ingested values) to the new `RowId`, unless overwritten or cleared in `patch.attributes`.
-- **`upsert(id, embedding, attrs)`:** **full document replacement.** Unmentioned attributes are not carried over — they become `Null` unless included in `attrs`.
+- **`patch(id, DocumentPatch)` / `patch_batch` / `update_by_filter`:** when the embedding is omitted or unchanged and no FTS-indexed attribute actually changes, these now share the same merge-operator in-place engine as `set_columns` — the `RowId` is preserved and untouched attributes (including previously ingested values) carry over, unless overwritten or cleared in `patch.attributes`. A changed vector or a changed FTS attribute falls back to copy-on-write (tombstone + new row, carrying untouched attributes over).
+- **`upsert(id, embedding, attrs)` / `upsert_batch`:** **full document replacement.** Unmentioned attributes are not carried over — they become `Null` unless included in `attrs`. For an existing document whose prepared vector is bitwise-equal to the stored one (including both `None`) and whose FTS attributes do not actually change, that replacement happens in place (omitted attributes cleared to `Null`, `RowId` preserved); otherwise it copy-on-writes as before.
+- **`set_columns` / `set_columns_batch`:** unchanged — explicitly in-place, and still reject FTS attributes with `TreeError::InvalidSchema`.
 
 ---
 

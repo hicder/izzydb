@@ -238,12 +238,10 @@ pub(crate) fn rebuild_affected_bsi(
             let mut complete = true;
             for chunk in 0..num_chunks {
                 if tx
-                    .storage()
-                    .get_bsi_plane(seg, attr_id, chunk, BSI_BASE_PLANE)?
+                    .get_bsi_plane_bytes(seg, attr_id, chunk, BSI_BASE_PLANE)?
                     .is_none()
                     || tx
-                        .storage()
-                        .get_bsi_plane(seg, attr_id, chunk, BSI_PRESENT_PLANE)?
+                        .get_bsi_plane_bytes(seg, attr_id, chunk, BSI_PRESENT_PLANE)?
                         .is_none()
                 {
                     complete = false;
@@ -276,18 +274,13 @@ pub(crate) fn rebuild_affected_bsi(
         }
         let has_columns = (meta.flags & SEG_FLAG_HAS_COLUMNS) != 0;
         for attr_id in attr_ids {
-            let existing_base = tx
-                .storage()
-                .get_bsi_plane(seg, attr_id, chunk, BSI_PRESENT_PLANE)?;
+            let existing_base = tx.get_bsi_plane_bytes(seg, attr_id, chunk, BSI_PRESENT_PLANE)?;
             if existing_base.is_none()
                 && (!build_missing || !bit_sliced_enabled || !has_columns)
             {
                 continue;
             }
-            let old_width = match tx
-                .storage()
-                .get_bsi_plane(seg, attr_id, chunk, BSI_BASE_PLANE)?
-            {
+            let old_width = match tx.get_bsi_plane_bytes(seg, attr_id, chunk, BSI_BASE_PLANE)? {
                 Some(bytes) => decode_base(&bytes).map_or(0, |(_, w)| w),
                 None => 0,
             };
