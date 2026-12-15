@@ -25,7 +25,7 @@ Unlike v2's per-leaf cluster bitmaps, v3 plans predicates over **`RowSet`** (`BT
 
 ### 1a. Leaf-Colocated Scalar Fast Path
 
-When the whole filter is a scalar expression over fixed-width inline `Bool`/`Int`/`Uint`/`Float` attributes, the planner bypasses posting materialization (except when low-cardinality estimates fall under `exact_scan_threshold` or `rabitq_scan_threshold`/`rabitq_scan_max_selectivity`, which materialize an exact `RowSet` for `ExactScan` or `RabitqScan`):
+When the whole filter is a scalar expression over fixed-width `Bool`/`Int`/`Uint`/`Float` attributes, the planner bypasses posting materialization (except when low-cardinality estimates fall under `exact_scan_threshold` or `rabitq_scan_threshold`/`rabitq_scan_max_selectivity`, which materialize an exact `RowSet` for `ExactScan` or `RabitqScan`):
 
 1. `LeafAttrFilter::new` builds a dense predicate over the storage leaf-attribute spec list.
 2. `FilterQuery::estimate` estimates cardinality without loading `cf_attr_postings`. The filter is validated and compiled once whichever path is taken; a filter that would plan as lazy traverses with leaf columns without loading its seed.
@@ -52,7 +52,7 @@ When the whole filter is a scalar expression over fixed-width inline `Bool`/`Int
 ### `PostFilter` Verification Fast Paths
 
 When `search_post_filter` evaluates `residual` over surviving ANN batch candidates:
-1. **Broad inline equality (`PostingMembership`, `search/postings.rs`):** For `Eq`, `NotEq`, and `Not(Eq(..))` on inline attributes (including `ScalarValue::Null` via `TAG_PRESENT`), `PostingMembership` decodes each sealed-segment `SegPosting` once, serves repeat queries from a bounded 64 MiB FIFO `AttrPostingCache`, fetches missing keys with one flat `multi_get...for_segs` scratch buffer, and holds results in a dense segment-indexed `Vec<Option<Arc<RoaringBitmap>>>` (no per-candidate hashing).
+1. **Broad equality (`PostingMembership`, `search/postings.rs`):** For `Eq`, `NotEq`, and `Not(Eq(..))` on filterable attributes (including `ScalarValue::Null` via `TAG_PRESENT`), `PostingMembership` decodes each sealed-segment `SegPosting` once, serves repeat queries from a bounded 64 MiB FIFO `AttrPostingCache`, fetches missing keys with one flat `multi_get...for_segs` scratch buffer, and holds results in a dense segment-indexed `Vec<Option<Arc<RoaringBitmap>>>` (no per-candidate hashing).
 2. **Distance-ordered chunked verification & cutoff pruning (`search/filtered.rs`):** For general residual filters, candidates in the batch are sorted in ascending estimated distance (`cmp_cand_dist_id`) and verified in adaptive chunks (`clamp(32, 512)` sized from `need / selectivity * 1.2`). Once `verified.len() >= target`, the `target`-th distance cutoff prunes remaining candidates via `partition_point`, skipping lookups past the cutoff.
 3. **Sealed-segment columnar verification (`ColumnFilter`, `filter_plan/columnar.rs`):** When `residual` is a scalar-only expression over columnar attributes (`is_columnar() && !is_array()`), the filter is compiled once into a typed predicate over dense `attr_slot` indices and pre-normalized operands. Evaluation uses typed `ColumnBlockView` getters (`get_f64` / `get_i64` / `get_u64` / `get_bool` / `get_str`) with zero name lookup, `HashMap` probing, or `ScalarValue` allocation. `ColumnFilter` batch-reads `cf_columns` blocks on sealed segments (`SEG_FLAG_HAS_COLUMNS`) whenever `blocks * attrs <= candidate_rows`, falling back to `verify_chunk` (`cf_rows`) only for open segments, uncolumnar segments, or missing/null values.
 
@@ -68,4 +68,4 @@ Because ANN leaves (`PackedLeafNode` v3) may briefly retain tombstoned or compac
 
 ## 4. Faceted Search (`Collection::*_with_facets`)
 
-Ranking executes identically to the paths above; faceting evaluates the requested `FacetSpec`s in a second pass over the selected scope (`FilterMatches`, `TopK`, `Candidates(n)`, `FusedCandidates`, `Bm25AndFilterMatches`), using `default[0x06]`/`default[0x07]` global counts (`"global"` / `"complement"`), `AttrReader` forward block passes (`"docs"`), or per-segment posting intersection (`"leaf_masks_views"` / `"leaf_masks_no_views"`).
+Ranking executes identically to the paths above; faceting evaluates the requested `FacetSpec`s in a second pass over the selected scope (`FilterMatches`, `TopK`, `Candidates(n)`, `FusedCandidates`, `Bm25AndFilterMatches`), using `default[0x06]` global counts (`"global"` / `"complement"`), `AttrReader` forward block passes (`"docs"`), or per-segment posting intersection (`"leaf_masks_views"` / `"leaf_masks_no_views"`).

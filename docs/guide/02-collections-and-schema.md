@@ -43,7 +43,7 @@ let mut tree = TreeConfig::new(768, DistanceMetric::Cosine);
 tree.insert_beam_width = 8;
 ```
 
-`Collection::open` validates them. Constraints: `dim > 0`, `min_leaf_size * 2 < max_leaf_size`, `min_internal_fanout * 2 < max_internal_fanout` (this prevents split/merge oscillation), and `insert_beam_width >= 1`. Violations return `TreeError::InvalidConfig`.
+`Collection::open` validates them. Constraints: `dim > 0`, `min_leaf_size >= 1`, `min_internal_fanout >= 2`, `min_leaf_size * 2 < max_leaf_size`, `min_internal_fanout * 2 < max_internal_fanout` (this prevents split/merge oscillation), `insert_beam_width >= 1`, and finite `centroid_drift_eps >= 0.0`. Violations return `TreeError::InvalidConfig`.
 
 > The defaults are tuned for general use. Change leaf/fanout sizes only if you have measured a reason to.
 
@@ -88,7 +88,7 @@ let config = CollectionConfig::new(TreeConfig::new(128, DistanceMetric::Cosine))
     );
 ```
 
-For workloads that only need filtering, faceting, sorting, or BM25 without embeddings, use `CollectionConfig::without_vectors()`. See [Operations & Troubleshooting](11-operations.md#io--concurrency-tuning-collectionconfig) for I/O (`with_direct_io`) and FTS parallelism (`with_fts_parallel_segments`) settings.
+For workloads that only need filtering, faceting, sorting, or BM25 without embeddings, use `CollectionConfig::without_vectors()`. See [Operations & Troubleshooting](11-operations.md#io--concurrency-tuning-collectionconfig) for the shared block cache (`with_block_cache_bytes`), I/O (`with_direct_io`), and FTS parallelism (`with_fts_parallel_segments`) settings.
 
 Each attribute has two independent switches:
 
@@ -112,7 +112,7 @@ let mut col = Collection::open("./my_collection", config)?;
 - **Path does not exist:** it is created and the schema is stored in the database.
 - **Path exists:** the stored schema is compared with your `CollectionConfig`:
   - every attribute you declare that already exists must have the **same type, `filterable` flag, `column` flag, and full-text config**, otherwise `Collection::open` fails with `TreeError::ConfigMismatch { field, expected, actual }`;
-  - **new attributes are added.** Old documents simply read as missing for them. If a new attribute is full-text indexed, existing documents are back-filled into the FTS index during `open`.
+  - **new attributes are added.** Old documents simply read as missing (`Null`) for them until values are written via `upsert`, `patch`, `set_columns`, or `column_ingest`; a newly declared full-text attribute indexes values written from then on.
 - Attributes that are in the database but **not** in your config are kept as-is. Still, pass your complete schema every time so the config in your code stays the source of truth.
 - Vector `dim` and `metric` (and `has_vectors`) must match the stored values.
 

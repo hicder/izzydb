@@ -3,7 +3,7 @@
 A document is `(DocId, embedding, attributes)`:
 
 - `DocId` is a `u64` that **you** choose. It is the primary key.
-- `embedding` is `Option<&[f32]>` (`Some(&vec)` for vectored collections with `dim` finite values, or `None` for collections created with `CollectionConfig::without_vectors()`).
+- `embedding` is `Option<&[f32]>`: `Some(&vec)` stores a vector (`dim` finite values), or `None` stores a document without one (including every document in a `CollectionConfig::without_vectors()` collection).
 - `attributes` is `Attributes = BTreeMap<String, AttributeValue>`. Every key must be declared in the schema.
 
 All write methods are on `Collection` and take `&mut self`. Each call is **atomic** across the vector index, attribute indexes, and full-text index; if it returns `Err`, nothing was written.
@@ -35,7 +35,7 @@ col.upsert(42, Some(&embedding), attrs)?;
 
 Documents append into the active segment (`RowId = (SegmentId, LocalId)`). If `42` already exists and only non-FTS attributes change with an identical (bitwise-equal) vector, the existing row is **patched in place** via RocksDB merge operators — same `RowId`, no tombstone, no ANN stale entries, no vector rewrite — and any attribute you omit from `attrs` becomes missing (`Null`). If the vector changes (including `None` ↔ `Some`) or an FTS-indexed attribute's value actually changes, the previous row is **tombstoned** and a new copy-on-write (CoW) row is appended instead.
 
-Errors: `DimensionMismatch`, `NonFiniteVector`, `InvalidAttribute`.
+Errors: `DimensionMismatch`, `NonFiniteVector`, `InvalidAttribute`, and `InvalidConfig` when a vector is supplied to a vectorless collection.
 
 ## `get`
 
@@ -46,7 +46,7 @@ match col.get(42)? {
 }
 ```
 
-`Document { id, embedding: Option<Vec<f32>>, attributes }`. For `Cosine` collections the returned embedding is the L2-normalized form IzzyDB indexes, not necessarily the exact floats you supplied.
+`Document { id, embedding: Option<Vec<f32>>, attributes }`. For `Cosine` collections the returned embedding is the L2-normalized form IzzyDB indexes, not necessarily the exact floats you supplied. For a batch lookup, `col.get_batch(&ids)?` returns `Vec<Option<Document>>` in input order using sorted `RowId` lookups.
 
 ## `patch` — partial update
 
@@ -106,7 +106,7 @@ let n: u64 = col.delete_by_filter(&Filter::Lt("price".into(), 1.0_f64.into()))?;
 
 `delete_batch` is atomic. `delete_by_filter` is chunked like `update_by_filter`.
 
-Deletion fully removes the document from the vector, attribute, and full-text indexes. The only residue is described next.
+Deletion is a lazy tombstone: readers immediately stop seeing the document, attribute live counts and FTS statistics are decremented, and any ANN vector entry becomes stale until `vacuum_ann` scrubs it. Physical rows, postings, and chunks are reclaimed later by segment compaction and RocksDB compaction filters. Heavy delete churn also loosens the FTS upper bounds described next.
 
 ### `compact_fts_stats`
 

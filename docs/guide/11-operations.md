@@ -6,9 +6,9 @@ A collection is a RocksDB directory (`CURRENT`, `MANIFEST`, `.sst` files, `.log`
 
 ## Opening, closing, and concurrency
 
-- `Collection::open(path, config)` loads ANN internal nodes (`default[0x02]`), the `SegmentTable` snapshot, `zone_cache`, and `dropped_segments`.
+- `Collection::open(path, config)` loads ANN internal nodes (`default[0x02]`) and node summaries, the `SegmentTable` snapshot, `zone_cache`, `routing_ref`, and `dropped_segments`.
 - RocksDB holds an exclusive `LOCK` per process. Dropping `Collection` closes it.
-- Reads (`search`, `query`, `query_bm25`, `hybrid_search`, `query_ordered`, `order_by`, `facet`, `get`, `resolve_filter_doc_ids`, `column_ingest().build()`) take `&self` and run concurrently.
+- Reads (`search`, `query`, `query_bm25`, `hybrid_search`, `query_ordered`, `order_by`, `facet`, grouped queries such as `search_grouped` / `group_by`, `get`, `get_batch`, `resolve_filter_doc_ids`, `explain`, `run_with_trace`, `column_ingest().build()`) take `&self` and run concurrently.
 - Writes (`upsert*`, `patch*`, `delete*`, `set_columns*`, `publish_columns`, `seal`, `compact`, `vacuum_ann`, `maintenance`, `compact_fts_stats`) take `&mut self`.
 
 ---
@@ -17,10 +17,10 @@ A collection is a RocksDB directory (`CURRENT`, `MANIFEST`, `.sst` files, `.log`
 
 IzzyDB v3 writes documents into an active append-only **segment** (`SegmentConfig::seal_rows`, default `65,536` rows per segment):
 
-- **Sealing (`col.seal()`):** Seals the current open segment early, freezing its postings and building per-segment columnar blocks (`cf_columns`) for inline attributes (unless `segment.defer_column_build = true`).
+- **Sealing (`col.seal()`):** Seals the current open segment early, freezing its postings and building per-segment columnar blocks (`cf_columns`) for columnar attributes (`SchemaEntry::is_columnar`), plus `cf_bsi` planes when `bit_sliced_index` is enabled (unless `segment.defer_column_build = true`).
 - **ANN vacuum (`col.vacuum_ann(VacuumBudget)`):** Incrementally sweeps `cf_leaf_entries` from `ann_meta.vacuum_cursor`, dropping tombstoned entries, rewriting compaction-forwarded `RowId`s, and advancing `vacuum_epoch` once a full pass finishes so `Forwarding` segments can retire cleanly.
-- **Compaction (`col.compact(CompactionOptions)`):** Merges sealed segments whose tombstone ratio exceeds `0.30` or live rows fall below `25%` of `seal_rows`, forwarding surviving `RowId`s in dense rank order and retiring obsolete segments once `vacuum_epoch` advances. RocksDB compaction filters then reclaim all dead segment/generation keys asynchronously during SST compaction.
-- **Combined housekeeping (`col.maintenance(MaintenanceOptions)`):** Runs deferred `cf_columns` builds, triggers `vacuum_ann` when `stale_rows / (num_vectors + stale_rows) > vacuum_stale_ratio` (default `0.2`), compacts eligible segments, and tightens FTS bounds (`compact_fts_stats`). Merge operands from column ingest fold into base values during compaction.
+- **Compaction (`col.compact(CompactionOptions)`):** Merges sealed segments whose tombstone ratio exceeds `0.30` or live rows fall below `25%` of `seal_rows`, forwarding surviving `RowId`s in dense rank order and retiring obsolete segments once `vacuum_epoch` advances. RocksDB compaction filters then reclaim all dead segment keys asynchronously during SST compaction.
+- **Combined housekeeping (`col.maintenance(MaintenanceOptions)`):** Builds deferred `cf_columns` (and `cf_bsi` when enabled) for sealed segments missing columns, triggers `vacuum_ann` when `stale_rows / (num_vectors + stale_rows) > vacuum_stale_ratio` (default `0.2`), compacts eligible segments, and tightens FTS bounds (`compact_fts_stats`) when segments were forwarded or retired. Merge operands from column ingest fold into base values during compaction.
 
 ```rust
 use izzydb::{MaintenanceOptions, VacuumBudget};
@@ -47,6 +47,7 @@ col.vacuum_ann(VacuumBudget::leaves(128))?;
 
 ### I/O & Concurrency Tuning (`CollectionConfig`)
 
+- **`.with_block_cache_bytes(n)` (default `128 MiB`):** Shared RocksDB block cache capacity for all column families; must be `>= 1`.
 - **`.with_direct_io(true)` (default `false`):** Enables RocksDB `use_direct_reads` and `use_direct_io_for_flush_and_compaction` (`O_DIRECT`) to bypass the OS page cache and rely on RocksDB's block cache instead.
 - **`.with_fts_parallel_segments(n)` (default `None`):** Caps the number of segment shards executed in parallel during FTS Block-Max MAXSCORE queries (`None` uses Rayon's thread count; `1` runs single-threaded; `0` is rejected with `InvalidConfig`).
 
@@ -60,7 +61,7 @@ Single-call mutations (`upsert`, `patch`, `patch_batch`, `delete`, `delete_batch
 
 ## Explaining a query
 
-`explain` shows the plan a request would run, without reading postings, rows or vectors. `run_with_trace` runs it and also returns what happened. Both take a `QueryRequest` (`Search`, `Rank`, `OrderBy`, `Hybrid`, `Facet` or `Filter`). They are debugging tools: the methods are hidden from generated docs and the report format may change.
+`explain` shows the plan a request would run, without reading postings, rows or vectors. `run_with_trace` runs it and returns a `QueryOutput` alongside a `QueryTrace` describing what happened. Both take a `QueryRequest` (`Search`, `Rank`, `OrderBy`, `Hybrid`, `Facet`, `Filter`, or the grouped variants `SearchGrouped`, `RankGrouped`, `OrderByGrouped`, `HybridGrouped`, `GroupAggregate`). They are debugging tools: the methods are hidden from generated docs and the report format may change.
 
 ```rust
 use izzydb::{Filter, QueryRequest, SearchOptions};
@@ -97,7 +98,7 @@ let stats = col.verify_invariants()?;
 println!("{} docs across {} segments", stats.num_docs, stats.num_segments);
 ```
 
-`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_row_doc_ids` bijection, ANN leaf parity (or emptiness for vectorless collections), inverted postings & counts & zone maps, `cf_columns`, merge-operand-free base values, and FTS parity. Intended for tests, post-import validation, or offline audits.
+`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_row_doc_ids` bijection, ANN and vector storage parity (or emptiness for vectorless collections), inverted postings / counts / zone maps, `cf_columns` logical values (merge operands folded), `cf_bsi` structure when `bit_sliced_index` is enabled, leaf-colocated scalars and node summaries, and FTS parity. Intended for tests, post-import validation, or offline audits.
 
 ---
 
@@ -107,10 +108,12 @@ println!("{} docs across {} segments", stats.num_docs, stats.num_segments);
 cargo test --workspace
 cargo run --release -p izzydb-bench --bin recall_bench
 cargo run --release -p izzydb-bench --bin filtered_bench
+cargo run --release -p izzydb-bench --bin bsi_bench
 cargo run --release -p izzydb-bench --bin fts_bench
 cargo run --release -p izzydb-bench --bin fts_ranked_bench
 cargo run --release -p izzydb-bench --bin rank_bench
 cargo run --release -p izzydb-bench --bin facet_bench
+cargo run --release -p izzydb-bench --bin encoding_bench
 cargo run --release -p izzydb-bench --bin bulk_import_bench
 cargo run --release -p izzydb-bench --bin churn_bench
 cargo run --release -p izzydb-bench --bin column_ingest_bench
@@ -128,7 +131,7 @@ All fallible calls return `izzydb::Result<T>` (`Result<T, TreeError>`):
 
 | Variant | Typical cause |
 |---|---|
-| `InvalidConfig` / `InvalidSchema` | Out-of-range `TreeConfig` / `SegmentConfig` / `fts_parallel_segments = 0`, vector search on a vectorless collection, or invalid attribute definition |
+| `InvalidConfig` / `InvalidSchema` | Out-of-range `TreeConfig` / `SegmentConfig` / `fts_parallel_segments = 0`, vector search or vector writes on a vectorless collection, or invalid attribute definition |
 | `ConfigMismatch` | Re-opening a collection with a different `dim`, `metric`, `has_vectors`, or existing attribute type/flags |
 | `DimensionMismatch` / `NonFiniteVector` | Embedding or query length mismatch, or `NaN` / `Inf` values |
 | `InvalidAttribute` | Undeclared attribute name, wrong `AttributeValue` variant, or `NaN` float |
@@ -146,5 +149,5 @@ All fallible calls return `izzydb::Result<T>` (`Result<T, TreeError>`):
 | `io-uring` | `izzydb`, `izzydb-storage`, `izzydb-bulk`, `izzydb-bench` | Enables `rocksdb/io-uring` for async Linux I/O (opt-in; requires `liburing` development headers on Linux). |
 
 - **Can I create a collection without vector embeddings?** Yes: use `CollectionConfig::without_vectors()` and pass `None` as the embedding to `upsert`.
-- **How do I update an attribute across millions of docs without rewriting documents or vectors?** Load updates with `column_ingest().build()` + `publish_columns()`, or patch single docs with `set_columns` or an in-place `patch` (unchanged vector, no FTS change) (see [Column Ingest](12-column-ingest.md)).
+- **How do I update an attribute across millions of docs without rewriting documents or vectors?** Load updates with `column_ingest().build()` + `publish_columns()`, or patch single docs with `set_columns` or an in-place `patch` (unchanged vector, no FTS change); FTS attributes are excluded from column ingest and fall back to copy-on-write (see [Column Ingest](12-column-ingest.md)).
 - **Do I need to flush after writing?** No; committed `WriteBatch`es are visible to the next read immediately.

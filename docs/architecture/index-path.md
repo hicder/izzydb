@@ -30,7 +30,7 @@ Implementation sources:
 Document attribute updates first try the merge-operator in-place path (see [`column-ingest.md`](column-ingest.md)): `apply_cell_changes_in_tx` stages `RowPatch`/`ColumnBlockPatch`/`SegPostingPatch` operands for actually-changed cells, then BSI chunks are rebuilt (`TxContext::get_bsi_plane_bytes` overlays `dirty_bsi`, so segments sealed earlier in the same transaction are seen), affected leaves are marked dirty when an ANN index is present, and `AttrPostingCache` entries for touched filterable attributes are invalidated after commit. The in-place path is taken only when the vector is unchanged and no FTS attribute actually changes; otherwise the copy-on-write (CoW) path below runs.
 
 ### `upsert(id, embedding, attributes)` / `upsert_batch`
-1. Validates vector (`Some` required when `has_vectors`, rejected or ignored cleanly when vectorless) and attributes against `CollectionSchema`.
+1. Validates the optional vector (`Some` is validated and prepared when present, `None` is allowed for vectorless documents and collections; `Some` is rejected with `InvalidConfig` on a vectorless collection) and attributes against `CollectionSchema`.
 2. If `id` already exists at `old_row` and the prepared vector is bitwise-equal to the stored vector (including both `None`), diffs the old row entries against `attributes` (omitted/explicit `Null` ⇒ `Null`): no changes is a zero-write no-op; changes touching no FTS attribute are applied in place (preserving `old_row`, clearing omitted attributes to `Null`); an actually-changed FTS attribute falls through to CoW.
 3. CoW path: allocates a fresh `new_row` via `SegmentStore::alloc_row`; reads `old_row` from `cf_rows` (`RowView`) and runs delete hooks (tombstoning `old_row` in `default[0x10 || old_seg]`, decrementing `0x06` and FTS `doc_freq`, incrementing `AnnMeta.stale_rows` if `old_row` had a vector). `upsert` replaces the whole document: any unmentioned attribute resets to `Null` at `new_row` unless provided in `attributes`.
 4. CoW writes `cf_rows[new_row]` (all attrs), `cf_id_map[id] = new_row`, `cf_row_doc_ids`, optional `cf_vectors`, runs `AttributeIndex::on_insert` + `FtsIndex::on_insert`, and inserts `new_row` into `AnnIndex` (running SPFresh LIRE rounds if splits occur).
@@ -42,7 +42,7 @@ Document attribute updates first try the merge-operator in-place path (see [`col
 4. `patch_batch` validates and applies all patches inside one `TxContext`; `update_by_filter` resolves matching `DocId`s first and applies patches in bounded atomic chunks (`512` docs/commit). Mixed in-place + CoW items compose in one transaction: puts (new rows) are staged before merge operands at commit, and reads overlay both staged puts and staged patches.
 
 ### `delete(id)` / `delete_batch` / `delete_by_filter`
-- Removes `id` from `cf_id_map`, adds `old_row.local()` to `default[0x10 || old_seg]`, decrements `0x06`, `0x07`, and FTS `doc_freq` / `FtsMeta`, increments `AnnMeta.stale_rows` (when `old_had_vector`), and updates `Manifest.live_rows`.
+- Removes `id` from `cf_id_map`, adds `old_row.local()` to `default[0x10 || old_seg]`, decrements `0x06` counts and FTS `doc_freq` / `FtsMeta`, increments `AnnMeta.stale_rows` (when `old_had_vector`), and updates `Manifest.live_rows`.
 - Returns `false` if absent (`delete`), total deleted count (`delete_batch` / `delete_by_filter`).
 
 ---

@@ -57,7 +57,7 @@ Result `TermFacetResult { buckets: Vec<FacetBucket{value, count}>, total_values,
 | `.with_label("budget")` | attach a display label |
 | `.with_inclusive(from_incl, to_incl)` | change bound inclusivity |
 
-Bounds must have the attribute's type and satisfy `from < to`. Result `RangeFacetResult { buckets: Vec<RangeBucket{label, from, to, count}>, missing_count }`. Ranges may overlap; a document is counted in every range it falls into.
+Bounds must have the attribute's type and satisfy `from < to` (or `from == to` when both bounds are inclusive). Result `RangeFacetResult { buckets: Vec<RangeBucket{label, from, to, count}>, missing_count }`. Ranges may overlap; a document is counted in every range it falls into.
 
 ### `Stats` — numeric summary
 

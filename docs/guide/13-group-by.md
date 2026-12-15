@@ -19,7 +19,7 @@ let spec = GroupBySpec::new("doc_id", 10)
 
 let resp = col.search_grouped(&query, SearchOptions::new(10, 16), Some(&filter), &spec)?;
 for group in &resp.groups {
-    println!("doc {:?}: {} chunks matched", group.key, group.aggregates["count"]);
+    println!("doc {:?}: {:?} chunks matched", group.key, group.aggregates["count"]);
     for hit in &group.hits {
         println!("  chunk {} distance {}", hit.id, hit.distance);
     }
