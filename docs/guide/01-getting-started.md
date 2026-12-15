@@ -57,7 +57,7 @@ attrs.insert("title".into(), "Trail Runner Pro".into());
 col.upsert(1, Some(&[0.1, 0.2, 0.3, 0.4]), attrs)?;
 ```
 
-`upsert(id, embedding, attributes)` inserts a new document or replaces the document with the same `id` (`Some(&vec)` for vectored collections, or `None` for vectorless collections). Attribute values convert with `.into()` from `&str`, `String`, `i32`/`i64`, `u32`/`u64`, `f64`, `bool`, `Vec<String>`, `Vec<i64>`, and `Vec<u64>`.
+`upsert(id, embedding, attributes)` inserts a new document or replaces the document with the same `id`. Pass `Some(&vec)` to store a vector, or `None` for a document without one (all documents in a `CollectionConfig::without_vectors()` collection). Attribute values convert with `.into()` from `&str`, `String`, `i32`/`i64`, `u32`/`u64`, `f64`, `bool`, `Vec<String>`, `Vec<i64>`, and `Vec<u64>`.
 
 ## 4. Query
 

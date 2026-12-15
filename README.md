@@ -279,11 +279,11 @@ You can also split SST generation and ingestion across machines with `build_ssts
 
 ## Documentation
 
-- **[User Guide](docs/guide/README.md)** — task-oriented walkthrough: getting started, schema, documents, vector/filtered/full-text/hybrid search, ranking & boosting, faceting, bulk import/append, operations & maintenance, and [Column Ingest](docs/guide/12-column-ingest.md).
+- **[User Guide](docs/guide/README.md)** — task-oriented walkthrough: getting started, schema, documents, vector/filtered/full-text/hybrid search, ranking & boosting, faceting, bulk import/append, operations & maintenance, [Column Ingest](docs/guide/12-column-ingest.md), and [Group By](docs/guide/13-group-by.md).
 
 ### Architecture & Performance
 
-- [Key & Binary Encoding](docs/architecture/key-encoding.md) — v3 RocksDB column families, `RowId` / segment keys, `RowView` v3, `ColumnBlock`, `SegPosting`, `FtsChunk` v4, and RaBitQ leaf layouts.
+- [Key & Binary Encoding](docs/architecture/key-encoding.md) — v3 RocksDB column families, `RowId` / segment keys, `RowView` v3, `ColumnBlock`, `SegPosting`, `FtsChunk` v4, merge-operator patch operands, and RaBitQ layouts.
 - [Search Traversal & Rerank Performance](docs/perf/2026-11-29-search-traversal-and-rerank.md) — `cf_vector_chunks`, v3 RaBitQ internal routing, 4-bit `RabitqScan`, flat frontier queue, AVX-512 query packing, and vectorized leaf filters on `filtered_10m`.
 - [Filtered Search Optimization Performance](docs/perf/2026-11-28-filtered-search-optimization.md) — combined RocksDB/postings/traversal/cluster-order changes, leaf-colocated scalar filters, opt-in BSI, and `filtered_10m` latency/recall results.
 - [Segments, Compaction & Vacuum](docs/architecture/segments-and-compaction.md) — append-only segment states, in-place and CoW updates, rank-based `RowId` forwarding, `vacuum_ann`, and compaction filters.
@@ -295,7 +295,7 @@ You can also split SST generation and ingestion across machines with `build_ssts
 - [Full-Text Search Architecture](docs/architecture/fts-architecture.md) — unified `FtsChunk` v4 `(seg, chunk)` blocks, `TermRecord` v4, segment-parallel Block-Max MAXSCORE BM25, and hybrid RRF.
 - [SIMD Block-Max MAXSCORE & Data Layout](docs/architecture/blockmax-simd.md) — 256-slot block geometry, `DocLenBlock` & `FtsChunk` v4, compact `TfEncoding` / v3 posting layouts, and runtime-dispatched SIMD kernels.
 - [Bulk Import & Append Architecture](docs/architecture/bulk-import.md) — offline Parquet scan, skeleton training, `bulk_import`, `bulk_append`, and `izzydb-import` subcommands.
-- [Segmented Storage v3 Performance Report](docs/perf/2026-11-23-segmented-storage-v3.md) — `master` vs. `segments-v3` release comparison across ANN, filtering, BM25, faceting, bulk import, churn, and detached ingest.
+- [Segmented Storage v3 Performance Report](docs/perf/2026-11-23-segmented-storage-v3.md) — `master` vs. `segments-v3` release comparison across ANN, filtering, BM25, faceting, bulk import, churn, and the historical detached-ingest benchmark (since superseded by merge-operator column ingest).
 - [ANN Latency Optimization](docs/perf/2026-11-20-latency-optimization.md) — packed node blobs, internal node cache, single-FWHT query path, and SIMD RaBitQ scoring.
 - [SIMD Block-Max MAXSCORE](docs/perf/2026-11-21-simd-maxscore.md) — out-of-line `DocLenBlock`, v2 TF-only Sparse/Dense posting blocks, `min_dl_over_tf` bounds, and runtime-dispatched FTS SIMD kernels.
 
@@ -305,7 +305,7 @@ You can also split SST generation and ingestion across machines with `build_ssts
 - **Optional embeddings & vectorless collections:** `Collection::upsert` and `Document.embedding` take/return `Option` embeddings (`Some(&vec)` / `Option<Vec<f32>>`); use `CollectionConfig::without_vectors()` and `BulkImportConfig::new_vectorless` when vectors are omitted.
 - **Search tuning knob:** `SearchOptions::with_exhaustive_cluster_threshold` is replaced by `SearchOptions::with_exact_scan_threshold` (default `4_096` vector rows).
 - **Bulk CLI subcommands:** `izzydb-import` now takes a subcommand: `izzydb-import import`, `izzydb-import append`, or `izzydb-import columns`.
-- **`ClusteringTree` standalone removal:** collection APIs live on `Collection`; ANN indexing is coordinated internally as a secondary index over `RowId`s.
+- **`ClusteringTree` standalone role:** collection APIs live on `Collection` and ANN indexing is coordinated internally as a secondary index over `RowId`s; `ClusteringTree` remains available as a standalone low-level ANN wrapper.
 
 ## Tests & Benchmarks
 

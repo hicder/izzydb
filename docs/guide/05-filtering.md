@@ -17,7 +17,7 @@ Values inside predicates are `ScalarValue`s; use `.into()` from `&str`, `String`
 ## Requirements
 
 - Attributes used in scalar/array predicates must be declared `filterable = true`.
-- Attributes used in token predicates (`ContainsAllTokens`, …) must have a full-text config (inline attributes only).
+- Attributes used in token predicates (`ContainsAllTokens`, …) must have a full-text config (`String` / `StringArray` attributes only).
 - Filters are validated against the schema before they run; unknown attributes, type mismatches, and unsupported combinations return `TreeError::InvalidFilter`.
 
 ## Predicate reference

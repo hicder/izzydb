@@ -43,7 +43,7 @@ Block-Max MAXSCORE reads from `cf_fts_terms`, `cf_fts_skips`, FTS document lengt
 | `cf_fts_skips` | `term_id` BE \|\| `seg` BE \|\| `chunk` BE (12 B) | `FtsChunk` v4 (chunked skip bounds + compact posting payloads for up to 256 blocks) | Uncompressed CF, 4 B prefix extractor (`term_id`), no Bloom filter; `RocksSkipCursor` |
 | `cf_fts_postings` | `term_id` BE \|\| `seg` BE \|\| `block` BE (12 B) | *(deprecated — empty in v4)* | Retained only as an empty CF handle (`verify_invariants` asserts 0 visible keys) |
 | FTS document lengths in `default` | `0x05` \|\| `attr_id` BE \|\| `seg` BE \|\| `block` BE (11 B) | `DocLenBlock` (260 / 516 / 1,028 B) | Lazily loaded per `attr_id` into `Storage::fts_doc_lens_cache` |
-| `cf_row_doc_ids` | `seg` BE \|\| `block` BE (8 B) | `[u64; 256]` LE `DocId`s (2,048 B) | LRU cached in `Storage::doc_id_block_cache` (32 MiB) |
+| `cf_row_doc_ids` | `seg` BE \|\| `block` BE (8 B) | `[u64; 256]` LE `DocId`s (2,048 B) | FIFO cached in `Storage::doc_id_block_cache` (16,384 blocks / 32 MiB) |
 
 ### 2.2 Integer Widths (`IntWidth`) & Compact TF Encoding (`TfEncoding`)
 

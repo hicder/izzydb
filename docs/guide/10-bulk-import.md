@@ -14,7 +14,7 @@ Three modes are supported:
 One or more Parquet files with:
 
 - an **id column** — integer (`Int32/64`, `UInt32/64`), one per document (nulls and negative values are rejected; duplicates follow `on_duplicate_id`);
-- an optional **vector column** — `FixedSizeList<Float32|Float64>` or `List<Float32|Float64>` with `dim` elements per row (required unless the collection uses `CollectionConfig::without_vectors()`);
+- an optional **vector column** — `FixedSizeList<Float32|Float64>` or `List`/`LargeList` of `Float32|Float64` with `dim` elements per row (required unless the collection uses `CollectionConfig::without_vectors()`);
 - one column per schema attribute, with a compatible Arrow type:
 
 | `AttributeType` | Accepted Parquet / Arrow types |
@@ -24,9 +24,9 @@ One or more Parquet files with:
 | `Uint` | `UInt8/16/32/64` |
 | `Float` | `Float32`, `Float64` |
 | `Bool` | `Boolean` |
-| `StringArray` | list of the string types |
-| `IntArray` | list of `Int8/16/32/64` |
-| `UintArray` | list of `UInt8/16/32/64` |
+| `StringArray` | `List`/`LargeList`/`FixedSizeList` of the string types |
+| `IntArray` | `List`/`LargeList`/`FixedSizeList` of `Int8/16/32/64` |
+| `UintArray` | `List`/`LargeList`/`FixedSizeList` of `UInt8/16/32/64` |
 
 Null attribute values become missing attributes (`Null`).
 
@@ -62,7 +62,8 @@ For vectorless collections, use `BulkImportConfig::new_vectorless(col_cfg, "id",
 
 | Builder | Default | Meaning |
 |---|---|---|
-| `.with_column_map(vec![("parquet_col", "attr_name")])` | map by attribute name | Map differently named Parquet columns to schema attributes. |
+| `.with_column_map(vec![("parquet_col".into(), "attr_name".into())])` | map by attribute name | Map differently named Parquet columns to schema attributes (`Vec<(String, String)>`). |
+| `.with_vector_column(col)` | constructor value | Override the Parquet vector column name on a vectored config. |
 | `.with_on_duplicate_id(p)` | `Error` | `Error` rejects duplicate IDs; `LastWins` keeps the last occurrence. |
 | `.with_fill_factor(f)` | `0.75` | Target ANN leaf fullness in `(0, 1]`. |
 | `.with_train_sample(n)` | `1,000,000` | Vectors sampled to train the ANN clustering tree. |
@@ -95,7 +96,7 @@ println!(
 );
 ```
 
-`bulk_append` creates fresh sealed segments starting at `Manifest.next_segment_id`, tombstones replaced `DocId`s atomically, and either inserts new vectors incrementally into the existing ANN tree or rebuilds the global ANN tree when large batches shift the distribution.
+`bulk_append` creates fresh sealed segments starting at `Manifest.next_segment_id`, tombstones replaced `DocId`s atomically, and either inserts new vectors incrementally into the existing ANN tree or rebuilds the global ANN tree when the incoming docs exceed 30% of the existing live vectors (or the tree was empty).
 
 ---
 
@@ -121,12 +122,14 @@ cargo run --release -p izzydb-bulk --bin izzydb-import -- append \
   --on-duplicate-id last-wins
 
 # 3. Bulk-ingest columns from Parquet into an existing collection
+# (pass --dim/--metric matching a vectored target; omit both for vectorless)
 cargo run --release -p izzydb-bulk --bin izzydb-import -- columns \
   --target /data/my_collection \
   --input scores.parquet \
   --id-column id \
   --columns popularity rank_tier \
-  --mode replace
+  --mode replace \
+  --dim 128 --metric cosine
 ```
 
 Run `izzydb-import --help` or `izzydb-import <subcommand> --help` for all flags.
@@ -145,4 +148,4 @@ ingest_ssts("/data/my_collection", &bundle)?;
 
 ## Failure and Recovery
 
-Ingestion is bracketed by `default[b"\x01bulk_import_v3"]` with `sync = true`. If a crash occurs during SST ingestion, opening the collection fails cleanly with `CorruptedData("incomplete bulk import...")`. For `bulk_import`, delete the target directory and re-run; for `build_ssts`, intermediate target touches never occur until `ingest_ssts`.
+Initial ingestion (`bulk_import` / `ingest_ssts`) is bracketed by `default[b"\x01bulk_import_v3"]` with `sync = true`; if a crash occurs during SST ingestion, opening the collection fails cleanly with `CorruptedData("incomplete bulk import...")`. For `bulk_import`, delete the target directory and re-run; for `build_ssts`, intermediate target touches never occur until `ingest_ssts`. `bulk_append` instead writes new segments in `Building` state before ingesting their SSTs and flips them to `Sealed` in one final transaction, so a crash leaves `Building` segments that `Collection::open` discards automatically while preserving the original collection.

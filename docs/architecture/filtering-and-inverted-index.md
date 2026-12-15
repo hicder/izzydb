@@ -24,15 +24,15 @@ In v2, `AttributeIndex` indexed documents by ANN `(cluster_id, local_id)`, causi
 
 ---
 
-## 2. Schema, Storage Modes & Validation
+## 2. Schema & Validation
 
 Each `AttributeConfig` declares:
 - `name: String` (unique, non-empty)
 - `attr_type: AttributeType` (`String`, `Int`, `Uint`, `Float`, `Bool`, `StringArray`, `IntArray`, `UintArray`)
 - `filterable: bool` (enables inverted index keys in `cf_attr_postings`, live counts `0x06`, zone maps `0x12`, `Filter` predicates, and facets)
 - All attributes are stored uniformly in `cf_rows` (+ sealed `cf_columns` when columnar); there is no per-attribute storage mode. See [column-ingest.md](column-ingest.md) for merge-operator in-place updates.
-- `column: bool` (optional `.with_column(true)` / `.with_column_attribute(...)` to opt non-filterable `Inline` string/array attributes into sealed `cf_columns`; `filterable` attributes and scalar `Bool`/`Int`/`Uint`/`Float` are automatically columnar on seal via `SchemaEntry::is_columnar()`)
-- Optional `FullTextSearchConfig` (`Inline` string/string-array attributes only)
+- `column: bool` (optional `.with_column(true)` / `.with_column_attribute(...)` to opt non-filterable `String` / array attributes into sealed `cf_columns`; `filterable` attributes and scalar `Bool`/`Int`/`Uint`/`Float` are automatically columnar on seal via `SchemaEntry::is_columnar()`)
+- Optional `FullTextSearchConfig` (`String` / `StringArray` attributes only)
 
 Validation rules (`Filter::validate` & `CollectionSchema`):
 - `NaN` floats are rejected everywhere; `-0.0` normalizes to `+0.0`.
@@ -45,7 +45,7 @@ Validation rules (`Filter::validate` & `CollectionSchema`):
 ## 3. Columnar Forward Blocks (`cf_columns`)
 
 While `cf_rows` stores per-row `RowView` v3 directories (fast for multi-attribute point `get` and `RowView::matches_filter`), reading one attribute across many rows uses 256-slot columnar `ColumnBlock`s:
-- **`cf_columns` (`seg BE || attr_id BE || block BE`, 10 B):** built for `Inline` attributes when a segment is sealed (or deferred to `maintenance()`).
+- **`cf_columns` (`seg BE || attr_id BE || block BE`, 10 B):** built for columnar attributes (`SchemaEntry::is_columnar()`) when a segment is sealed (or deferred to `maintenance()`).
 - `AttrReader` abstracts over `cf_columns` (sealed segments) and `cf_rows` (open-segment or deferred-column segments), accelerating `OrderBy`, `RankBy` modifier rescoring, `"docs"` facet passes, and `ColumnFilter` residual verification during ANN `PostFilter` search. Merge operands fold transparently on both paths.
 
 ---
@@ -54,9 +54,9 @@ While `cf_rows` stores per-row `RowView` v3 directories (fast for multi-attribut
 
 Two search-path accelerators sit alongside the value-major index without changing its semantics:
 
-- **Trailing `LeafAttrBlock` (Phase 5):** Every `PackedLeafNode` appends fixed-width `Bool`/`Int`/`Uint`/`Float` values for `filterable` attributes, aligned `0..slot_cap`. `LeafAttrFilter` compiles a scalar filter once into dense predicate nodes and evaluates it directly on each leaf blob the traversal already fetched, so `MaskedTraversal` / `PostFilter` avoid `cf_columns` and posting reads for these predicates. Missing attributes and explicit nulls are absent bits in the column's presence mask. Floats narrow to `f32` when every present value round-trips losslessly. Strings and arrays are never colocated.
+- **Trailing `LeafAttrBlock` (Phase 5):** Every `PackedLeafNode` appends fixed-width `Bool`/`Int`/`Uint`/`Float` values for eligible `filterable` attributes, aligned `0..slot_cap`. `LeafAttrFilter` compiles a scalar filter once into dense predicate nodes and evaluates it directly on each leaf blob the traversal already fetched, so `MaskedTraversal` / `PostFilter` avoid `cf_columns` and posting reads for these predicates. Missing attributes and explicit nulls are absent bits in the column's presence mask. Floats narrow to `f32` when every present value round-trips losslessly. Strings and arrays are never colocated.
 - **`cf_node_summaries` (Phase 5):** Each leaf and internal node has a conservative `(min, max, present_count, value-bloom)` rollup per eligible attribute. `StagedTraversal` can test a child's cached summary before computing its centroid distance or reading `cf_leaf_entries`, and leaf scoring re-checks the exact trailing scalar mask. `complete = false` summaries disable pruning. Summary checks are opt-in (`SearchOptions::with_summary_pruning(true)`) because they help correlated attributes but cost more than they save on uncorrelated ones.
-- **`cf_bsi` (Phase 6, opt-in):** Ordered numeric (`Int`/`Uint`/`Float`) segments may store a per-`(seg, attr, 65,536-row chunk)` bit-sliced index of `value - base`. The planner chooses it for sealed segment classes only when the query range spans at least 1,024 distinct values; a segment without a complete base/presence record falls back to value-major postings. This turns large `Lt`/`Lte`/`Gt`/`Gte` unions into a bounded number of plane intersections. Online construction happens at seal time (`SegmentStore::seal`, or `maintenance()` for deferred columns); bulk import emits the planes directly. `CollectionConfig::with_bit_sliced_index(true)` enables new BSI construction (default off after the Phase 6 measurement gate).
+- **`cf_bsi` (Phase 6, opt-in):** Ordered numeric (`Int`/`Uint`/`Float`) segments may store a per-`(seg, attr, 65,536-row chunk)` bit-sliced index of `value - base`. The planner chooses it for sealed segment classes only when the query range spans at least 1,024 distinct values; a segment without a complete base/presence record falls back to value-major postings. This turns large `Lt`/`Lte`/`Gt`/`Gte` unions into a bounded number of plane intersections. Online construction happens at seal time (`SegmentStore::seal`, or `maintenance()` for deferred columns); bulk import emits the planes directly when `bit_sliced_index` is enabled. `CollectionConfig::with_bit_sliced_index(true)` enables new BSI construction (default off after the Phase 6 measurement gate).
 
 The colocated scalar block and `cf_node_summaries` are maintained automatically by `TxContext::commit`: every dirty leaf is rebuilt in one pass from its stored `RowId`s (`cf_rows`), its scalar block is embedded into the leaf blob, its summary is written to `cf_node_summaries`, and ancestor summaries are rolled up in level order. `Collection::verify_invariants` re-decodes every leaf slot against `cf_rows` and checks every leaf/internal summary against the child rollup.
 
@@ -68,7 +68,7 @@ The colocated scalar block and `cf_node_summaries` are maintained automatically 
 
 - **`cf_attr_postings`:** `attr_id (u16 BE) || type_tag (u8) || encoded_val || seg (u32 BE)` $\to$ `SegPosting` (`0x00` Sparse `[u32; len]` LE for `<= 32` locals; `0x01` `RoaringBitmap`). Prefix extractor: 3 B (`attr_id || type_tag`). Uncompressed (`None`). `SegPostingView` adds zero-allocation `contains(local)` (binary search over sparse/array values, direct container bit tests) and ORs raw serialized containers into a flat `SegBitsetAccum` for `In` / range / `Or` unions.
 - **Sealed posting cache:** `Storage::attr_posting_cache` is a bounded 64 MiB FIFO of decoded sealed-segment bitmaps keyed by the full `(attr_key, seg)` posting key. Entries are immutable snapshots, dropped when the segment retires or when an in-place update touches the attribute (post-commit `AttrPostingCache` invalidation); open-segment postings bypass the cache.
-- **`default[0x06]` / `default[0x07]`:** Global live-doc counts (`u64` LE; deleted at `0`) keyed identically to `(attr_id, [gen], type_tag, encoded_val)`. Gives $O(1)$ cardinality estimation for the query planner, `"global"`/`"complement"` facets, and exact `TotalHits` without scanning postings.
+- **`default[0x06]`:** Global live-doc counts (`u64` LE; deleted at `0`) keyed identically to `(attr_id, type_tag, encoded_val)` (the same value-key prefix as `cf_attr_postings`). Gives $O(1)$ cardinality estimation for the query planner, `"global"`/`"complement"` facets, and exact `TotalHits` without scanning postings.
 - **`default[0x12]` (`ZoneEntry`):** `0x12 || seg (u32 BE) || attr_id (u16 BE) || type_tag (u8)` $\to$ `(min_bytes, max_bytes)` for ordered scalar attributes. Cached in `Storage::zone_cache` to prune segments with zero posting I/O on range predicates.
 - **In-place patches (`SegPostingPatch` merge operands):** `set_columns`, whole-column publish, and in-place document attribute updates (`patch` / `patch_batch` / `update_by_filter` / same-vector `upsert` when no FTS attribute actually changes) remove the row's `LocalId` from its old-value posting and insert it into the new-value posting in the same atomic batch, so value-major scans stay 100% exact with no correction sets. See [column-ingest.md](column-ingest.md).
 
@@ -89,7 +89,7 @@ Every `encoded_val` is **self-delimiting**, so parsers can unambiguously split t
 
 ## 5. Faceting Engine (`crates/izzydb/src/facet/mod.rs`)
 
-Every `filterable = true` attribute supports exact `Terms`, `Ranges`, `Stats`, and `Histogram` facets plus disjunctive `FacetFilterMode` (`ExcludeSelf`, etc.). The [query planner](query-planner.md) chooses a strategy per facet group:
+Every `filterable = true` attribute supports exact facets according to its type (`Terms` on all types, `Ranges` on ordered scalars and arrays, `Stats`/`Histogram` on numeric scalars) plus disjunctive `FacetFilterMode` (`ExcludeSelf`, etc.). The [query planner](query-planner.md) chooses a strategy per facet group:
 
 | Strategy | Trigger | Mechanism |
 |---|---|---|

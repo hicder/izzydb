@@ -24,9 +24,10 @@ Implementation sources:
 |---|---|
 | `context.rs` | `PlanContext`, `SegmentClass`, `AnnShape` |
 | `logical.rs` | `LogicalFilter`, `FilterExpr` normalization |
-| `estimate.rs` | `Estimator`: cardinalities from `0x06`/`0x07` counts and FTS document frequencies |
+| `estimate.rs` | `Estimator`: cardinalities from `0x06` live counts and FTS document frequencies |
 | `cost.rs` | `CostParams`: every threshold, including the `GROUP BY` ones |
 | `rows.rs` | Row-source planning, zone pruning, range and residual access paths |
+| `keys.rs` | Encoded range bounds and key lookup helpers |
 | `query.rs` | `FilterQuery` and the vector, `ORDER BY`, lexical, rank and facet planners |
 | `rank.rs` | Rank-expression shape (`Lexical`, `Rescored`, `Monotone`, `General`) |
 | `physical.rs` | `RowSource`, `PlanNode` and the per-query-kind plans (including `GroupAgg` and `GroupBy`) |
@@ -43,7 +44,7 @@ Planning reads only catalog data: value counts, FTS term records, zone maps and 
 
 ## 3. Row sources
 
-A filter plans to a `RowSource` tree: `AllLive`, `Empty`, `Postings`, `Range`, `Fts`, `Intersect`, `Union`, `Complement`, or a `Residual` over an input.
+A filter plans to a `RowSource` tree: `AllLive`, `Empty`, `Postings`, `Range`, `Fts`, `Intersect`, `Union`, `Complement`, or a `Residual` over an input. Execution uses four wrapper variants: `Filter` (the shared query filter, so both hybrid legs share one materialization), `Input` (rows an enclosing `Adaptive` already produced), `Materialize` (inner source with any residual applied), and `Given` (rows computed before planning, such as full-text matches).
 
 - A predicate whose estimate exceeds the materialization limit, `max(65_536, live_rows / 8)`, becomes a residual.
 - `And` orders children by estimate, intersects what fits under the limit, and leaves the rest as one residual over that seed. `Residual` therefore only appears at the root.
@@ -53,7 +54,7 @@ Access paths are chosen per **segment class** (`open` or `sealed`, with or witho
 
 | Decision | Paths | Rule |
 |---|---|---|
-| Range | `Bsi`, `Postings`, `ZonePruned` | `Bsi` for sealed classes of inline numeric attributes when the range covers at least 1,024 distinct values. Segment metadata does not record BSI presence, so a segment without planes falls back to postings at run time. |
+| Range | `Bsi`, `Postings`, `ZonePruned` | `Bsi` for sealed classes of numeric attributes when the range covers at least 1,024 distinct values. Segment metadata does not record BSI presence, so a segment without planes falls back to postings at run time. |
 | Residual | `ColumnBlocks`, `RowView`, `PostingMembership` | Scalar-only filters read `cf_columns` on columnized segments; everything else reads rows (`RowView`, with merge operands folded transparently by RocksDB). Vector post-filtering prefers posting membership for a single equality or its negation. |
 
 Executing a source yields a `RowOutcome`: `All`, `Empty`, `Rows`, or `Lazy { residual, seed, estimate }`.
@@ -74,7 +75,7 @@ Adaptive {
 }
 ```
 
-A lazy source is sized by its seed. Inside an arm, `Input` refers to the rows already produced, so nothing is read twice. The planner does not yet skip a switch when an estimate is far from its threshold, and materialization does not abort early.
+A lazy source is sized by its seed. Inside an arm, `Input` refers to the rows already produced, so nothing is read twice. `on_all` handles a source that turned out to match every live row, and `on_empty` handles an empty source. The planner does not yet skip a switch when an estimate is far from its threshold, and materialization does not abort early.
 
 | Query | Switch | Arms (default thresholds) |
 |---|---|---|
