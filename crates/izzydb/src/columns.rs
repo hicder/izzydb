@@ -7,7 +7,7 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{AttributeType, CollectionSchema};
 use izzydb_storage::TxContext;
 use izzydb_storage::codec::{RowView, SEG_FLAG_HAS_COLUMNS, SegmentState};
-use izzydb_storage::column::ColumnBlockBuilder;
+use izzydb_storage::column::{ColumnBlockBuilder, DictChunkColumnBuilder};
 
 static FORCE_ROW_FALLBACK: AtomicBool = AtomicBool::new(false);
 
@@ -58,15 +58,30 @@ pub(crate) fn build_segment_columns_in_tx(
 
     if !col_attrs.is_empty() {
         let attr_idx_map = hashbrown_or_vec::AttrSlotMap::new(&col_attrs);
+        let is_dict_attr: Vec<bool> = col_attrs
+            .iter()
+            .map(|&(id, _)| schema.get_by_id(id).is_some_and(|e| e.dictionary))
+            .collect();
 
         let mut cur_block: Option<u32> = None;
-        let mut builders: Vec<ColumnBlockBuilder> = Vec::new();
-        let mut staged: Vec<(AttrId, u32, Vec<u8>)> = Vec::new();
+        let mut builders: Vec<ColumnBlockBuilder> = col_attrs
+            .iter()
+            .map(|&(_, ty)| ColumnBlockBuilder::new(ty))
+            .collect();
+        let mut dict_builders: Vec<Option<DictChunkColumnBuilder>> =
+            (0..col_attrs.len()).map(|_| None).collect();
+        let mut staged_blocks: Vec<(AttrId, u32, Vec<u8>)> = Vec::new();
+        let mut staged_dicts: Vec<(AttrId, u32, Vec<u8>)> = Vec::new();
 
-        let flush_block = |block: u32,
-                           builders: Vec<ColumnBlockBuilder>,
-                           staged: &mut Vec<(AttrId, u32, Vec<u8>)>| {
-            for (&(attr_id, _), b) in col_attrs.iter().zip(builders) {
+        let flush_raw_block = |block: u32,
+                               builders: &mut Vec<ColumnBlockBuilder>,
+                               staged: &mut Vec<(AttrId, u32, Vec<u8>)>| {
+            for (idx, &(attr_id, ty)) in col_attrs.iter().enumerate() {
+                if is_dict_attr[idx] {
+                    builders[idx] = ColumnBlockBuilder::new(ty);
+                    continue;
+                }
+                let b = std::mem::replace(&mut builders[idx], ColumnBlockBuilder::new(ty));
                 if b.present_count() > 0 {
                     staged.push((attr_id, block, b.encode()));
                 }
@@ -76,15 +91,10 @@ pub(crate) fn build_segment_columns_in_tx(
         tx.visit_segment_live_rows_in_tx(seg, |row, bytes| {
             let block = row.block_idx();
             let slot = row.slot();
-            if cur_block != Some(block) {
-                if let Some(prev) = cur_block.replace(block) {
-                    let prev_builders = std::mem::take(&mut builders);
-                    flush_block(prev, prev_builders, &mut staged);
-                }
-                builders = col_attrs
-                    .iter()
-                    .map(|&(_, ty)| ColumnBlockBuilder::new(ty))
-                    .collect();
+            if cur_block != Some(block)
+                && let Some(prev) = cur_block.replace(block)
+            {
+                flush_raw_block(prev, &mut builders, &mut staged_blocks);
             }
             let view = RowView::parse(bytes)?;
             for i in 0..view.len() {
@@ -92,19 +102,60 @@ pub(crate) fn build_segment_columns_in_tx(
                 if let Some(pos) = attr_idx_map.get(attr_id)
                     && let Some(field) = view.get_raw_field(attr_id)?
                 {
-                    builders[pos].set_row_field(slot, field)?;
+                    if is_dict_attr[pos] {
+                        if field.is_null() {
+                            continue;
+                        }
+                        let chunk = block >> 8;
+                        let need_new = dict_builders[pos]
+                            .as_ref()
+                            .is_none_or(|b| b.chunk() != chunk);
+                        if need_new {
+                            if let Some(mut old) = dict_builders[pos].take() {
+                                let (dict_opt, blocks) = old.finish_chunk()?;
+                                for (blk, block_bytes) in blocks {
+                                    staged_blocks.push((attr_id, blk, block_bytes));
+                                }
+                                if let Some((dict_chunk, dict_bytes)) = dict_opt {
+                                    staged_dicts.push((attr_id, dict_chunk, dict_bytes));
+                                }
+                            }
+                            dict_builders[pos] = Some(DictChunkColumnBuilder::new(chunk));
+                        }
+                        dict_builders[pos]
+                            .as_mut()
+                            .unwrap()
+                            .push_row_field(block, slot, field)?;
+                    } else {
+                        builders[pos].set_row_field(slot, field)?;
+                    }
                 }
             }
             Ok(())
         })?;
 
         if let Some(last_block) = cur_block.take() {
-            flush_block(last_block, builders, &mut staged);
+            flush_raw_block(last_block, &mut builders, &mut staged_blocks);
+        }
+        for (pos, opt) in dict_builders.iter_mut().enumerate() {
+            if let Some(mut old) = opt.take() {
+                let attr_id = col_attrs[pos].0;
+                let (dict_opt, blocks) = old.finish_chunk()?;
+                for (blk, block_bytes) in blocks {
+                    staged_blocks.push((attr_id, blk, block_bytes));
+                }
+                if let Some((dict_chunk, dict_bytes)) = dict_opt {
+                    staged_dicts.push((attr_id, dict_chunk, dict_bytes));
+                }
+            }
         }
 
-        blocks_written = staged.len();
-        for (attr_id, block, bytes) in staged {
+        blocks_written = staged_blocks.len();
+        for (attr_id, block, bytes) in staged_blocks {
             tx.put_column_block(seg, attr_id, block, bytes);
+        }
+        for (attr_id, chunk, dict_bytes) in staged_dicts {
+            tx.put_column_dict_encoded(seg, attr_id, chunk, &dict_bytes)?;
         }
     }
 

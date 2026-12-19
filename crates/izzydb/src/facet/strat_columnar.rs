@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use izzydb_core::config::{RowId, SegmentId};
 use izzydb_core::error::Result;
 use izzydb_core::schema::AttributeType;
-use izzydb_storage::codec::RowFieldRef;
+use izzydb_storage::codec::{RowFieldRef, encode_str_ordered};
 use izzydb_storage::column::ColumnBlockView;
 use crate::attr_reader::{AttrReader, ColumnReader, RowStoreReader};
 
@@ -62,6 +62,122 @@ impl AttrAccs {
                     )
                 );
             let collect_elems = !acc.array_ranges.is_empty() || is_array;
+            let is_dict_attr = env
+                .schema
+                .get_by_id(acc.attr_id)
+                .is_some_and(|e| e.dictionary);
+
+            if is_dict_attr && !collect_elems {
+                let mut gi = 0usize;
+                while gi < col_rows.len() {
+                    let first_row = sorted_rows[col_rows[gi]];
+                    let chunk_key = (first_row.seg(), first_row.block_idx() >> 8);
+                    let group_start = gi;
+                    gi += 1;
+                    while gi < col_rows.len() {
+                        let r = sorted_rows[col_rows[gi]];
+                        if (r.seg(), r.block_idx() >> 8) != chunk_key {
+                            break;
+                        }
+                        gi += 1;
+                    }
+                    let group = &col_rows[group_start..gi];
+                    let dict = env
+                        .storage
+                        .get_column_dict(chunk_key.0, acc.attr_id, chunk_key.1)?;
+                    let dict_len = dict.as_ref().map_or(0, |d| d.len());
+                    let use_dense = dict
+                        .as_ref()
+                        .is_some_and(|d| d.len() <= 4096 || group.len() * 4 >= d.len());
+                    let mut dense_counts: Vec<u64> = if use_dense {
+                        vec![0u64; dict_len]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut sparse_counts: HashMap<u32, u64> = HashMap::new();
+                    for &ri in group {
+                        let row = sorted_rows[ri];
+                        let Some(Some(view)) = block_views.get(&(row.seg(), row.block_idx()))
+                        else {
+                            continue;
+                        };
+                        let slot = row.slot();
+                        if !view.is_present(slot) {
+                            continue;
+                        }
+                        acc.present += 1;
+                        if !acc.need_values {
+                            continue;
+                        }
+                        if view.is_dict() {
+                            if dict.is_none() {
+                                return Err(izzydb_core::error::TreeError::CorruptedData(
+                                    "dictionary-encoded ColumnBlock missing chunk dictionary"
+                                        .into(),
+                                ));
+                            }
+                            let code = view.get_dict_code(slot).ok_or_else(|| {
+                                izzydb_core::error::TreeError::CorruptedData(
+                                    "dictionary-encoded ColumnBlock present slot missing code"
+                                        .into(),
+                                )
+                            })?;
+                            if code as usize >= dict_len {
+                                return Err(izzydb_core::error::TreeError::CorruptedData(
+                                    format!(
+                                        "ColumnBlock dictionary code {code} out of range for dictionary of {dict_len} entries"
+                                    ),
+                                ));
+                            }
+                            if use_dense {
+                                dense_counts[code as usize] += 1;
+                            } else {
+                                *sparse_counts.entry(code).or_insert(0) += 1;
+                            }
+                        } else {
+                            view.for_each_encoded_value_with_dict(
+                                slot,
+                                None,
+                                &mut key_buf,
+                                |enc| {
+                                    bump(&mut acc.values, enc, 1);
+                                },
+                            )?;
+                        }
+                    }
+                    if acc.need_values
+                        && let Some(dict) = dict.as_ref()
+                    {
+                        if use_dense {
+                            for (code, count) in dense_counts.iter().enumerate() {
+                                if *count == 0 {
+                                    continue;
+                                }
+                                let bytes = dict.get(code as u32).ok_or_else(|| {
+                                    izzydb_core::error::TreeError::CorruptedData(format!(
+                                        "column dictionary code {code} out of range"
+                                    ))
+                                })?;
+                                key_buf.clear();
+                                encode_str_ordered(bytes, &mut key_buf);
+                                bump(&mut acc.values, &key_buf, *count);
+                            }
+                        } else {
+                            for (code, count) in sparse_counts {
+                                let bytes = dict.get(code).ok_or_else(|| {
+                                    izzydb_core::error::TreeError::CorruptedData(format!(
+                                        "column dictionary code {code} out of range"
+                                    ))
+                                })?;
+                                key_buf.clear();
+                                encode_str_ordered(bytes, &mut key_buf);
+                                bump(&mut acc.values, &key_buf, count);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
 
             for ri in col_rows {
                 let row = sorted_rows[ri];

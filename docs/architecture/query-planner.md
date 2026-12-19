@@ -55,7 +55,7 @@ Access paths are chosen per **segment class** (`open` or `sealed`, with or witho
 | Decision | Paths | Rule |
 |---|---|---|
 | Range | `Bsi`, `Postings`, `ZonePruned` | `Bsi` for sealed classes of numeric attributes when the range covers at least 1,024 distinct values. Segment metadata does not record BSI presence, so a segment without planes falls back to postings at run time. |
-| Residual | `ColumnBlocks`, `RowView`, `PostingMembership` | Scalar-only filters read `cf_columns` on columnized segments; everything else reads rows (`RowView`, with merge operands folded transparently by RocksDB). Vector post-filtering prefers posting membership for a single equality or its negation. |
+| Residual | `ColumnBlocks`, `RowView`, `PostingMembership` | Scalar-only filters read `cf_columns` on columnized segments (dictionary-enabled `String` attributes resolve predicates to dictionary codes/ranges per chunk); everything else reads rows (`RowView`, with merge operands folded transparently by RocksDB). Vector post-filtering prefers posting membership for a single equality or its negation. |
 
 Executing a source yields a `RowOutcome`: `All`, `Empty`, `Rows`, or `Lazy { residual, seed, estimate }`.
 

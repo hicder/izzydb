@@ -5,7 +5,7 @@
 //! [version: u8 = 0x01]
 //! [mode: u8]          // 0 = Patch (overlay listed slots), 1 = Replace (unlisted slots -> Null)
 //! [attr_type: u8]     // AttributeType::as_u8()
-//! [reserved: u8 = 0]
+//! [flags: u8]         // 0x01 = values are u32 LE Dictionary codes (String blocks)
 //! [count: u16 LE]     // number of slot updates (0..=256), strictly sorted by slot ascending
 //! [slots: count * u8]
 //! [present_bits: ceil(count / 8) bytes]  // bit i == 1 -> non-null value follows; 0 -> clear slot
@@ -23,6 +23,8 @@ use super::{ColumnBlockBuilder, ColumnBlockView};
 pub const COLUMN_BLOCK_PATCH_VERSION: u8 = 0x01;
 pub const COLUMN_BLOCK_PATCH_MODE_PATCH: u8 = 0;
 pub const COLUMN_BLOCK_PATCH_MODE_REPLACE: u8 = 1;
+/// Patch flags byte bit: non-null `String` entries are `u32 LE` dictionary codes.
+pub const COLUMN_BLOCK_PATCH_FLAG_DICT_CODE: u8 = 0x01;
 
 /// One decoded `ColumnBlockPatch` operand.
 ///
@@ -38,6 +40,9 @@ pub struct ColumnBlockPatch {
     pub attr_type: AttributeType,
     /// `(slot, value)` updates sorted by slot; `None` clears the slot to `Null`.
     pub entries: Vec<(u8, Option<AttributeValue>)>,
+    /// `true` when non-null `String` entries carry dense dictionary codes encoded as
+    /// `AttributeValue::Uint(code)` rather than raw string bytes.
+    pub dict_codes: bool,
 }
 
 impl ColumnBlockPatch {
@@ -58,6 +63,7 @@ impl ColumnBlockPatch {
             mode_replace: false,
             attr_type,
             entries: map.into_iter().collect(),
+            dict_codes: false,
         }
     }
 
@@ -69,17 +75,51 @@ impl ColumnBlockPatch {
         p
     }
 
+    /// Build a Patch-mode `String` operand carrying `u32` dictionary codes (`None` clears slot).
+    pub fn dict_patch(updates: &[(u8, Option<u32>)]) -> Self {
+        let mut map: BTreeMap<u8, Option<AttributeValue>> = BTreeMap::new();
+        for &(slot, code) in updates {
+            map.insert(
+                slot,
+                code.map(|c| AttributeValue::Uint(c as u64)),
+            );
+        }
+        Self {
+            mode_replace: false,
+            attr_type: AttributeType::String,
+            entries: map.into_iter().collect(),
+            dict_codes: true,
+        }
+    }
+
+    /// Build a Replace-mode `String` operand carrying `u32` dictionary codes.
+    pub fn dict_replace(updates: &[(u8, Option<u32>)]) -> Self {
+        let mut p = Self::dict_patch(updates);
+        p.mode_replace = true;
+        p
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.mode_replace && self.entries.is_empty()
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.dict_codes && self.attr_type != AttributeType::String {
+            return Err(TreeError::InvalidAttribute {
+                name: String::new(),
+                reason: "ColumnBlockPatch dictionary codes require AttributeType::String".into(),
+            });
+        }
         let count = self.entries.len();
         let present_bytes = count.div_ceil(8);
         let mut values = Vec::new();
         for (_, val) in &self.entries {
             if let Some(v) = val {
-                encode_typed_value(self.attr_type, v, &mut values)?;
+                if self.dict_codes {
+                    encode_dict_code_value(v, &mut values)?;
+                } else {
+                    encode_typed_value(self.attr_type, v, &mut values)?;
+                }
             }
         }
         let mut buf = Vec::with_capacity(6 + count + present_bytes + values.len());
@@ -90,7 +130,11 @@ impl ColumnBlockPatch {
             COLUMN_BLOCK_PATCH_MODE_PATCH
         });
         buf.push(self.attr_type.as_u8());
-        buf.push(0);
+        buf.push(if self.dict_codes {
+            COLUMN_BLOCK_PATCH_FLAG_DICT_CODE
+        } else {
+            0
+        });
         buf.extend_from_slice(&(count as u16).to_le_bytes());
         for &(slot, _) in &self.entries {
             buf.push(slot);
@@ -128,9 +172,16 @@ impl ColumnBlockPatch {
             }
         };
         let attr_type = AttributeType::from_u8(bytes[2])?;
-        if bytes[3] != 0 {
+        let flags = bytes[3];
+        if flags & !COLUMN_BLOCK_PATCH_FLAG_DICT_CODE != 0 {
+            return Err(TreeError::CorruptedData(format!(
+                "unknown ColumnBlockPatch flags: {flags:#04x}"
+            )));
+        }
+        let dict_codes = (flags & COLUMN_BLOCK_PATCH_FLAG_DICT_CODE) != 0;
+        if dict_codes && attr_type != AttributeType::String {
             return Err(TreeError::CorruptedData(
-                "ColumnBlockPatch reserved byte non-zero".into(),
+                "ColumnBlockPatch dictionary code flag on non-String attr_type".into(),
             ));
         }
         let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
@@ -166,7 +217,11 @@ impl ColumnBlockPatch {
         let mut entries = Vec::with_capacity(count);
         for (i, slot) in slots.into_iter().enumerate() {
             if (present[i >> 3] >> (i & 7)) & 1 == 1 {
-                let val = decode_typed_value(attr_type, bytes, &mut off)?;
+                let val = if dict_codes {
+                    decode_dict_code_value(bytes, &mut off)?
+                } else {
+                    decode_typed_value(attr_type, bytes, &mut off)?
+                };
                 entries.push((slot, Some(val)));
             } else {
                 entries.push((slot, None));
@@ -181,8 +236,35 @@ impl ColumnBlockPatch {
             mode_replace,
             attr_type,
             entries,
+            dict_codes,
         })
     }
+}
+
+fn encode_dict_code_value(val: &AttributeValue, out: &mut Vec<u8>) -> Result<()> {
+    match val {
+        AttributeValue::Uint(code) if *code <= u32::MAX as u64 => {
+            out.extend_from_slice(&(*code as u32).to_le_bytes());
+            Ok(())
+        }
+        other => Err(TreeError::InvalidAttribute {
+            name: String::new(),
+            reason: format!(
+                "ColumnBlockPatch dictionary code value {other:?} must be Uint <= u32::MAX"
+            ),
+        }),
+    }
+}
+
+fn decode_dict_code_value(bytes: &[u8], off: &mut usize) -> Result<AttributeValue> {
+    if *off + 4 > bytes.len() {
+        return Err(TreeError::CorruptedData(
+            "ColumnBlockPatch dictionary code truncated".into(),
+        ));
+    }
+    let code = u32::from_le_bytes(bytes[*off..*off + 4].try_into().unwrap());
+    *off += 4;
+    Ok(AttributeValue::Uint(code as u64))
 }
 
 fn encode_typed_value(
@@ -318,9 +400,26 @@ fn decode_typed_value(attr_type: AttributeType, bytes: &[u8], off: &mut usize) -
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PatchEncoding {
+    Raw,
+    Dict,
+}
+
+impl PatchEncoding {
+    #[inline]
+    fn of_patch(patch: &ColumnBlockPatch) -> Self {
+        if patch.dict_codes {
+            Self::Dict
+        } else {
+            Self::Raw
+        }
+    }
+}
+
 /// Full merge: fold `operands` (oldest first) into `existing` (an encoded `ColumnBlock`, if
 /// any), always returning a valid encoded block — possibly with `present_count == 0` when
-/// every slot was cleared.
+/// every slot was cleared. Dictionary-coded operands merge without reading any dictionary blob.
 pub fn merge_column_operands(existing: Option<&[u8]>, operands: &[&[u8]]) -> Result<Vec<u8>> {
     if operands.is_empty() {
         return match existing {
@@ -354,38 +453,128 @@ pub fn merge_column_operands(existing: Option<&[u8]>, operands: &[&[u8]]) -> Res
         ));
     }
 
-    // None = inherit, Some(None) = cleared, Some(Some(v)) = set.
+    let mut mode = match &existing_view {
+        Some(view) => {
+            if view.is_dict() {
+                PatchEncoding::Dict
+            } else {
+                PatchEncoding::Raw
+            }
+        }
+        None => PatchEncoding::of_patch(&patches[0]),
+    };
+    let mut keep_existing = existing_view.is_some();
+    // None = inherit (from existing when keep_existing), Some(None) = cleared, Some(Some(v)) = set.
     let mut overlay: [Option<Option<AttributeValue>>; ROW_BLOCK_SIZE] =
         std::array::from_fn(|_| None);
     for patch in &patches {
+        let encoding = PatchEncoding::of_patch(patch);
         if patch.mode_replace {
-            overlay = std::array::from_fn(|_| Some(None));
+            mode = encoding;
+            keep_existing = false;
+            overlay = std::array::from_fn(|_| None);
+        } else if encoding != mode {
+            return Err(TreeError::CorruptedData(
+                "ColumnBlockPatch encoding mismatch with existing block".into(),
+            ));
         }
         for &(slot, ref val) in &patch.entries {
             overlay[slot as usize] = Some(val.clone());
         }
     }
 
-    let mut builder = ColumnBlockBuilder::new(attr_type);
-    for (slot, entry) in overlay.iter().enumerate() {
-        match entry {
-            Some(Some(val)) => builder.set_attr_value(slot as u8, val)?,
-            Some(None) => {}
-            None => {
-                if let Some(view) = &existing_view
-                    && view.is_present(slot as u8)
-                {
-                    let val = view.decode_attr_value(slot as u8)?;
-                    builder.set_attr_value(slot as u8, &val)?;
+    match mode {
+        PatchEncoding::Dict => {
+            if attr_type != AttributeType::String {
+                return Err(TreeError::CorruptedData(
+                    "dictionary-coded ColumnBlockPatch requires String attr_type".into(),
+                ));
+            }
+            let mut present = [0u64; 4];
+            let mut present_count = 0u16;
+            let mut codes = [0u32; ROW_BLOCK_SIZE];
+            if keep_existing {
+                let Some(view) = &existing_view else {
+                    return Err(TreeError::CorruptedData(
+                        "dictionary merge lost existing block".into(),
+                    ));
+                };
+                if !view.is_dict() {
+                    return Err(TreeError::CorruptedData(
+                        "dictionary merge over non-dictionary existing block".into(),
+                    ));
+                }
+                for slot_idx in 0..ROW_BLOCK_SIZE {
+                    let slot = slot_idx as u8;
+                    if view.is_present(slot) {
+                        let code = view.get_dict_code(slot).ok_or_else(|| {
+                            TreeError::CorruptedData(
+                                "dictionary-encoded ColumnBlock present slot missing code".into(),
+                            )
+                        })?;
+                        present[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
+                        present_count += 1;
+                        codes[slot_idx] = code;
+                    }
                 }
             }
+            for (slot_idx, entry) in overlay.iter().enumerate() {
+                let word = slot_idx >> 6;
+                let bit = 1u64 << (slot_idx & 63);
+                match entry {
+                    Some(Some(val)) => {
+                        let code = match val {
+                            AttributeValue::Uint(c) if *c <= u32::MAX as u64 => *c as u32,
+                            other => {
+                                return Err(TreeError::CorruptedData(format!(
+                                    "dictionary ColumnBlockPatch value {other:?} is not a u32 code"
+                                )))
+                            }
+                        };
+                        if (present[word] & bit) == 0 {
+                            present[word] |= bit;
+                            present_count += 1;
+                        }
+                        codes[slot_idx] = code;
+                    }
+                    Some(None) => {
+                        if (present[word] & bit) != 0 {
+                            present[word] &= !bit;
+                            present_count -= 1;
+                        }
+                        codes[slot_idx] = 0;
+                    }
+                    None => {}
+                }
+            }
+            Ok(super::encode_dict_block(present, present_count, &codes))
+        }
+        PatchEncoding::Raw => {
+            let mut builder = ColumnBlockBuilder::new(attr_type);
+            for (slot_idx, entry) in overlay.iter().enumerate() {
+                let slot = slot_idx as u8;
+                match entry {
+                    Some(Some(val)) => builder.set_attr_value(slot, val)?,
+                    Some(None) => {}
+                    None => {
+                        if keep_existing
+                            && let Some(view) = &existing_view
+                            && view.is_present(slot)
+                        {
+                            let val = view.decode_attr_value_with_dict(slot, None)?;
+                            builder.set_attr_value(slot, &val)?;
+                        }
+                    }
+                }
+            }
+            Ok(builder.encode())
         }
     }
-    Ok(builder.encode())
 }
 
 /// Partial merge: collapse `operands` (oldest first) into a single `ColumnBlockPatch`.
-/// A `Replace` operand discards all prior slot updates and makes the combination a `Replace`.
+/// A `Replace` operand discards all prior slot updates and makes the combination a `Replace`,
+/// resetting the encoding mode (raw vs dictionary-code) to match the `Replace` operand.
 pub fn partial_merge_column_operands(operands: &[&[u8]]) -> Result<Vec<u8>> {
     if operands.is_empty() {
         return Err(TreeError::CorruptedData(
@@ -398,16 +587,25 @@ pub fn partial_merge_column_operands(operands: &[&[u8]]) -> Result<Vec<u8>> {
     }
     let attr_type = patches[0].attr_type;
     let mut mode_replace = false;
+    let mut dict_codes = patches[0].dict_codes;
     let mut map: BTreeMap<u8, Option<AttributeValue>> = BTreeMap::new();
-    for patch in patches {
+    for (idx, patch) in patches.into_iter().enumerate() {
         if patch.attr_type != attr_type {
             return Err(TreeError::CorruptedData(
                 "ColumnBlockPatch attr_type mismatch across operands".into(),
             ));
         }
-        if patch.mode_replace {
+        if idx == 0 {
+            mode_replace = patch.mode_replace;
+            dict_codes = patch.dict_codes;
+        } else if patch.mode_replace {
             map.clear();
             mode_replace = true;
+            dict_codes = patch.dict_codes;
+        } else if patch.dict_codes != dict_codes {
+            return Err(TreeError::CorruptedData(
+                "ColumnBlockPatch encoding mismatch across operands".into(),
+            ));
         }
         for (slot, val) in patch.entries {
             map.insert(slot, val);
@@ -417,6 +615,7 @@ pub fn partial_merge_column_operands(operands: &[&[u8]]) -> Result<Vec<u8>> {
         mode_replace,
         attr_type,
         entries: map.into_iter().collect(),
+        dict_codes,
     }
     .encode()
 }
@@ -545,6 +744,10 @@ mod tests {
             .unwrap();
         bad[0] = 9;
         assert!(ColumnBlockPatch::decode(&bad).is_err());
+        let mut bad_flag =
+            ColumnBlockPatch::dict_patch(&[(0, Some(1))]).encode().unwrap();
+        bad_flag[3] = 0x80;
+        assert!(ColumnBlockPatch::decode(&bad_flag).is_err());
     }
 
     #[test]
@@ -564,6 +767,7 @@ mod tests {
             mode_replace: false,
             attr_type: AttributeType::String,
             entries: vec![(0, Some(AttributeValue::Int(7)))],
+            dict_codes: false,
         };
         assert!(mismatched_direct.encode().is_err());
         // Some(Null) is not a typed value; clears use None entries.
@@ -571,7 +775,98 @@ mod tests {
             mode_replace: false,
             attr_type: AttributeType::Int,
             entries: vec![(0, Some(AttributeValue::Null))],
+            dict_codes: false,
         };
         assert!(null_value.encode().is_err());
+    }
+
+    #[test]
+    fn column_patch_dictionary_codes_merge_and_replace() {
+        let p1 = ColumnBlockPatch::dict_patch(&[(1, Some(5)), (3, Some(70_000)), (4, None)]);
+        let p1_bytes = p1.encode().unwrap();
+        assert_eq!(ColumnBlockPatch::decode(&p1_bytes).unwrap(), p1);
+
+        let dict_block = merge_column_operands(None, &[&p1_bytes]).unwrap();
+        let view = ColumnBlockView::parse(&dict_block).unwrap();
+        assert!(view.is_dict());
+        assert_eq!(view.present_count, 2);
+        assert_eq!(view.width, 4);
+        assert_eq!(view.get_dict_code(1), Some(5));
+        assert_eq!(view.get_dict_code(3), Some(70_000));
+
+        let p2 = ColumnBlockPatch::dict_patch(&[(1, None), (2, Some(7))]);
+        let p2_bytes = p2.encode().unwrap();
+        let merged = merge_column_operands(Some(&dict_block), &[&p2_bytes]).unwrap();
+        let v2 = ColumnBlockView::parse(&merged).unwrap();
+        assert!(v2.is_dict());
+        assert_eq!(v2.present_count, 2);
+        assert_eq!(v2.get_dict_code(1), None);
+        assert_eq!(v2.get_dict_code(2), Some(7));
+        assert_eq!(v2.get_dict_code(3), Some(70_000));
+
+        let clear = ColumnBlockPatch::dict_patch(&[(2, None), (3, None)])
+            .encode()
+            .unwrap();
+        let empty = merge_column_operands(Some(&merged), &[&clear]).unwrap();
+        let ev = ColumnBlockView::parse(&empty).unwrap();
+        assert!(ev.is_dict());
+        assert_eq!(ev.present_count, 0);
+        assert_eq!(ev.width, 0);
+
+        // Replace switches encodings cleanly in both directions.
+        let raw_base = block_with(
+            AttributeType::String,
+            &[(1, AttributeValue::String("x".into()))],
+        )
+        .unwrap();
+        let dict_replace = ColumnBlockPatch::dict_replace(&[(2, Some(9))])
+            .encode()
+            .unwrap();
+        let to_dict = merge_column_operands(Some(&raw_base), &[&dict_replace]).unwrap();
+        let dv = ColumnBlockView::parse(&to_dict).unwrap();
+        assert!(dv.is_dict());
+        assert_eq!(dv.present_count, 1);
+        assert_eq!(dv.get_dict_code(2), Some(9));
+        assert!(!dv.is_present(1));
+
+        let raw_replace = ColumnBlockPatch::replace(
+            AttributeType::String,
+            &[(3, AttributeValue::String("y".into()))],
+        )
+        .encode()
+        .unwrap();
+        let to_raw = merge_column_operands(Some(&to_dict), &[&raw_replace]).unwrap();
+        let rv = ColumnBlockView::parse(&to_raw).unwrap();
+        assert!(!rv.is_dict());
+        assert_eq!(rv.present_count, 1);
+        assert_eq!(
+            rv.decode_attr_value(3).unwrap(),
+            AttributeValue::String("y".into())
+        );
+
+        // Partial merge preserves dictionary encoding and rejects mixed non-Replace encodings.
+        let combined = partial_merge_column_operands(&[&p1_bytes, &p2_bytes]).unwrap();
+        let cp = ColumnBlockPatch::decode(&combined).unwrap();
+        assert!(cp.dict_codes);
+        assert!(!cp.mode_replace);
+        let via = merge_column_operands(Some(&dict_block), &[&combined]).unwrap();
+        assert_eq!(via, merged);
+
+        let raw_patch = ColumnBlockPatch::patch(
+            AttributeType::String,
+            &[(1, AttributeValue::String("z".into()))],
+        )
+        .encode()
+        .unwrap();
+        assert!(merge_column_operands(Some(&dict_block), &[&raw_patch]).is_err());
+        assert!(merge_column_operands(Some(&raw_base), &[&p1_bytes]).is_err());
+        assert!(partial_merge_column_operands(&[&dict_block, &raw_patch]).is_err());
+        assert!(partial_merge_column_operands(&[&p1_bytes, &raw_patch]).is_err());
+
+        let reset = partial_merge_column_operands(&[&raw_patch, &dict_replace]).unwrap();
+        let rp = ColumnBlockPatch::decode(&reset).unwrap();
+        assert!(rp.dict_codes && rp.mode_replace);
+        let via = merge_column_operands(Some(&raw_base), &[&reset]).unwrap();
+        assert_eq!(via, to_dict);
     }
 }

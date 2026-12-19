@@ -23,7 +23,7 @@ use izzydb_storage::codec::{
     TAG_FLOAT, TAG_INT, TAG_STRING, TAG_UINT, ZoneEntry, decode_row_entries,
     encode_fts_term_key, extract_index_keys_from_entries, make_posting_key,
 };
-use izzydb_storage::column::ColumnBlockBuilder;
+use izzydb_storage::column::{ColumnBlockBuilder, DictChunkColumnBuilder};
 use izzydb_storage::bsi::{BSI_CHUNK_ROWS, BsiChunkBuilder, ordered_value};
 use izzydb_storage::node::decode_f32_into;
 use izzydb_storage::{
@@ -290,6 +290,10 @@ where
     for (i, &(aid, _)) in col_attrs.iter().enumerate() {
         inline_col_slot.insert(aid, i);
     }
+    let is_dict_col: Vec<bool> = col_attrs
+        .iter()
+        .map(|&(id, _)| schema.get_by_id(id).is_some_and(|e| e.dictionary))
+        .collect();
 
     let bsi_specs: Vec<(AttrId, izzydb_core::schema::AttributeType)> = if coll.config.bit_sliced_index
     {
@@ -338,6 +342,8 @@ where
         .iter()
         .map(|&(_, ty)| ColumnBlockBuilder::new(ty))
         .collect();
+    let mut dict_builders: Vec<Option<DictChunkColumnBuilder>> =
+        (0..col_attrs.len()).map(|_| None).collect();
     let mut dl_blocks: Vec<(DocLenBlock, bool)> =
         vec![(DocLenBlock::default(), false); fts_entries.len()];
 
@@ -386,8 +392,15 @@ where
         stage_batch.put_doc_id_block(target_seg, blk, doc_id_blk);
         *doc_id_blk = [0u64; ROW_BLOCK_SIZE];
 
-        for (&(attr_id, ty), b) in col_attrs.iter().zip(col_builders.iter_mut()) {
+        for (idx, (&(attr_id, ty), b)) in col_attrs
+            .iter()
+            .zip(col_builders.iter_mut())
+            .enumerate()
+        {
             let old_b = std::mem::replace(b, ColumnBlockBuilder::new(ty));
+            if is_dict_col[idx] {
+                continue;
+            }
             if old_b.present_count() > 0 {
                 stage_batch.put_column_block(
                     &izzydb_storage::codec::column_key(target_seg, attr_id, blk),
@@ -560,7 +573,37 @@ where
                     if let Some(&pos) = inline_col_slot.get(&aid)
                         && let Some(field) = view.get_raw_field(aid)?
                     {
-                        col_builders[pos].set_row_field(slot, field)?;
+                        if is_dict_col[pos] {
+                            if field.is_null() {
+                                continue;
+                            }
+                            let chunk = blk >> 8;
+                            let need_new = dict_builders[pos]
+                                .as_ref()
+                                .is_none_or(|b| b.chunk() != chunk);
+                            if need_new {
+                                if let Some(mut old) = dict_builders[pos].take() {
+                                    let (dict_opt, blocks) = old.finish_chunk()?;
+                                    for (b, bytes) in blocks {
+                                        stage_batch.put_column_block(
+                                            &izzydb_storage::codec::column_key(target_seg, aid, b),
+                                            &bytes,
+                                        );
+                                    }
+                                    if let Some((c, dbytes)) = dict_opt {
+                                        stage_batch.put_column_dict(target_seg, aid, c, &dbytes);
+                                    }
+                                }
+                                dict_builders[pos] =
+                                    Some(DictChunkColumnBuilder::new(chunk));
+                            }
+                            dict_builders[pos]
+                                .as_mut()
+                                .unwrap()
+                                .push_row_field(blk, slot, field)?;
+                        } else {
+                            col_builders[pos].set_row_field(slot, field)?;
+                        }
                     }
                 }
             }
@@ -617,6 +660,21 @@ where
         &mut fts_dl_written,
         &mut stage_batch,
     );
+    for (pos, opt) in dict_builders.iter_mut().enumerate() {
+        if let Some(mut old) = opt.take() {
+            let aid = col_attrs[pos].0;
+            let (dict_opt, blocks) = old.finish_chunk()?;
+            for (b, bytes) in blocks {
+                stage_batch.put_column_block(
+                    &izzydb_storage::codec::column_key(target_seg, aid, b),
+                    &bytes,
+                );
+            }
+            if let Some((c, dbytes)) = dict_opt {
+                stage_batch.put_column_dict(target_seg, aid, c, &dbytes);
+            }
+        }
+    }
     if dim > 0
         && let Some(blob) = vec_chunk_builder.finish()
     {

@@ -1,19 +1,21 @@
 //! Inline attribute and column verification.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use roaring::RoaringBitmap;
 use izzydb_core::config::{
-    AttrId, DocId, RowId, SegmentId,
+    AttrId, DocId, ROW_BLOCK_SIZE, RowId, SegmentId,
 };
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::rowset::Liveness;
 use izzydb_core::schema::{AttributeType, CollectionSchema};
 use izzydb_storage::codec::{
-    ATTR_COUNT_TAG,
+    ATTR_COUNT_TAG, COLUMN_DICT_CHUNK_BLOCKS,
     SEG_FLAG_HAS_COLUMNS, SegPosting, TAG_BOOL,
-    TAG_PRESENT, ZoneEntry, decode_row_entries, extract_index_keys_from_entries, make_posting_key, split_posting_key, RowView,
+    TAG_PRESENT, ZoneEntry, decode_column_dict_key, decode_row_entries,
+    extract_index_keys_from_entries, is_column_dict_key, make_posting_key, split_posting_key, RowView,
 };
-use izzydb_storage::column::ColumnBlockView;
+use izzydb_storage::column::{ColumnBlockView, ColumnDict};
 use izzydb_storage::leaf_attrs::{
     LeafAttrSpec, LeafAttrValue, LeafAttrView, NodeSummary,
 };
@@ -120,7 +122,14 @@ pub(super) fn verify_inline_attributes_and_columns(
         .map(|e| (e.id, e.attr_type))
         .collect();
     if !col_attrs.is_empty() {
+        let dict_attr_ids: std::collections::HashSet<AttrId> = schema
+            .entries()
+            .iter()
+            .filter(|e| e.dictionary)
+            .map(|e| e.id)
+            .collect();
         let mut col_blocks: HashMap<(SegmentId, AttrId, u32), Vec<u8>> = HashMap::new();
+        let mut col_dicts: HashMap<(SegmentId, AttrId, u32), Arc<ColumnDict>> = HashMap::new();
         storage.visit_cf_raw(CF_COLUMNS, |k, v| {
             if k.len() != 10 {
                 return Err(TreeError::InvariantViolation(
@@ -137,12 +146,78 @@ pub(super) fn verify_inline_attributes_and_columns(
                 )));
             };
             if entry.is_visible() {
-                let aid = u16::from_be_bytes([k[4], k[5]]);
-                let blk = u32::from_be_bytes(k[6..10].try_into().unwrap());
-                col_blocks.insert((seg, aid, blk), v.to_vec());
+                if is_column_dict_key(k) {
+                    let (_, aid, chunk) = decode_column_dict_key(k)?;
+                    if !dict_attr_ids.contains(&aid) {
+                        return Err(TreeError::InvariantViolation(format!(
+                            "cf_columns dictionary key for non-dictionary attribute {aid} in segment {seg}"
+                        )));
+                    }
+                    let chunk_rows = COLUMN_DICT_CHUNK_BLOCKS * ROW_BLOCK_SIZE as u32;
+                    let row_count = entry.meta.row_count;
+                    if row_count == 0
+                        || chunk >= row_count.div_ceil(chunk_rows)
+                    {
+                        return Err(TreeError::InvariantViolation(format!(
+                            "cf_columns dictionary chunk {chunk} out of range for seg {seg} with {row_count} rows"
+                        )));
+                    }
+                    let dict = ColumnDict::parse(v).map_err(|e| {
+                        TreeError::InvariantViolation(format!(
+                            "invalid cf_columns dictionary at seg {seg} attr {aid} chunk {chunk}: {e}"
+                        ))
+                    })?;
+                    col_dicts.insert((seg, aid, chunk), Arc::new(dict));
+                } else {
+                    let aid = u16::from_be_bytes([k[4], k[5]]);
+                    let blk = u32::from_be_bytes(k[6..10].try_into().unwrap());
+                    col_blocks.insert((seg, aid, blk), v.to_vec());
+                }
             }
             Ok(())
         })?;
+
+        // Structurally validate every visible dictionary-coded block: its attribute must be
+        // dictionary-enabled and every present slot's code must resolve in the chunk dictionary.
+        for (&(seg, aid, blk), bytes) in &col_blocks {
+            let Some(seg_entry) = seg_snap.segments.get(&seg) else {
+                continue;
+            };
+            if (seg_entry.meta.flags & SEG_FLAG_HAS_COLUMNS) == 0 {
+                continue;
+            }
+            let bv = ColumnBlockView::parse(bytes)?;
+            if !bv.is_dict() {
+                continue;
+            }
+            if !dict_attr_ids.contains(&aid) {
+                return Err(TreeError::InvariantViolation(format!(
+                    "dictionary-encoded cf_columns block for non-dictionary attribute {aid} at seg {seg} block {blk}"
+                )));
+            }
+            let dict = col_dicts.get(&(seg, aid, blk >> 8)).ok_or_else(|| {
+                TreeError::InvariantViolation(format!(
+                    "dictionary-encoded cf_columns block at seg {seg} attr {aid} block {blk} missing chunk dictionary"
+                ))
+            })?;
+            for slot in 0..ROW_BLOCK_SIZE {
+                let slot_u8 = slot as u8;
+                if !bv.is_present(slot_u8) {
+                    continue;
+                }
+                let code = bv.get_dict_code(slot_u8).ok_or_else(|| {
+                    TreeError::InvariantViolation(format!(
+                        "dictionary-encoded cf_columns block at seg {seg} attr {aid} block {blk} slot {slot} missing code"
+                    ))
+                })?;
+                if dict.get(code).is_none() {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "cf_columns dictionary code {code} out of range at seg {seg} attr {aid} block {blk} slot {slot} (dict len {})",
+                        dict.len()
+                    )));
+                }
+            }
+        }
 
         for (&row, (_, raw_bytes)) in live_rows {
             let Some(seg_entry) = seg_snap.segments.get(&row.seg()) else {
@@ -158,10 +233,17 @@ pub(super) fn verify_inline_attributes_and_columns(
                 let row_val = view.decode_field(aid)?;
                 let col_val = if let Some(bbytes) = col_blocks.get(&(row.seg(), aid, blk)) {
                     let bv = ColumnBlockView::parse(bbytes)?;
-                    if bv.is_present(slot) {
-                        Some(bv.decode_attr_value(slot)?)
-                    } else {
+                    if !bv.is_present(slot) {
                         None
+                    } else if bv.is_dict() {
+                        let dict = col_dicts.get(&(row.seg(), aid, blk >> 8)).ok_or_else(|| {
+                            TreeError::InvariantViolation(format!(
+                                "dictionary-encoded cf_columns block at {row:?} attr_id={aid} missing chunk dictionary"
+                            ))
+                        })?;
+                        Some(bv.decode_attr_value_with_dict(slot, Some(dict.as_ref()))?)
+                    } else {
+                        Some(bv.decode_attr_value(slot)?)
                     }
                 } else {
                     None

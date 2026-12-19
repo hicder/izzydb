@@ -42,4 +42,9 @@ pub const SEGMENT_META_BYTES: usize = 44;
 pub const SEG_FLAG_HAS_COLUMNS: u8 = 0x01;
 pub const SEG_FLAG_HAS_VECTORS: u8 = 0x02;
 
+/// Number of 256-row `cf_columns` blocks covered by one chunk dictionary (65,536 rows).
+pub const COLUMN_DICT_CHUNK_BLOCKS: u32 = 256;
+/// High-bit sentinel in the 4-byte `block` field marking a chunk dictionary key.
+pub const COLUMN_DICT_KEY_BIT: u32 = 0x8000_0000;
+
 // ---------------------------------------------------------------------------

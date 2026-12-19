@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 use izzydb::metric::l2_squared;
 use izzydb::{
-    AttributeType, AttributeValue, Attributes, Collection, CollectionConfig,
+    AttributeConfig, AttributeType, AttributeValue, Attributes, Collection, CollectionConfig,
     ColumnDuplicatePolicy, ColumnWriteMode, DistanceMetric, DocId, Document, DocumentPatch,
     FacetSpec, Filter, FullTextSearchConfig, MaintenanceOptions, OrderBySpec, RankBy,
     ScalarValue, SearchOptions, TreeConfig,
@@ -40,7 +40,11 @@ fn build_model_config(with_vectors: bool, seal_rows: u32) -> CollectionConfig {
         .with_attribute("note", AttributeType::String, false)
         .with_fts_attribute("body", AttributeType::String, false, FullTextSearchConfig::default())
         .with_attribute("pop", AttributeType::Int, true)
-        .with_attribute("badge", AttributeType::String, true);
+        .with_attribute_config(
+            AttributeConfig::new("badge", AttributeType::String)
+                .filterable(true)
+                .with_dictionary(true),
+        );
     cfg
 }
 

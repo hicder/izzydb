@@ -203,6 +203,30 @@ impl Storage {
             .map_err(map_db_err)
     }
 
+    /// Whether any committed `cf_columns` data block exists for `(seg, attr_id, chunk)`.
+    pub fn column_chunk_has_blocks(
+        &self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+    ) -> Result<bool> {
+        let block_span = crate::codec::COLUMN_DICT_CHUNK_BLOCKS;
+        let start_block = chunk.saturating_mul(block_span);
+        let end_block = chunk.saturating_add(1).saturating_mul(block_span);
+        let start = column_key(seg, attr_id, start_block);
+        let end = column_key(seg, attr_id, end_block);
+        let cf = self.cf(CF_COLUMNS)?;
+        let mut iter = self.db.iterator_cf(
+            cf,
+            IteratorMode::From(&start, rocksdb::Direction::Forward),
+        );
+        if let Some(item) = iter.next() {
+            let (key, _) = item.map_err(map_db_err)?;
+            return Ok(key.as_ref() < &end[..]);
+        }
+        Ok(false)
+    }
+
     /// Batch pinned `multi_get` against `cf_columns` for `(seg, attr_id, block)` keys.
     /// When `sorted_input` is true, `keys` must be in ascending `(seg, attr_id, block)` order.
     pub fn multi_get_column_blocks_pinned(

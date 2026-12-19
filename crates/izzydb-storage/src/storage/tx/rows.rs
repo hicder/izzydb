@@ -64,7 +64,9 @@ impl <'a> TxContext<'a> {
         block: u32,
         bytes: Vec<u8>,
     ) {
-        self.dirty_columns.insert(column_key(seg, attr_id, block), bytes);
+        let key = column_key(seg, attr_id, block);
+        self.dirty_column_patches.remove(&key);
+        self.dirty_columns.insert(key, bytes);
     }
 
     /// Visit every live (non-tombstoned, non-deleted) row in `seg` in ascending `RowId` order,

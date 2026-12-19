@@ -92,7 +92,7 @@ Over time, tombstones accumulate in sealed segments and sparse deletions leave u
 
 1. **Pre-flight & Recovery:** Any leftover `Building` segment from a crashed prior compaction run is deleted via `drop_segments` before starting.
 2. **Step A (Build target segment — invisible):**
-   - Allocates one target segment (`SegmentState::Building`), copying all live rows (`cf_rows` — iterator folds any merge operands into base values — `cf_vector_chunks`, `cf_rabitq_codes`, `cf_columns`, `cf_bsi` when enabled), live `cf_attr_postings` / `0x12` zones, and FTS blocks into dense `0..M` locals.
+   - Allocates one target segment (`SegmentState::Building`), copying all live rows (`cf_rows` — iterator folds any merge operands into base values — `cf_vector_chunks`, `cf_rabitq_codes`, `cf_columns` rebuilt per 256-row block or per 65,536-row dictionary chunk for dictionary-enabled `String` attributes, `cf_bsi` when enabled), live `cf_attr_postings` / `0x12` zones, and FTS blocks into dense `0..M` locals.
    - Commits Step A so `Building` rows exist durably while source segments are still live.
 3. **Step B (Atomic cutover):**
    - Atomically switches `target` from `Building -> Sealed`, updates `cf_id_map` for every moved `DocId`, and marks source segments as `SegmentState::Forwarding { forward_target, forward_base, forwarded_at_epoch }`. Their `0x10` tombstones stay intact because rank-based forwarding still needs them; after the pass, `retire_eligible_forwarding_segments` retires eligible sources (immediately for vectorless collections, otherwise once `vacuum_epoch` advances) and range-deletes their keys.

@@ -8,13 +8,13 @@ use izzydb_core::schema::{
     AttributeType, AttributeValue, Attributes, CollectionSchema, SchemaEntry,
 };
 use izzydb_storage::codec::{
-    RowView, SEG_FLAG_HAS_COLUMNS, SegmentState, extract_index_keys_for_attr, make_posting_key,
-    ordered_type_tag,
+    RawScalar, RowFieldRef, RowView, SEG_FLAG_HAS_COLUMNS, SegmentState,
+    extract_index_keys_for_attr, make_posting_key, ordered_type_tag,
 };
-use izzydb_storage::LeafVisitAction;
+use izzydb_storage::column::{ColumnBlockBuilder, ColumnDict};
 use izzydb_storage::leaf_attrs::LeafAttrSpec;
 use izzydb_storage::node::LeafNodeView;
-use izzydb_storage::TxContext;
+use izzydb_storage::{DictCodeOutcome, LeafVisitAction, TxContext};
 
 use crate::bsi::bsi_specs;
 use crate::collection::Collection;
@@ -59,10 +59,22 @@ fn read_old_value(
         return match bytes {
             Some(bytes) => {
                 let view = izzydb_storage::ColumnBlockView::parse(&bytes)?;
-                if view.is_present(row.slot()) {
-                    view.decode_attr_value(row.slot())
-                } else {
+                if !view.is_present(row.slot()) {
                     Ok(AttributeValue::Null)
+                } else if view.is_dict() {
+                    let code = view.get_dict_code(row.slot()).ok_or_else(|| {
+                        TreeError::CorruptedData(
+                            "dictionary-encoded ColumnBlock present slot missing code".into(),
+                        )
+                    })?;
+                    let chunk = row.block_idx() >> 8;
+                    let raw = tx.column_dict_entry(row.seg(), entry.id, chunk, code)?;
+                    let text = String::from_utf8(raw).map_err(|e| {
+                        TreeError::CorruptedData(format!("column dictionary utf8: {e}"))
+                    })?;
+                    Ok(AttributeValue::String(text))
+                } else {
+                    view.decode_attr_value(row.slot())
                 }
             }
             None => Ok(AttributeValue::Null),
@@ -76,6 +88,155 @@ fn read_old_value(
         }
         None => Ok(AttributeValue::Null),
     }
+}
+
+/// Stage one dictionary-enabled `String` column cell update, appending unseen strings to the
+/// chunk dictionary or materializing this block to raw when dictionary limits overflow.
+fn stage_dictionary_column_change(
+    tx: &mut TxContext<'_>,
+    entry: &SchemaEntry,
+    row: RowId,
+    new_val: &AttributeValue,
+    ctx: &mut CellChangeCtx,
+) -> Result<()> {
+    let seg = row.seg();
+    let attr_id = entry.id;
+    let block = row.block_idx();
+    let slot = row.slot();
+    let chunk = block >> 8;
+    let effective_bytes = tx.get_column_block_bytes(seg, attr_id, block)?;
+    let effective_view = match &effective_bytes {
+        Some(bytes) => Some(izzydb_storage::ColumnBlockView::parse(bytes)?),
+        None => None,
+    };
+    let dict_path = match &effective_view {
+        Some(view) => view.is_dict(),
+        None => {
+            tx.column_dict_exists(seg, attr_id, chunk)?
+                || (matches!(new_val, AttributeValue::String(_))
+                    && !tx.column_chunk_has_blocks(seg, attr_id, chunk)?)
+        }
+    };
+    if !dict_path {
+        tx.stage_column_patch(seg, attr_id, block, entry.attr_type, slot, new_val.clone());
+        return Ok(());
+    }
+    ctx.touched_dict_chunks.insert((seg, attr_id, chunk));
+    match new_val {
+        AttributeValue::Null => {
+            tx.stage_column_dict_code_patch(seg, attr_id, block, entry.attr_type, slot, None);
+            Ok(())
+        }
+        AttributeValue::String(s) => {
+            match tx.lookup_or_append_column_dict_code(seg, attr_id, chunk, s)? {
+                DictCodeOutcome::Found(code) | DictCodeOutcome::Appended(code) => {
+                    tx.stage_column_dict_code_patch(
+                        seg,
+                        attr_id,
+                        block,
+                        entry.attr_type,
+                        slot,
+                        Some(code),
+                    );
+                    Ok(())
+                }
+                DictCodeOutcome::Overflow => {
+                    materialize_dict_block_raw(
+                        tx,
+                        entry,
+                        row,
+                        new_val,
+                        effective_bytes.as_deref(),
+                    )
+                }
+                DictCodeOutcome::Missing => {
+                    // No blocks existed in this chunk and no dictionary existed yet (e.g., an
+                    // all-null chunk): create a fresh dictionary for this block's first value.
+                    let mut dict = ColumnDict::new();
+                    let code = dict.append(s.as_bytes())?;
+                    tx.put_column_dict(seg, attr_id, chunk, dict);
+                    tx.stage_column_dict_code_patch(
+                        seg,
+                        attr_id,
+                        block,
+                        entry.attr_type,
+                        slot,
+                        Some(code),
+                    );
+                    Ok(())
+                }
+            }
+        }
+        _ => Err(TreeError::InvalidAttribute {
+            name: entry.name.clone(),
+            reason: "dictionary-encoded String column received a non-string value".into(),
+        }),
+    }
+}
+
+/// Decode an effective dictionary-coded block into a raw `String` block, apply `new_val` at
+/// `row.slot()`, and stage the raw block put (replacing any earlier dictionary-code patches).
+fn materialize_dict_block_raw(
+    tx: &mut TxContext<'_>,
+    entry: &SchemaEntry,
+    row: RowId,
+    new_val: &AttributeValue,
+    effective_bytes: Option<&[u8]>,
+) -> Result<()> {
+    let seg = row.seg();
+    let attr_id = entry.id;
+    let block = row.block_idx();
+    let slot = row.slot();
+    let chunk = block >> 8;
+    let dict = tx.get_column_dict_snapshot(seg, attr_id, chunk)?;
+    let effective_view = match effective_bytes {
+        Some(bytes) => Some(izzydb_storage::ColumnBlockView::parse(bytes)?),
+        None => None,
+    };
+    let mut builder = ColumnBlockBuilder::new(AttributeType::String);
+    for slot_idx in 0..256u16 {
+        let s = slot_idx as u8;
+        if s == slot {
+            if let AttributeValue::String(text) = new_val {
+                builder.set_row_field(
+                    s,
+                    RowFieldRef::Scalar(RawScalar::Str(text.as_bytes())),
+                )?;
+            }
+            continue;
+        }
+        if let Some(view) = &effective_view
+            && view.is_present(s)
+        {
+            let bytes: &[u8] = if view.is_dict() {
+                let dict = dict.as_ref().ok_or_else(|| {
+                    TreeError::CorruptedData(format!(
+                        "missing chunk dictionary for dictionary-encoded block at seg {seg} attr {attr_id} block {block}"
+                    ))
+                })?;
+                let code = view.get_dict_code(s).ok_or_else(|| {
+                    TreeError::CorruptedData(
+                        "dictionary-encoded ColumnBlock present slot missing code".into(),
+                    )
+                })?;
+                dict.get(code).ok_or_else(|| {
+                    TreeError::CorruptedData(format!(
+                        "column dictionary code {code} out of range for seg {seg} attr {attr_id} chunk {chunk}"
+                    ))
+                })?
+            } else {
+                view.get_str(s).ok_or_else(|| {
+                    TreeError::CorruptedData(
+                        "present raw string column slot missing bytes".into(),
+                    )
+                })?
+            };
+            builder.set_row_field(s, RowFieldRef::Scalar(RawScalar::Str(bytes)))?;
+        }
+    }
+    let raw_bytes = builder.encode();
+    tx.put_column_block(seg, attr_id, block, raw_bytes);
+    Ok(())
 }
 
 /// Side effects accumulated while staging cell changes, flushed before commit.
@@ -96,6 +257,8 @@ pub(crate) struct CellChangeCtx {
     pub leaf_rows: Vec<RowId>,
     /// Filterable attributes touched (for posting-cache invalidation after commit).
     pub filterable_attrs: BTreeSet<AttrId>,
+    /// `(seg, attr_id, 65,536-row chunk)` dictionary chunks touched (invalidated post-commit).
+    pub touched_dict_chunks: BTreeSet<(SegmentId, AttrId, u32)>,
 }
 
 /// Stage in-place changes for one live `row`.
@@ -135,14 +298,18 @@ pub(crate) fn apply_cell_changes_in_tx(
 
         tx.stage_row_patch(row, attr_id, new_val.clone());
         if from_columns && entry.is_columnar() {
-            tx.stage_column_patch(
-                row.seg(),
-                attr_id,
-                row.block_idx(),
-                entry.attr_type,
-                row.slot(),
-                new_val.clone(),
-            );
+            if entry.dictionary {
+                stage_dictionary_column_change(tx, entry, row, new_val, ctx)?;
+            } else {
+                tx.stage_column_patch(
+                    row.seg(),
+                    attr_id,
+                    row.block_idx(),
+                    entry.attr_type,
+                    row.slot(),
+                    new_val.clone(),
+                );
+            }
         }
 
         if entry.filterable {
@@ -357,13 +524,16 @@ pub(crate) fn mark_affected_leaves_dirty(
     Ok(())
 }
 
-/// Invalidate cached postings for every filterable attribute touched in `ctx`.
+/// Invalidate cached postings and chunk dictionaries touched in `ctx`.
 pub(crate) fn invalidate_touched_postings(
     storage: &izzydb_storage::Storage,
     ctx: &CellChangeCtx,
 ) {
     for &attr_id in &ctx.filterable_attrs {
         storage.invalidate_attr_postings(attr_id);
+    }
+    for &(seg, attr_id, chunk) in &ctx.touched_dict_chunks {
+        storage.invalidate_column_dict(seg, attr_id, chunk);
     }
 }
 

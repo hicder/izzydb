@@ -1334,3 +1334,163 @@ fn test_columns_parquet_import() {
     );
     assert!(!col.get(2).unwrap().unwrap().attributes.contains_key("popularity"));
 }
+
+#[test]
+fn test_dictionary_encoded_column_bulk_import_and_append() {
+    use std::collections::HashMap;
+    use izzydb::codec::is_column_dict_key;
+    use izzydb::{AttributeConfig, SegmentConfig};
+
+    let dir = TempDir::new().unwrap();
+    let cfg = CollectionConfig::without_vectors()
+        .with_segment_config(SegmentConfig {
+            seal_rows: 64,
+            defer_column_build: false,
+        })
+        .with_attribute_config(
+            AttributeConfig::new("category", AttributeType::String)
+                .filterable(true)
+                .with_dictionary(true),
+        )
+        .with_attribute("rank", AttributeType::Int, true);
+
+    let write_file = |path: &Path, rows: &[(u64, &str, i64)]| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::UInt64, false),
+            Field::new("category", DataType::Utf8, true),
+            Field::new("rank", DataType::Int64, true),
+        ]));
+        let mut id_b = UInt64Builder::new();
+        let mut cat_b = StringBuilder::new();
+        let mut rank_b = Int64Builder::new();
+        for &(id, cat, rank) in rows {
+            id_b.append_value(id);
+            cat_b.append_value(cat);
+            rank_b.append_value(rank);
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(id_b.finish()),
+                Arc::new(cat_b.finish()),
+                Arc::new(rank_b.finish()),
+            ],
+        )
+        .unwrap();
+        let mut w = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    };
+
+    const CATS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
+    let imported: Vec<(u64, &str, i64)> = (1..=150u64)
+        .map(|id| (id, CATS[(id as usize) % CATS.len()], (id as i64 * 37) % 100))
+        .collect();
+    let appended: Vec<(u64, &str, i64)> = (151..=210u64)
+        .map(|id| (id, CATS[(id as usize) % CATS.len()], (id as i64 * 37) % 100))
+        .collect();
+    let pq1 = dir.path().join("dict1.parquet");
+    let pq2 = dir.path().join("dict2.parquet");
+    write_file(&pq1, &imported);
+    write_file(&pq2, &appended);
+
+    let target = dir.path().join("dict_db");
+    let rep = bulk_import(
+        &target,
+        &[pq1],
+        BulkImportConfig::new_vectorless(cfg.clone(), "id", dir.path().join("w1"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep.docs_imported, 150);
+    let app = bulk_append(
+        &target,
+        &[pq2],
+        BulkImportConfig::new_vectorless(cfg.clone(), "id", dir.path().join("w2"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    assert_eq!(app.docs_appended, 60);
+
+    let mut col = Collection::open(&target, cfg.clone()).unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(col.len(), 210);
+    let mut dict_keys = 0usize;
+    col.storage()
+        .visit_cf_raw("cf_columns", |k, _| {
+            if is_column_dict_key(k) {
+                dict_keys += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(dict_keys >= 3, "expected one dictionary per sealed segment chunk");
+
+    let all_cats = [imported.clone(), appended.clone()].concat();
+    let expected_ids = |cat: &str| -> Vec<u64> {
+        let mut ids: Vec<u64> = all_cats
+            .iter()
+            .filter(|(_, c, _)| *c == cat)
+            .map(|(id, _, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    for cat in CATS {
+        assert_eq!(
+            col.resolve_filter_doc_ids(&Filter::Eq("category".into(), cat.into()))
+                .unwrap(),
+            expected_ids(cat)
+        );
+        assert_eq!(
+            col.resolve_filter_doc_ids(&Filter::In(
+                "category".into(),
+                vec![cat.into()]
+            ))
+            .unwrap(),
+            expected_ids(cat)
+        );
+    }
+    let facet = col
+        .facet(None, &[FacetSpec::terms("category").with_limit(10)])
+        .unwrap();
+    let got: HashMap<String, u64> = facet
+        .terms("category")
+        .unwrap()
+        .buckets
+        .iter()
+        .map(|b| match &b.value {
+            izzydb::ScalarValue::String(s) => (s.clone(), b.count),
+            other => panic!("unexpected bucket {other:?}"),
+        })
+        .collect();
+    let mut want = HashMap::new();
+    for (_, cat, _) in &all_cats {
+        *want.entry((*cat).to_owned()).or_insert(0u64) += 1;
+    }
+    assert_eq!(got, want);
+
+    // Point update and reopen preserve dictionary-encoded bulk segments.
+    col.set_columns(5, {
+        let mut a = Attributes::new();
+        a.insert("category".into(), "fresh-bulk-write".into());
+        a
+    })
+    .unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Eq("category".into(), "fresh-bulk-write".into()))
+            .unwrap(),
+        vec![5]
+    );
+    drop(col);
+    let col = Collection::open(&target, cfg).unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Eq("category".into(), "fresh-bulk-write".into()))
+            .unwrap(),
+        vec![5]
+    );
+}
