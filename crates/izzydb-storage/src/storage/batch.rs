@@ -195,6 +195,21 @@ impl<'a> StorageBatch<'a> {
         self.put_cf(CF_COLUMNS, key, bytes);
     }
 
+    /// Put a chunk dictionary blob for `(seg, attr_id, chunk)` into `cf_columns`.
+    pub fn put_column_dict(
+        &mut self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+        bytes: &[u8],
+    ) {
+        self.put_cf(
+            CF_COLUMNS,
+            &crate::codec::column_dict_key(seg, attr_id, chunk),
+            bytes,
+        );
+    }
+
     fn merge_cf(&mut self, cf_name: &str, key: &[u8], operand: &[u8]) {
         let cf = self.storage.db.cf_handle(cf_name).unwrap();
         self.batch.merge_cf(cf, key, operand);

@@ -499,6 +499,9 @@ impl<'a> TxContext<'a> {
         for (key, bytes) in &self.dirty_columns {
             batch.put_column_block(key, bytes);
         }
+        for (&(seg, attr_id, chunk), dict) in &self.dirty_column_dicts {
+            batch.put_column_dict(seg, attr_id, chunk, &dict.encode());
+        }
     }
 
     fn stage_merge_patches(&self, batch: &mut StorageBatch<'_>) -> Result<()> {
@@ -511,15 +514,42 @@ impl<'a> TxContext<'a> {
             let operand = crate::codec::encode_row_patch(&pairs)?;
             batch.merge_row(row, &operand);
         }
-        for (key, (attr_type, slots)) in &self.dirty_column_patches {
-            if slots.is_empty() {
+        for (key, entry) in &self.dirty_column_patches {
+            if entry.slots.is_empty() {
                 continue;
             }
-            let updates: Vec<(u8, izzydb_core::schema::AttributeValue)> =
-                slots.iter().map(|(&s, v)| (s, v.clone())).collect();
-            let operand =
-                crate::column::ColumnBlockPatch::patch(*attr_type, &updates).encode()?;
-            batch.merge_column_block(key, &operand);
+            if entry.dict_codes {
+                let mut updates: Vec<(u8, Option<u32>)> =
+                    Vec::with_capacity(entry.slots.len());
+                for (&slot, val) in &entry.slots {
+                    let code = match val {
+                        izzydb_core::schema::AttributeValue::Null => None,
+                        izzydb_core::schema::AttributeValue::Uint(c)
+                            if *c <= u32::MAX as u64 =>
+                        {
+                            Some(*c as u32)
+                        }
+                        other => {
+                            return Err(TreeError::CorruptedData(format!(
+                                "dirty column dictionary code {other:?} is not a u32"
+                            )));
+                        }
+                    };
+                    updates.push((slot, code));
+                }
+                let operand =
+                    crate::column::ColumnBlockPatch::dict_patch(&updates).encode()?;
+                batch.merge_column_block(key, &operand);
+            } else {
+                let updates: Vec<(u8, izzydb_core::schema::AttributeValue)> = entry
+                    .slots
+                    .iter()
+                    .map(|(&s, v)| (s, v.clone()))
+                    .collect();
+                let operand = crate::column::ColumnBlockPatch::patch(entry.attr_type, &updates)
+                    .encode()?;
+                batch.merge_column_block(key, &operand);
+            }
         }
         for (key, state) in &self.dirty_posting_patches {
             if state.is_empty() {
@@ -567,6 +597,9 @@ impl<'a> TxContext<'a> {
     }
 
     fn flush_caches_after_commit(&mut self) {
+        for &(seg, attr_id, chunk) in self.dirty_column_dicts.keys() {
+            self.storage.invalidate_column_dict(seg, attr_id, chunk);
+        }
         if let Some(dropped) = self.dirty_dropped_segments.take() {
             *self
                 .storage
@@ -656,6 +689,9 @@ impl<'a> TxContext<'a> {
                     .expect("attr_posting_cache poisoned");
                 for &seg in &retired_segs {
                     posting_cache.remove_segment(seg);
+                }
+                for &seg in &retired_segs {
+                    self.storage.invalidate_segment_column_dicts(seg);
                 }
                 let mut rabitq_cache = self
                     .storage

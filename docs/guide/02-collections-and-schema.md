@@ -80,22 +80,29 @@ let config = CollectionConfig::new(TreeConfig::new(128, DistanceMetric::Cosine))
     .with_column_attribute("url", AttributeType::String, false, true)
     // (name, type, filterable, full-text config)
     .with_fts_attribute("title", AttributeType::String, false, FullTextSearchConfig::default())
-    // Equivalent explicit form
+    // Equivalent explicit form; add `.with_dictionary(true)` for opt-in chunk dictionary encoding
     .with_attribute_config(
         AttributeConfig::new("body", AttributeType::String)
             .filterable(false)
             .full_text_search(FullTextSearchConfig::default()),
+    )
+    // Opt a String column into chunk-scoped dictionary encoding in sealed cf_columns blocks
+    .with_attribute_config(
+        AttributeConfig::new("category", AttributeType::String)
+            .filterable(true)
+            .with_dictionary(true),
     );
 ```
 
 For workloads that only need filtering, faceting, sorting, or BM25 without embeddings, use `CollectionConfig::without_vectors()`. See [Operations & Troubleshooting](11-operations.md#io--concurrency-tuning-collectionconfig) for the shared block cache (`with_block_cache_bytes`), I/O (`with_direct_io`), and FTS parallelism (`with_fts_parallel_segments`) settings.
 
-Each attribute has two independent switches:
+Each attribute has two independent indexing switches plus an opt-in storage encoding flag:
 
 | Switch | Enables | Cost |
 |---|---|---|
 | `filterable = true` | `Filter::Eq/In/Lt/…/Contains/IsNull` predicates **and** facets on this attribute. | An inverted index entry per value plus per-value counters. |
 | full-text config (`FullTextSearchConfig`) | `RankBy::bm25`, and `ContainsAllTokens` / `ContainsAnyToken` / `ContainsTokenSequence` filters. Only valid on `String` / `StringArray`. | A BM25 inverted index (postings, optional positions). |
+| `with_dictionary(true)` | Chunk-scoped dictionary encoding (65,536 rows / 256 blocks per dictionary) for sealed-segment `cf_columns` blocks of a `String` attribute; also opts non-filterable strings into `cf_columns`. | Low-cardinality strings compress strongly and use code-based filter/facet pushdown; high-cardinality chunks fall back automatically to raw inline blocks (limits: 65,536 entries, 2 MiB per dictionary, and average reuse ≥ 2×). Rejected for non-`String` types. |
 
 An attribute with **neither** switch is just stored: you get it back from `Collection::get`, but you cannot filter, facet, or rank by it. That is fine for payload such as a URL or a JSON blob.
 
@@ -111,12 +118,12 @@ let mut col = Collection::open("./my_collection", config)?;
 
 - **Path does not exist:** it is created and the schema is stored in the database.
 - **Path exists:** the stored schema is compared with your `CollectionConfig`:
-  - every attribute you declare that already exists must have the **same type, `filterable` flag, `column` flag, and full-text config**, otherwise `Collection::open` fails with `TreeError::ConfigMismatch { field, expected, actual }`;
+  - every attribute you declare that already exists must have the **same type, `filterable` flag, `column` flag, `dictionary` flag, and full-text config**, otherwise `Collection::open` fails with `TreeError::ConfigMismatch { field, expected, actual }`;
   - **new attributes are added.** Old documents simply read as missing (`Null`) for them until values are written via `upsert`, `patch`, `set_columns`, or `column_ingest`; a newly declared full-text attribute indexes values written from then on.
 - Attributes that are in the database but **not** in your config are kept as-is. Still, pass your complete schema every time so the config in your code stays the source of truth.
 - Vector `dim` and `metric` (and `has_vectors`) must match the stored values.
 
-Things you **cannot** do in place: change an attribute's type, toggle `filterable`, change its `column` flag, change its full-text settings, or change `dim`/`metric`. You **can** add a brand-new attribute in place (see [Column Ingest](12-column-ingest.md)). To make such a change, create a new collection and re-ingest (see [Bulk Import](10-bulk-import.md)).
+Things you **cannot** do in place: change an attribute's type, toggle `filterable`, change its `column` or `dictionary` flag, change its full-text settings, or change `dim`/`metric`. You **can** add a brand-new attribute in place (see [Column Ingest](12-column-ingest.md)). To make such a change, create a new collection and re-ingest (see [Bulk Import](10-bulk-import.md)). Collections created by older versions with `CollectionSchema` v5 reopen transparently with `dictionary = false`.
 
 ## Inspecting a collection
 

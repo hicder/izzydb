@@ -271,4 +271,36 @@ pub fn column_key(seg: SegmentId, attr: AttrId, block: u32) -> [u8; 10] {
     [s[0], s[1], s[2], s[3], a[0], a[1], b[0], b[1], b[2], b[3]]
 }
 
+/// Build a 10-byte `cf_columns` chunk-dictionary key:
+/// `seg (u32 BE) || attr_id (u16 BE) || (COLUMN_DICT_KEY_BIT | chunk) (u32 BE)`.
+///
+/// Dictionary keys share the 10-byte data-block layout with bit 31 of the block field set,
+/// so segment range deletes and leading-segment compaction filters reclaim them automatically
+/// and they sort strictly after data blocks (`0..4095`) for the same `(seg, attr_id)`.
+#[inline]
+pub fn column_dict_key(seg: SegmentId, attr: AttrId, chunk: u32) -> [u8; 10] {
+    column_key(seg, attr, COLUMN_DICT_KEY_BIT | chunk)
+}
+
+/// Returns `true` if `key` is a 10-byte `cf_columns` chunk-dictionary key.
+#[inline]
+pub fn is_column_dict_key(key: &[u8]) -> bool {
+    key.len() == 10 && (key[6] & 0x80) != 0
+}
+
+/// Decode a `cf_columns` chunk-dictionary key into `(seg, attr_id, chunk)`.
+#[inline]
+pub fn decode_column_dict_key(key: &[u8]) -> Result<(SegmentId, AttrId, u32)> {
+    if !is_column_dict_key(key) {
+        return Err(TreeError::CorruptedData(format!(
+            "column_dict_key invalid key ({} bytes)",
+            key.len()
+        )));
+    }
+    let seg = SegmentId::from_be_bytes(key[0..4].try_into().unwrap());
+    let attr = u16::from_be_bytes([key[4], key[5]]);
+    let chunk = u32::from_be_bytes(key[6..10].try_into().unwrap()) & !COLUMN_DICT_KEY_BIT;
+    Ok((seg, attr, chunk))
+}
+
 // ---------------------------------------------------------------------------

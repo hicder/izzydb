@@ -1,12 +1,15 @@
 //! Merge-operand staging for in-place cell patches (`cf_rows`, `cf_columns`,
 //! `cf_attr_postings`) staged through the transaction overlay.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use izzydb_core::config::{AttrId, LocalId, RowId, SegmentId};
-use izzydb_core::error::Result;
+use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{AttributeType, AttributeValue};
 
 use crate::codec::{column_key, encode_row_patch, SegPostingPatch};
-use crate::column::ColumnBlockPatch;
+use crate::column::{ColumnBlockPatch, ColumnDict, MAX_DICT_BYTES, MAX_DICT_ENTRIES};
 
 use super::*;
 
@@ -19,7 +22,7 @@ impl<'a> TxContext<'a> {
             .insert(attr_id, val);
     }
 
-    /// Stage one `ColumnBlockPatch` slot update for `(seg, attr_id, block)`.
+    /// Stage one raw `ColumnBlockPatch` slot update for `(seg, attr_id, block)`.
     pub fn stage_column_patch(
         &mut self,
         seg: SegmentId,
@@ -33,8 +36,172 @@ impl<'a> TxContext<'a> {
         let entry = self
             .dirty_column_patches
             .entry(key)
-            .or_insert_with(|| (attr_type, Default::default()));
-        entry.1.insert(slot, val);
+            .or_insert_with(|| StagedColumnPatch {
+                attr_type,
+                dict_codes: false,
+                slots: BTreeMap::new(),
+            });
+        debug_assert!(
+            !entry.dict_codes,
+            "raw column patch staged on a dictionary-code patch block"
+        );
+        entry.slots.insert(slot, val);
+    }
+
+    /// Stage one dictionary-code `ColumnBlockPatch` slot update for `(seg, attr_id, block)`.
+    /// `code = None` clears the slot to `Null`.
+    pub fn stage_column_dict_code_patch(
+        &mut self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        block: u32,
+        attr_type: AttributeType,
+        slot: u8,
+        code: Option<u32>,
+    ) {
+        let key = column_key(seg, attr_id, block);
+        let entry = self
+            .dirty_column_patches
+            .entry(key)
+            .or_insert_with(|| StagedColumnPatch {
+                attr_type,
+                dict_codes: true,
+                slots: BTreeMap::new(),
+            });
+        debug_assert!(
+            entry.dict_codes,
+            "dictionary-code column patch staged on a raw patch block"
+        );
+        entry.slots.insert(
+            slot,
+            code.map(|c| AttributeValue::Uint(c as u64))
+                .unwrap_or(AttributeValue::Null),
+        );
+    }
+
+    /// Stage a fully built chunk dictionary for `(seg, attr_id, chunk)` inside this transaction.
+    pub fn put_column_dict(
+        &mut self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+        dict: ColumnDict,
+    ) {
+        self.dirty_column_dicts.insert((seg, attr_id, chunk), dict);
+    }
+
+    /// Parse and stage an encoded chunk dictionary blob for `(seg, attr_id, chunk)`.
+    pub fn put_column_dict_encoded(
+        &mut self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let dict = ColumnDict::parse(bytes)?;
+        self.put_column_dict(seg, attr_id, chunk, dict);
+        Ok(())
+    }
+
+    /// Resolve an owned snapshot of the effective chunk dictionary inside this transaction,
+    /// overlaying staged dirty dictionaries on committed storage.
+    pub fn get_column_dict_snapshot(
+        &self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+    ) -> Result<Option<Arc<ColumnDict>>> {
+        if let Some(dict) = self.dirty_column_dicts.get(&(seg, attr_id, chunk)) {
+            return Ok(Some(Arc::new(dict.clone())));
+        }
+        self.storage.get_column_dict(seg, attr_id, chunk)
+    }
+
+    /// Whether an effective chunk dictionary exists (dirty or committed) for `(seg, attr_id, chunk)`.
+    pub fn column_dict_exists(&self, seg: SegmentId, attr_id: AttrId, chunk: u32) -> Result<bool> {
+        if self.dirty_column_dicts.contains_key(&(seg, attr_id, chunk)) {
+            return Ok(true);
+        }
+        Ok(self.storage.get_column_dict(seg, attr_id, chunk)?.is_some())
+    }
+
+    /// Whether committed `cf_columns` data blocks exist for `(seg, attr_id, chunk)`.
+    pub fn column_chunk_has_blocks(
+        &self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+    ) -> Result<bool> {
+        self.storage.column_chunk_has_blocks(seg, attr_id, chunk)
+    }
+
+    /// Resolve one dictionary entry by code from the effective chunk dictionary.
+    pub fn column_dict_entry(
+        &self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+        code: u32,
+    ) -> Result<Vec<u8>> {
+        if let Some(dict) = self.dirty_column_dicts.get(&(seg, attr_id, chunk)) {
+            return dict
+                .get(code)
+                .map(|s| s.to_vec())
+                .ok_or_else(|| {
+                    TreeError::CorruptedData(format!(
+                        "column dictionary code {code} out of range for seg {seg} attr {attr_id} chunk {chunk}"
+                    ))
+                });
+        }
+        let Some(dict) = self.storage.get_column_dict(seg, attr_id, chunk)? else {
+            return Err(TreeError::CorruptedData(format!(
+                "missing column dictionary for seg {seg} attr {attr_id} chunk {chunk}"
+            )));
+        };
+        dict.get(code).map(|s| s.to_vec()).ok_or_else(|| {
+            TreeError::CorruptedData(format!(
+                "column dictionary code {code} out of range for seg {seg} attr {attr_id} chunk {chunk}"
+            ))
+        })
+    }
+
+    /// Look up `s` in the effective chunk dictionary, appending it to the transaction's dirty
+    /// dictionary when absent and within `MAX_DICT_ENTRIES` / `MAX_DICT_BYTES`.
+    pub fn lookup_or_append_column_dict_code(
+        &mut self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+        s: &str,
+    ) -> Result<DictCodeOutcome> {
+        let key = (seg, attr_id, chunk);
+        if let Some(dict) = self.dirty_column_dicts.get_mut(&key) {
+            if let Some(code) = dict.find_eq(s.as_bytes()) {
+                return Ok(DictCodeOutcome::Found(code));
+            }
+            if dict.len() >= MAX_DICT_ENTRIES
+                || dict.data_len().saturating_add(s.len()) > MAX_DICT_BYTES
+            {
+                return Ok(DictCodeOutcome::Overflow);
+            }
+            let code = dict.append(s.as_bytes())?;
+            return Ok(DictCodeOutcome::Appended(code));
+        }
+        let Some(base) = self.storage.get_column_dict(seg, attr_id, chunk)? else {
+            return Ok(DictCodeOutcome::Missing);
+        };
+        if let Some(code) = base.find_eq(s.as_bytes()) {
+            return Ok(DictCodeOutcome::Found(code));
+        }
+        if base.len() >= MAX_DICT_ENTRIES
+            || base.data_len().saturating_add(s.len()) > MAX_DICT_BYTES
+        {
+            return Ok(DictCodeOutcome::Overflow);
+        }
+        let mut dict = (*base).clone();
+        let code = dict.append(s.as_bytes())?;
+        self.dirty_column_dicts.insert(key, dict);
+        Ok(DictCodeOutcome::Appended(code))
     }
 
     /// Stage one `SegPostingPatch` membership change (`is_add` inserts, otherwise removes).
@@ -60,16 +227,37 @@ impl<'a> TxContext<'a> {
         attr_id: AttrId,
         block: u32,
     ) -> Result<Option<Vec<u8>>> {
-        let Some((attr_type, slots)) =
-            self.dirty_column_patches.get(&column_key(seg, attr_id, block))
-        else {
+        let Some(entry) = self.dirty_column_patches.get(&column_key(seg, attr_id, block)) else {
             return Ok(None);
         };
-        let updates: Vec<(u8, AttributeValue)> =
-            slots.iter().map(|(&s, v)| (s, v.clone())).collect();
-        Ok(Some(
-            ColumnBlockPatch::patch(*attr_type, &updates).encode()?,
-        ))
+        if entry.slots.is_empty() {
+            return Ok(None);
+        }
+        if entry.dict_codes {
+            let mut updates: Vec<(u8, Option<u32>)> = Vec::with_capacity(entry.slots.len());
+            for (&slot, val) in &entry.slots {
+                let code = match val {
+                    AttributeValue::Null => None,
+                    AttributeValue::Uint(c) if *c <= u32::MAX as u64 => Some(*c as u32),
+                    other => {
+                        return Err(TreeError::CorruptedData(format!(
+                            "staged dictionary column code {other:?} is not a u32"
+                        )))
+                    }
+                };
+                updates.push((slot, code));
+            }
+            Ok(Some(ColumnBlockPatch::dict_patch(&updates).encode()?))
+        } else {
+            let updates: Vec<(u8, AttributeValue)> = entry
+                .slots
+                .iter()
+                .map(|(&s, v)| (s, v.clone()))
+                .collect();
+            Ok(Some(
+                ColumnBlockPatch::patch(entry.attr_type, &updates).encode()?,
+            ))
+        }
     }
 
     /// Resolve the effective `cf_columns` block bytes for `(seg, attr_id, block)`,

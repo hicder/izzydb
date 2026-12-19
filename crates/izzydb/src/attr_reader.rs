@@ -8,7 +8,7 @@ use izzydb_core::config::{AttrId, RowId, SegmentId};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{CollectionSchema, ScalarValue};
 use izzydb_storage::codec::{RowView, SEG_FLAG_HAS_COLUMNS, SegmentState};
-use izzydb_storage::column::ColumnBlockView;
+use izzydb_storage::column::{ColumnBlockView, ColumnDict};
 use izzydb_storage::{SegmentTableSnapshot, Storage};
 
 use crate::columns::force_row_fallback_enabled;
@@ -200,6 +200,11 @@ impl AttrReader for ColumnReader<'_> {
             return self.row_fallback.read_scalars(attr, rows, out);
         }
 
+        let is_dict_attr = self
+            .schema
+            .get_by_id(attr)
+            .is_some_and(|entry| entry.dictionary);
+
         let block_slices = self.fetch_column_slices(attr, &block_coords)?;
         let mut block_views: HashMap<(SegmentId, u32), Option<ColumnBlockView<'_>>> =
             HashMap::with_capacity(block_coords.len());
@@ -209,6 +214,23 @@ impl AttrReader for ColumnReader<'_> {
                 .map(|s| ColumnBlockView::parse(s))
                 .transpose()?;
             block_views.insert(coord, parsed);
+        }
+        let mut dicts: HashMap<(SegmentId, u32), Option<Arc<ColumnDict>>> = HashMap::new();
+        if is_dict_attr {
+            for (&coord, opt_view) in &block_views {
+                let Some(view) = opt_view else {
+                    continue;
+                };
+                if !view.is_dict() {
+                    continue;
+                }
+                let (seg, block) = coord;
+                let chunk = block >> 8;
+                let key = (seg, chunk);
+                if let std::collections::hash_map::Entry::Vacant(entry) = dicts.entry(key) {
+                    entry.insert(self.storage.get_column_dict(seg, attr, chunk)?);
+                }
+            }
         }
 
         let mut fb_vals: Vec<Option<ScalarValue>> = Vec::new();
@@ -223,7 +245,14 @@ impl AttrReader for ColumnReader<'_> {
             if let Some(opt_view) = block_views.get(&(row.seg(), row.block_idx())) {
                 match opt_view {
                     Some(view) => {
-                        let v = view.get_scalar(row.slot())?;
+                        let dict = if is_dict_attr && view.is_dict() {
+                            dicts
+                                .get(&(row.seg(), row.block_idx() >> 8))
+                                .and_then(|d| d.as_deref())
+                        } else {
+                            None
+                        };
+                        let v = view.get_scalar_with_dict(row.slot(), dict)?;
                         out.push((!matches!(v, ScalarValue::Null)).then_some(v));
                     }
                     None => out.push(None),

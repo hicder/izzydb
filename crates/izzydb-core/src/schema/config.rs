@@ -15,6 +15,8 @@ pub struct AttributeConfig {
     pub full_text_search: Option<FullTextSearchConfig>,
     /// Opt non-filterable inline strings / string arrays into sealed-segment `cf_columns`.
     pub column: bool,
+    /// Opt a `String` attribute into chunk-scoped dictionary encoding in `cf_columns`.
+    pub dictionary: bool,
 }
 
 impl AttributeConfig {
@@ -26,6 +28,7 @@ impl AttributeConfig {
             filterable: true,
             full_text_search: None,
             column: false,
+            dictionary: false,
         }
     }
 
@@ -44,6 +47,12 @@ impl AttributeConfig {
     /// Opt an inline attribute into sealed-segment columnar storage (`cf_columns`).
     pub fn with_column(mut self, column: bool) -> Self {
         self.column = column;
+        self
+    }
+
+    /// Enable opt-in chunk-scoped dictionary encoding for a `String` attribute in `cf_columns`.
+    pub fn with_dictionary(mut self, dictionary: bool) -> Self {
+        self.dictionary = dictionary;
         self
     }
 }
@@ -154,6 +163,7 @@ impl CollectionConfig {
             filterable,
             full_text_search: None,
             column: false,
+            dictionary: false,
         });
         self
     }
@@ -171,6 +181,7 @@ impl CollectionConfig {
             filterable,
             full_text_search: None,
             column,
+            dictionary: false,
         });
         self
     }
@@ -194,6 +205,7 @@ impl CollectionConfig {
             filterable,
             full_text_search: Some(fts),
             column: false,
+            dictionary: false,
         });
         self
     }
@@ -223,6 +235,12 @@ impl CollectionConfig {
             if !seen.insert(attr.name.as_str()) {
                 return Err(TreeError::InvalidSchema(format!(
                     "duplicate attribute name '{}'",
+                    attr.name
+                )));
+            }
+            if attr.dictionary && attr.attr_type != AttributeType::String {
+                return Err(TreeError::InvalidSchema(format!(
+                    "attribute '{}' enables dictionary encoding but is not a String attribute",
                     attr.name
                 )));
             }

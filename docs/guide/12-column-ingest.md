@@ -14,7 +14,7 @@ Because updates land directly in the row store (`cf_rows`), column blocks (`cf_c
 
 ## Declaring attributes
 
-Attributes are declared exactly like any other attribute — there is no storage-mode flag:
+Attributes are declared exactly like any other attribute — there is no column-ingest–specific mode flag (a `String` attribute may separately opt into chunk-scoped dictionary encoding in `cf_columns` with `AttributeConfig::with_dictionary(true)`; whole-column publishes and point updates maintain chunk dictionaries transparently, appending unseen strings or materializing an overflowed block to raw):
 
 ```rust
 use izzydb::{AttributeType, Collection, CollectionConfig, DistanceMetric, TreeConfig};

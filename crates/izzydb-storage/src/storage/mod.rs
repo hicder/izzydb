@@ -1,6 +1,7 @@
 mod attr_postings;
 pub mod batch;
 mod cf_options;
+mod column_dict_cache;
 mod compaction_filter;
 mod fts;
 pub mod fts_cursors;
@@ -39,10 +40,11 @@ use cf_options::cf_options_with_filters;
 pub use cf_options::{
     DEFAULT_BLOCK_CACHE_BYTES, cf_options_for, default_sst_block_cache, sst_block_cache,
 };
+pub use column_dict_cache::{ColumnDictCache, DEFAULT_COLUMN_DICT_CACHE_BYTES};
 pub use fts_cursors::{RocksDocLenCursor, RocksSkipCursor};
 pub use rabitq_cache::{DEFAULT_RABITQ_CACHE_BYTES, RabitqCodeCache};
 pub use segments::{SegmentEntry, SegmentTable, SegmentTableSnapshot};
-pub use tx::TxContext;
+pub use tx::{DictCodeOutcome, TxContext};
 pub use types::{DocLenBlockTable, ZoneTable};
 
 /// Control flow returned by [`Storage::visit_leaf_nodes_from`] callbacks.
@@ -171,6 +173,8 @@ pub struct Storage {
     pub(super) routing_ref: RwLock<Option<Arc<Vec<f32>>>>,
     /// Bounded resident cache of sealed-segment `cf_rabitq_codes` blobs.
     pub(super) rabitq_code_cache: RwLock<rabitq_cache::RabitqCodeCache>,
+    /// Bounded resident LRU cache of decoded `cf_columns` chunk dictionaries.
+    pub(super) column_dict_cache: RwLock<column_dict_cache::ColumnDictCache>,
 }
 
 /// Dense `NodeId`-indexed cache of leaf/internal filter summaries.
@@ -379,6 +383,9 @@ impl Storage {
             routing_ref: RwLock::new(None),
             rabitq_code_cache: RwLock::new(rabitq_cache::RabitqCodeCache::new(
                 rabitq_cache::DEFAULT_RABITQ_CACHE_BYTES,
+            )),
+            column_dict_cache: RwLock::new(column_dict_cache::ColumnDictCache::new(
+                column_dict_cache::DEFAULT_COLUMN_DICT_CACHE_BYTES,
             )),
         };
         storage.load_node_summaries()?;

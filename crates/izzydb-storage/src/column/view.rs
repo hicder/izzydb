@@ -79,6 +79,12 @@ impl<'a> ColumnBlockView<'a> {
         payload: &[u8],
     ) -> Result<()> {
         let is_for = (flags & COL_FLAG_FOR) != 0;
+        let is_dict = (flags & COL_FLAG_DICT) != 0;
+        if is_dict && attr_type != AttributeType::String {
+            return Err(TreeError::CorruptedData(format!(
+                "COL_FLAG_DICT set on non-String ColumnBlock kind {attr_type:?}"
+            )));
+        }
         let expect_len = match attr_type {
             AttributeType::Bool => 32,
             AttributeType::Int | AttributeType::Uint => {
@@ -104,6 +110,38 @@ impl<'a> ColumnBlockView<'a> {
             }
             AttributeType::Float => ROW_BLOCK_SIZE * 8,
             AttributeType::String => {
+                if is_dict {
+                    if present_count == 0 && width != 0 {
+                        return Err(TreeError::CorruptedData(
+                            "empty dictionary ColumnBlock must have width 0".into(),
+                        ));
+                    }
+                    let expect_len = match width {
+                        0 => {
+                            if present_count == 0 {
+                                0
+                            } else {
+                                4
+                            }
+                        }
+                        1 => ROW_BLOCK_SIZE,
+                        2 => ROW_BLOCK_SIZE * 2,
+                        4 => ROW_BLOCK_SIZE * 4,
+                        _ => {
+                            return Err(TreeError::CorruptedData(format!(
+                                "invalid dictionary ColumnBlock width: {width}"
+                            )));
+                        }
+                    };
+                    if payload.len() != expect_len {
+                        return Err(TreeError::CorruptedData(format!(
+                            "dictionary ColumnBlock payload length {} != expected {}",
+                            payload.len(),
+                            expect_len
+                        )));
+                    }
+                    return Ok(());
+                }
                 let hdr = (ROW_BLOCK_SIZE + 1) * 4;
                 if payload.len() < hdr {
                     return Err(TreeError::CorruptedData(
@@ -255,11 +293,35 @@ impl<'a> ColumnBlockView<'a> {
         Some(f64::from_bits(bits))
     }
 
+    /// Whether this block uses dictionary-coded `String` payloads.
     #[inline]
-    pub fn get_str(&self, slot: u8) -> Option<&'a [u8]> {
-        if !self.is_present(slot) || self.attr_type != AttributeType::String {
+    pub fn is_dict(&self) -> bool {
+        self.attr_type == AttributeType::String && (self.flags & COL_FLAG_DICT) != 0
+    }
+
+    /// Read the dictionary code stored for `slot`, if the block is dictionary-coded and the
+    /// slot is present.
+    #[inline]
+    pub fn get_dict_code(&self, slot: u8) -> Option<u32> {
+        if !self.is_dict() || !self.is_present(slot) || self.present_count == 0 {
             return None;
         }
+        let s = slot as usize;
+        match self.width {
+            0 => Some(u32::from_le_bytes(self.payload[0..4].try_into().unwrap())),
+            1 => Some(self.payload[s] as u32),
+            2 => Some(
+                u16::from_le_bytes(self.payload[s * 2..s * 2 + 2].try_into().unwrap()) as u32,
+            ),
+            4 => Some(u32::from_le_bytes(
+                self.payload[s * 4..s * 4 + 4].try_into().unwrap(),
+            )),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn raw_str_slice(&self, slot: u8) -> Option<&'a [u8]> {
         let s = slot as usize;
         let start = read_u32_at(self.payload, s * 4) as usize;
         let end = read_u32_at(self.payload, (s + 1) * 4) as usize;
@@ -268,7 +330,63 @@ impl<'a> ColumnBlockView<'a> {
     }
 
     #[inline]
+    pub fn get_str(&self, slot: u8) -> Option<&'a [u8]> {
+        if !self.is_present(slot) || self.attr_type != AttributeType::String {
+            return None;
+        }
+        if self.is_dict() {
+            panic!("ColumnBlockView::get_str called on a dictionary-encoded block without a ColumnDict");
+        }
+        self.raw_str_slice(slot)
+    }
+
+    /// Read a string slot, resolving dictionary codes through `dict` for dictionary-coded blocks.
+    /// Raw blocks ignore `dict`. Errors if a dictionary-coded block is missing its dictionary or
+    /// its code is out of range.
+    #[inline]
+    pub fn get_str_with_dict<'b>(
+        &'b self,
+        slot: u8,
+        dict: Option<&'b ColumnDict>,
+    ) -> Result<Option<&'b [u8]>> {
+        if !self.is_present(slot) || self.attr_type != AttributeType::String {
+            return Ok(None);
+        }
+        if self.is_dict() {
+            let dict = dict.ok_or_else(|| {
+                TreeError::CorruptedData(
+                    "dictionary-encoded ColumnBlock requires a ColumnDict".into(),
+                )
+            })?;
+            let code = self.get_dict_code(slot).ok_or_else(|| {
+                TreeError::CorruptedData(
+                    "dictionary-encoded ColumnBlock present slot missing code".into(),
+                )
+            })?;
+            let bytes = dict.get(code).ok_or_else(|| {
+                TreeError::CorruptedData(format!(
+                    "ColumnBlock dictionary code {code} out of range for dictionary of {} entries",
+                    dict.len()
+                ))
+            })?;
+            Ok(Some(bytes))
+        } else {
+            Ok(self.raw_str_slice(slot))
+        }
+    }
+
+    #[inline]
     pub fn get_scalar(&self, slot: u8) -> Result<ScalarValue> {
+        self.get_scalar_with_dict(slot, None)
+    }
+
+    /// Like [`Self::get_scalar`], resolving dictionary-coded `String` slots through `dict`.
+    #[inline]
+    pub fn get_scalar_with_dict(
+        &self,
+        slot: u8,
+        dict: Option<&ColumnDict>,
+    ) -> Result<ScalarValue> {
         if !self.is_present(slot) {
             return Ok(ScalarValue::Null);
         }
@@ -278,7 +396,9 @@ impl<'a> ColumnBlockView<'a> {
             AttributeType::Uint => Ok(ScalarValue::Uint(self.get_u64(slot).unwrap())),
             AttributeType::Float => Ok(ScalarValue::Float(self.get_f64(slot).unwrap())),
             AttributeType::String => {
-                let bytes = self.get_str(slot).unwrap();
+                let bytes = self
+                    .get_str_with_dict(slot, dict)?
+                    .expect("present slot must yield string bytes");
                 let st = std::str::from_utf8(bytes)
                     .map_err(|e| TreeError::CorruptedData(format!("column string utf8: {e}")))?;
                 Ok(ScalarValue::String(st.to_owned()))
@@ -331,6 +451,17 @@ impl<'a> ColumnBlockView<'a> {
         &self,
         slot: u8,
         buf: &mut Vec<u8>,
+        f: impl FnMut(&[u8]),
+    ) -> Result<()> {
+        self.for_each_encoded_value_with_dict(slot, None, buf, f)
+    }
+
+    /// Like [`Self::for_each_encoded_value`], resolving dictionary-coded `String` slots via `dict`.
+    pub fn for_each_encoded_value_with_dict(
+        &self,
+        slot: u8,
+        dict: Option<&ColumnDict>,
+        buf: &mut Vec<u8>,
         mut f: impl FnMut(&[u8]),
     ) -> Result<()> {
         if !self.is_present(slot) {
@@ -361,8 +492,11 @@ impl<'a> ColumnBlockView<'a> {
                 f(buf);
             }
             AttributeType::String => {
+                let bytes = self
+                    .get_str_with_dict(slot, dict)?
+                    .expect("present slot must yield string bytes");
                 buf.clear();
-                encode_str_ordered(self.get_str(slot).unwrap(), buf);
+                encode_str_ordered(bytes, buf);
                 f(buf);
             }
             AttributeType::IntArray => {
@@ -409,6 +543,15 @@ impl<'a> ColumnBlockView<'a> {
 
     /// Decode any `slot` into an owned [`AttributeValue`] (for `Collection::get` / column reads).
     pub fn decode_attr_value(&self, slot: u8) -> Result<AttributeValue> {
+        self.decode_attr_value_with_dict(slot, None)
+    }
+
+    /// Like [`Self::decode_attr_value`], resolving dictionary-coded `String` slots via `dict`.
+    pub fn decode_attr_value_with_dict(
+        &self,
+        slot: u8,
+        dict: Option<&ColumnDict>,
+    ) -> Result<AttributeValue> {
         if !self.is_present(slot) {
             return Ok(AttributeValue::Null);
         }
@@ -419,7 +562,10 @@ impl<'a> ColumnBlockView<'a> {
             AttributeType::Uint => Ok(AttributeValue::Uint(self.get_u64(slot).unwrap())),
             AttributeType::Float => Ok(AttributeValue::Float(self.get_f64(slot).unwrap())),
             AttributeType::String => {
-                let st = std::str::from_utf8(self.get_str(slot).unwrap())
+                let bytes = self
+                    .get_str_with_dict(slot, dict)?
+                    .expect("present slot must yield string bytes");
+                let st = std::str::from_utf8(bytes)
                     .map_err(|e| TreeError::CorruptedData(format!("column string utf8: {e}")))?;
                 Ok(AttributeValue::String(st.to_owned()))
             }

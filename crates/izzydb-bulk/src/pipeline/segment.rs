@@ -9,8 +9,8 @@ use roaring::RoaringBitmap;
 use izzydb::bsi_codec::{BSI_CHUNK_ROWS, BsiChunkBuilder, bsi_key, ordered_value};
 use izzydb::codec::{
     RowView, SEG_FLAG_HAS_COLUMNS, SEG_FLAG_HAS_VECTORS, SegPosting, SegmentMeta, SegmentState,
-    TAG_BOOL, TAG_PRESENT, ZoneEntry, column_key, decode_row_entries, doc_id_block_key,
-    encode_doc_id_block, extract_index_keys_from_entries, make_posting_key,
+    TAG_BOOL, TAG_PRESENT, ZoneEntry, column_dict_key, column_key, decode_row_entries,
+    doc_id_block_key, encode_doc_id_block, extract_index_keys_from_entries, make_posting_key,
     rabitq_chunk_key, row_key, vector_chunk_key,
 };
 use izzydb::config::{
@@ -28,7 +28,7 @@ use izzydb::storage::{
     CF_VECTOR_CHUNKS, cf_options_for, default_sst_block_cache, doc_key,
 };
 use izzydb_storage::{RabitqChunkBuilder, VectorChunkBuilder};
-use izzydb_storage::column::ColumnBlockBuilder;
+use izzydb_storage::column::{ColumnBlockBuilder, DictChunkColumnBuilder};
 
 use crate::common::parquet_reader::{MappedFile, StagedData, decode_staged_doc, read_doc_id_at};
 use crate::common::sorter::{ExternalSorter, KvItem};
@@ -101,6 +101,10 @@ pub fn emit_segment_range_ssts(
             .collect()
     };
     col_attrs.sort_unstable_by_key(|&(id, _)| id);
+    let is_dict_col: Vec<bool> = col_attrs
+        .iter()
+        .map(|&(id, _)| schema.get_by_id(id).is_some_and(|e| e.dictionary))
+        .collect();
 
     let mut fts_attrs: Vec<(AttrId, &FullTextSearchConfig)> = schema
         .fts_entries()
@@ -293,6 +297,10 @@ pub fn emit_segment_range_ssts(
 
                     let mut seg_col_blocks: Vec<Vec<(u32, Vec<u8>)>> =
                         vec![Vec::new(); col_attrs.len()];
+                    let mut seg_col_dicts: Vec<Vec<(u32, Vec<u8>)>> =
+                        vec![Vec::new(); col_attrs.len()];
+                    let mut dict_builders: Vec<Option<DictChunkColumnBuilder>> =
+                        (0..col_attrs.len()).map(|_| None).collect();
 
                     let mut cur_blk = u32::MAX;
                     let mut doc_id_blk = [0u64; ROW_BLOCK_SIZE];
@@ -340,7 +348,7 @@ pub fn emit_segment_range_ssts(
                                     &mut col_builders[idx],
                                     ColumnBlockBuilder::new(ty),
                                 );
-                                if b.present_count() > 0 {
+                                if !is_dict_col[idx] && b.present_count() > 0 {
                                     seg_col_blocks[idx].push((blk, b.encode()));
                                 }
                             }
@@ -457,7 +465,34 @@ pub fn emit_segment_range_ssts(
                                 if let Some(&pos) = col_attr_slot.get(&aid)
                                     && let Some(field) = view.get_raw_field(aid)?
                                 {
-                                    col_builders[pos].set_row_field(slot, field)?;
+                                    if is_dict_col[pos] {
+                                        if field.is_null() {
+                                            continue;
+                                        }
+                                        let chunk = blk >> 8;
+                                        let need_new = dict_builders[pos]
+                                            .as_ref()
+                                            .is_none_or(|b| b.chunk() != chunk);
+                                        if need_new {
+                                            if let Some(mut old) = dict_builders[pos].take() {
+                                                let (dict_opt, blocks) = old.finish_chunk()?;
+                                                for (b, bytes) in blocks {
+                                                    seg_col_blocks[pos].push((b, bytes));
+                                                }
+                                                if let Some((c, dbytes)) = dict_opt {
+                                                    seg_col_dicts[pos].push((c, dbytes));
+                                                }
+                                            }
+                                            dict_builders[pos] =
+                                                Some(DictChunkColumnBuilder::new(chunk));
+                                        }
+                                        dict_builders[pos]
+                                            .as_mut()
+                                            .unwrap()
+                                            .push_row_field(blk, slot, field)?;
+                                    } else {
+                                        col_builders[pos].set_row_field(slot, field)?;
+                                    }
                                 }
                             }
                         }
@@ -541,6 +576,17 @@ pub fn emit_segment_range_ssts(
                         &mut doc_ids_sink,
                         &mut accum.doc_len_blocks,
                     )?;
+                    for (pos, opt) in dict_builders.iter_mut().enumerate() {
+                        if let Some(mut old) = opt.take() {
+                            let (dict_opt, blocks) = old.finish_chunk()?;
+                            for (b, bytes) in blocks {
+                                seg_col_blocks[pos].push((b, bytes));
+                            }
+                            if let Some((c, dbytes)) = dict_opt {
+                                seg_col_dicts[pos].push((c, dbytes));
+                            }
+                        }
+                    }
 
                     flush_bsi_chunk(&mut bsi_planes, bsi_chunk, &mut bsi_builders, &bsi_specs);
                     if let Some(ref mut sink) = bsi_sink {
@@ -551,8 +597,15 @@ pub fn emit_segment_range_ssts(
 
                     if let Some(ref mut sink) = cols_sink {
                         for (c_idx, &(aid, _)) in col_attrs.iter().enumerate() {
-                            for (blk, bytes) in &seg_col_blocks[c_idx] {
+                            let blocks = &mut seg_col_blocks[c_idx];
+                            blocks.sort_unstable_by_key(|(blk, _)| *blk);
+                            for (blk, bytes) in blocks.iter() {
                                 sink.put(&column_key(seg, aid, *blk), bytes)?;
+                            }
+                            let dicts = &mut seg_col_dicts[c_idx];
+                            dicts.sort_unstable_by_key(|(chunk, _)| *chunk);
+                            for (chunk, bytes) in dicts.iter() {
+                                sink.put(&column_dict_key(seg, aid, *chunk), bytes)?;
                             }
                         }
                     }

@@ -30,8 +30,8 @@ Each `AttributeConfig` declares:
 - `name: String` (unique, non-empty)
 - `attr_type: AttributeType` (`String`, `Int`, `Uint`, `Float`, `Bool`, `StringArray`, `IntArray`, `UintArray`)
 - `filterable: bool` (enables inverted index keys in `cf_attr_postings`, live counts `0x06`, zone maps `0x12`, `Filter` predicates, and facets)
-- All attributes are stored uniformly in `cf_rows` (+ sealed `cf_columns` when columnar); there is no per-attribute storage mode. See [column-ingest.md](column-ingest.md) for merge-operator in-place updates.
-- `column: bool` (optional `.with_column(true)` / `.with_column_attribute(...)` to opt non-filterable `String` / array attributes into sealed `cf_columns`; `filterable` attributes and scalar `Bool`/`Int`/`Uint`/`Float` are automatically columnar on seal via `SchemaEntry::is_columnar()`)
+- All attributes are stored uniformly in `cf_rows` (+ sealed `cf_columns` when columnar); there is no per-attribute column-ingest storage mode. `String` attributes may opt into chunk-scoped dictionary encoding (`dictionary: bool`, `.with_dictionary(true)`) in `cf_columns` with adaptive raw fallback. See [column-ingest.md](column-ingest.md) for merge-operator in-place updates and [key-encoding.md](key-encoding.md) §4.4.1 for the dictionary format.
+- `column: bool` (optional `.with_column(true)` / `.with_column_attribute(...)` to opt non-filterable `String` / array attributes into sealed `cf_columns`; `dictionary: bool` opts `String` attributes into `cf_columns` plus chunk dictionaries; `filterable` attributes and scalar `Bool`/`Int`/`Uint`/`Float` are automatically columnar on seal via `SchemaEntry::is_columnar()`)
 - Optional `FullTextSearchConfig` (`String` / `StringArray` attributes only)
 
 Validation rules (`Filter::validate` & `CollectionSchema`):
@@ -45,7 +45,7 @@ Validation rules (`Filter::validate` & `CollectionSchema`):
 ## 3. Columnar Forward Blocks (`cf_columns`)
 
 While `cf_rows` stores per-row `RowView` v3 directories (fast for multi-attribute point `get` and `RowView::matches_filter`), reading one attribute across many rows uses 256-slot columnar `ColumnBlock`s:
-- **`cf_columns` (`seg BE || attr_id BE || block BE`, 10 B):** built for columnar attributes (`SchemaEntry::is_columnar()`) when a segment is sealed (or deferred to `maintenance()`).
+- **`cf_columns` (10 B keys):** data blocks use `seg BE || attr_id BE || block BE`; chunk dictionaries for dictionary-enabled `String` attributes use `seg BE || attr_id BE || (0x8000_0000 | chunk) BE` (`chunk = block >> 8`, 65,536 rows per dictionary). Built for columnar attributes (`SchemaEntry::is_columnar()`) when a segment is sealed (or deferred to `maintenance()`). Dictionary-aware filter pushdown resolves `Eq`/`NotEq`/`In`/`NotIn` to single codes or small code sets and sorted range predicates to contiguous code ranges once per chunk; raw blocks in the same chunk transparently keep string comparisons, and facets count directly by code.
 - `AttrReader` abstracts over `cf_columns` (sealed segments) and `cf_rows` (open-segment or deferred-column segments), accelerating `OrderBy`, `RankBy` modifier rescoring, `"docs"` facet passes, and `ColumnFilter` residual verification during ANN `PostFilter` search. Merge operands fold transparently on both paths.
 
 ---

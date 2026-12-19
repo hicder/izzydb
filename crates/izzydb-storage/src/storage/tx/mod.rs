@@ -20,9 +20,38 @@ use izzydb_core::schema::AttributeType;
 use izzydb_core::error::{Result, TreeError};
 
 use crate::codec::{Manifest, SegmentMeta, ZoneEntry};
+use crate::column::ColumnDict;
 use crate::node::{AnnMeta, PackedInternalNode, PackedLeafNode};
 
 use super::Storage;
+
+/// Outcome of looking up or appending a string in a staging chunk dictionary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictCodeOutcome {
+    /// The string was already present in the dictionary at this code.
+    Found(u32),
+    /// The string was appended as a new code in the transaction's dirty dictionary.
+    Appended(u32),
+    /// Appending would exceed the dictionary entry/byte limits; the caller should fall back to raw.
+    Overflow,
+    /// No chunk dictionary exists (neither dirty nor committed).
+    Missing,
+}
+
+/// Staged per-block `ColumnBlockPatch` overlay accumulated during one transaction.
+///
+/// ```text
+/// StagedColumnPatch { attr_type: AttributeType::String, dict_codes: true,
+///                     slots: {3: AttributeValue::Uint(7)} }
+/// ```
+pub(super) struct StagedColumnPatch {
+    /// Declared attribute type governing encoded values.
+    pub(super) attr_type: AttributeType,
+    /// `true` when non-null String values are `u32` dictionary codes stored as `Uint`.
+    pub(super) dict_codes: bool,
+    /// Pending slot updates; `AttributeValue::Null` clears the slot.
+    pub(super) slots: BTreeMap<u8, izzydb_core::schema::AttributeValue>,
+}
 
 /// Read-your-own-writes transaction overlay across segment store, id map, ANN tree,
 /// attribute postings, zones, counts, and FTS indexes.
@@ -61,9 +90,10 @@ pub struct TxContext<'a> {
     dirty_fts_positions: BTreeMap<(TermId, RowBlock), Option<Vec<u8>>>,
     dirty_fts_doc_lens: BTreeMap<(AttrId, RowBlock), Option<Vec<u8>>>,
     dirty_columns: BTreeMap<[u8; 10], Vec<u8>>,
+    dirty_column_dicts: BTreeMap<(SegmentId, AttrId, u32), ColumnDict>,
     dirty_bsi: BTreeMap<(AttrId, SegmentId, u32, u8), Option<Vec<u8>>>,
     dirty_row_patches: BTreeMap<RowId, BTreeMap<AttrId, izzydb_core::schema::AttributeValue>>,
-    dirty_column_patches: BTreeMap<[u8; 10], (AttributeType, BTreeMap<u8, izzydb_core::schema::AttributeValue>)>,
+    dirty_column_patches: BTreeMap<[u8; 10], StagedColumnPatch>,
     dirty_posting_patches: BTreeMap<Vec<u8>, BTreeMap<LocalId, bool>>,
     retire_segments: Vec<(SegmentId, Vec<AttrId>)>,
 }
@@ -111,6 +141,7 @@ impl<'a> TxContext<'a> {
             dirty_fts_positions: BTreeMap::new(),
             dirty_fts_doc_lens: BTreeMap::new(),
             dirty_columns: BTreeMap::new(),
+            dirty_column_dicts: BTreeMap::new(),
             dirty_bsi: BTreeMap::new(),
             dirty_row_patches: BTreeMap::new(),
             dirty_column_patches: BTreeMap::new(),
