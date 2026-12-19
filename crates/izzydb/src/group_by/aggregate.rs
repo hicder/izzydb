@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use izzydb_core::config::{AttrId, RowId};
+use izzydb_core::config::{AttrId, RowId, SegmentId};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::facet::FacetSpec;
 use izzydb_core::filter::Filter;
@@ -12,12 +12,16 @@ use izzydb_core::group_by::{
     GroupNullPolicy, GroupedAggregateResponse,
 };
 use izzydb_core::rowset::RowSet;
-use izzydb_core::schema::ScalarValue;
+use izzydb_core::schema::{AttributeType, ScalarValue};
+use izzydb_storage::column::{ColumnBlockView, ColumnDict};
 
-use super::accum::{AggPlan, FinishedGroup, GroupAcc, sort_groups};
+use super::accum::{
+    AggPlan, ChunkAcc, FinishedGroup, GroupAcc, PlanAttrBlock, sort_groups,
+};
 use super::collector::CollectedGroup;
 use super::key::{
-    GroupKeyId, KeyEncoder, is_null_keyed, key_at, read_columns, read_columns_any_order,
+    FastHashMap, GroupKeyId, KeyEncoder, KeyInput, is_null_keyed, key_at, read_columns,
+    read_columns_any_order,
 };
 use crate::attr_reader::ColumnReader;
 use crate::collection::Collection;
@@ -35,6 +39,9 @@ const SCAN_CHUNK: usize = 1024;
 /// whole population instead of building a very wide `OR`.
 const MAX_KEY_FILTER_GROUPS: usize = 256;
 
+/// Largest row batch scanned together; chunk-aligned batches hold one `(seg, chunk)`.
+const ROW_CHUNK_MAX: usize = 65_536;
+
 /// Call `f` with consecutive batches of `rows` in `RowId` order.
 fn for_each_chunk(rows: &RowSet, mut f: impl FnMut(&[RowId]) -> Result<()>) -> Result<()> {
     let mut chunk: Vec<RowId> = Vec::with_capacity(SCAN_CHUNK);
@@ -44,6 +51,31 @@ fn for_each_chunk(rows: &RowSet, mut f: impl FnMut(&[RowId]) -> Result<()>) -> R
             f(&chunk)?;
             chunk.clear();
         }
+    }
+    if !chunk.is_empty() {
+        f(&chunk)?;
+    }
+    Ok(())
+}
+
+/// Call `f` with consecutive batches aligned to `(segment, chunk)` boundaries, reusing each
+/// chunk's dictionary across up to 256 column blocks.
+fn for_each_row_chunk(
+    rows: &RowSet,
+    mut f: impl FnMut(&[RowId]) -> Result<()>,
+) -> Result<()> {
+    let mut chunk: Vec<RowId> = Vec::with_capacity(SCAN_CHUNK);
+    let mut current: Option<(SegmentId, u32)> = None;
+    for row in rows.iter() {
+        let key = (row.seg(), row.block_idx() >> 8);
+        if let Some(cur) = current
+            && (cur != key || chunk.len() >= ROW_CHUNK_MAX)
+        {
+            f(&chunk)?;
+            chunk.clear();
+        }
+        current = Some(key);
+        chunk.push(row);
     }
     if !chunk.is_empty() {
         f(&chunk)?;
@@ -207,7 +239,130 @@ fn read_plan(key_ids: &[AttrId], agg: &AggPlan) -> (Vec<AttrId>, Vec<usize>) {
     (read, positions)
 }
 
+fn dict_missing_error() -> TreeError {
+    TreeError::CorruptedData("dictionary-encoded ColumnBlock requires a ColumnDict".into())
+}
+
+fn dict_code_error(code: u32, dict: &ColumnDict) -> TreeError {
+    TreeError::CorruptedData(format!(
+        "ColumnBlock dictionary code {code} out of range for dictionary of {} entries",
+        dict.len()
+    ))
+}
+
+fn extract_key_input<'a>(
+    view: Option<ColumnBlockView<'a>>,
+    slot: u8,
+    attr_type: AttributeType,
+    dict: Option<&'a ColumnDict>,
+) -> Result<KeyInput<'a>> {
+    let Some(view) = view else {
+        return Ok(KeyInput::Null);
+    };
+    if !view.is_present(slot) {
+        return Ok(KeyInput::Null);
+    }
+    Ok(match attr_type {
+        AttributeType::Bool => KeyInput::Bool(view.get_bool(slot).unwrap()),
+        AttributeType::Int => KeyInput::Int(view.get_i64(slot).unwrap()),
+        AttributeType::Uint => KeyInput::Uint(view.get_u64(slot).unwrap()),
+        AttributeType::Float => KeyInput::Float(view.get_f64(slot).unwrap()),
+        AttributeType::String => {
+            if view.is_dict() {
+                let dict = dict.ok_or_else(dict_missing_error)?;
+                let codes = view.dict_codes().ok_or_else(|| {
+                    TreeError::CorruptedData(
+                        "dictionary-encoded ColumnBlock present slot missing code".into(),
+                    )
+                })?;
+                let code = codes
+                    .code_at(slot)
+                    .ok_or_else(|| {
+                        TreeError::CorruptedData(
+                            "dictionary-encoded ColumnBlock present slot missing code".into(),
+                        )
+                    })?;
+                let s = dict.get_str(code).ok_or_else(|| dict_code_error(code, dict))?;
+                KeyInput::Str(s)
+            } else {
+                let bytes = view.get_str(slot).expect("present string slot has bytes");
+                let s = std::str::from_utf8(bytes).map_err(|e| {
+                    TreeError::CorruptedData(format!("column string utf8: {e}"))
+                })?;
+                KeyInput::Str(s)
+            }
+        }
+        other => {
+            return Err(TreeError::InvariantViolation(format!(
+                "group key attribute has unsupported type {other:?}"
+            )));
+        }
+    })
+}
+
+fn merge_chunk_acc(
+    plan: &AggPlan,
+    plan_dicts: &[Option<&ColumnDict>],
+    key: Vec<ScalarValue>,
+    id: GroupKeyId,
+    acc: ChunkAcc,
+    index: &mut FastHashMap<GroupKeyId, usize>,
+    groups: &mut Vec<(Vec<ScalarValue>, GroupAcc)>,
+) -> Result<()> {
+    let slot = if let Some(&slot) = index.get(&id) {
+        slot
+    } else {
+        let slot = groups.len();
+        groups.push((key, GroupAcc::new(plan)));
+        index.insert(id, slot);
+        slot
+    };
+    let other = acc.into_group_acc(plan, plan_dicts)?;
+    groups[slot].1.merge(plan, &other);
+    Ok(())
+}
+
+/// Fold one row batch through the generic `ScalarValue` column reader (open segments or
+/// attributes that are not columnar).
+#[allow(clippy::too_many_arguments)]
+fn fold_scalar_chunk(
+    reader: &ColumnReader<'_>,
+    read: &[AttrId],
+    nkeys: usize,
+    positions: &[usize],
+    plan: &AggPlan,
+    null_policy: GroupNullPolicy,
+    encoder: &mut KeyEncoder,
+    index: &mut FastHashMap<GroupKeyId, usize>,
+    groups: &mut Vec<(Vec<ScalarValue>, GroupAcc)>,
+    chunk: &[RowId],
+) -> Result<()> {
+    let cols = read_columns(reader, read, chunk)?;
+    let mut values: Vec<Option<&ScalarValue>> = Vec::with_capacity(positions.len());
+    for i in 0..chunk.len() {
+        if null_policy == GroupNullPolicy::Exclude
+            && cols[..nkeys].iter().any(|c| c[i].is_none())
+        {
+            continue;
+        }
+        let id = encoder.encode_with(nkeys, |c| cols[c][i].as_ref());
+        let slot = if let Some(&slot) = index.get(&id) {
+            slot
+        } else {
+            let slot = groups.len();
+            groups.push((key_at(&cols[..nkeys], i), GroupAcc::new(plan)));
+            index.insert(id, slot);
+            slot
+        };
+        values.clear();
+        values.extend(positions.iter().map(|&p| cols[p][i].as_ref()));
+        groups[slot].1.add(plan, &values);
+    }
+    Ok(())
+}
+
 /// Fold every row of `rows` into per-group accumulators.
+#[allow(clippy::needless_range_loop)]
 fn hash_aggregate(
     ctx: &PlanContext<'_>,
     spec: &GroupAggregateSpec,
@@ -220,30 +375,348 @@ fn hash_aggregate(
     let plan = AggPlan::new(ctx.schema, &spec.aggregates)?;
     let (read, positions) = read_plan(&key_ids, &plan);
     let nkeys = key_ids.len();
+    let read_types: Vec<AttributeType> = read
+        .iter()
+        .map(|&attr| {
+            ctx.schema
+                .get_by_id(attr)
+                .map(|e| e.attr_type)
+                .ok_or_else(|| TreeError::InvariantViolation(format!("unknown attr {attr}")))
+        })
+        .collect::<Result<_>>()?;
+    let plan_needs_value: Vec<bool> = (0..plan.attrs.len())
+        .map(|p| {
+            plan.specs
+                .iter()
+                .zip(&plan.slots)
+                .any(|(spec, slot)| {
+                    *slot == Some(p)
+                        && !matches!(spec.kind, AggregateKind::CountPresent(_))
+                })
+        })
+        .collect();
+    let key_is_dict_string = ctx
+        .schema
+        .get_by_id(key_ids[0])
+        .is_some_and(|e| e.dictionary && e.attr_type == AttributeType::String);
     let reader = ColumnReader::new(ctx);
     let mut encoder = KeyEncoder::new(ctx.schema, &spec.attrs)?;
-    let mut index: HashMap<GroupKeyId, usize> = HashMap::new();
+    let mut index: FastHashMap<GroupKeyId, usize> = FastHashMap::default();
     let mut groups: Vec<(Vec<ScalarValue>, GroupAcc)> = Vec::new();
-    for_each_chunk(rows, |chunk| {
-        let cols = read_columns(&reader, &read, chunk)?;
-        let mut values: Vec<Option<&ScalarValue>> = Vec::with_capacity(positions.len());
-        for i in 0..chunk.len() {
-            if spec.null_policy == GroupNullPolicy::Exclude
-                && cols[..nkeys].iter().any(|c| c[i].is_none())
-            {
-                continue;
+
+    for_each_row_chunk(rows, |chunk| {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let seg = chunk[0].seg();
+        let all_columnar = read
+            .iter()
+            .all(|&attr| reader.segment_has_columns(seg, attr));
+        if !all_columnar {
+            return fold_scalar_chunk(
+                &reader,
+                &read,
+                nkeys,
+                &positions,
+                &plan,
+                spec.null_policy,
+                &mut encoder,
+                &mut index,
+                &mut groups,
+                chunk,
+            );
+        }
+
+        let mut loaded = Vec::with_capacity(read.len());
+        for &attr in &read {
+            let (mut chunks, fallback) = reader.load_column_chunks(attr, chunk)?;
+            if chunks.len() != 1 || !fallback.is_empty() {
+                return fold_scalar_chunk(
+                    &reader,
+                    &read,
+                    nkeys,
+                    &positions,
+                    &plan,
+                    spec.null_policy,
+                    &mut encoder,
+                    &mut index,
+                    &mut groups,
+                    chunk,
+                );
             }
-            let id = encoder.encode_with(nkeys, |c| cols[c][i].as_ref());
-            let slot = *index.entry(id).or_insert_with(|| {
-                groups.push((key_at(&cols[..nkeys], i), GroupAcc::new(&plan)));
-                groups.len() - 1
+            loaded.push(chunks.pop().unwrap());
+        }
+        let mut views = Vec::with_capacity(loaded.len());
+        for chunk_data in &loaded {
+            views.push(chunk_data.views()?);
+        }
+        let dicts: Vec<Option<&ColumnDict>> =
+            loaded.iter().map(|chunk_data| chunk_data.dict()).collect();
+        let plan_dicts: Vec<Option<&ColumnDict>> =
+            positions.iter().map(|&r| dicts[r]).collect();
+        let block_count = loaded[0].block_count();
+        let single_dict_key = nkeys == 1
+            && key_is_dict_string
+            && views[0]
+                .iter()
+                .all(|view| view.as_ref().is_none_or(|v| v.is_dict()));
+
+        let single_fixed_key = nkeys == 1
+            && matches!(
+                read_types[0],
+                AttributeType::Int | AttributeType::Uint | AttributeType::Bool
+            );
+        let mut key_inputs: Vec<KeyInput<'_>> = Vec::with_capacity(nkeys);
+        let mut plan_blocks: Vec<PlanAttrBlock<'_>> = Vec::with_capacity(plan.attrs.len());
+
+        if single_dict_key {
+            let dict = loaded[0].dict();
+            let dict_len = dict.map_or(0, ColumnDict::len);
+            let use_dense = dict.is_some_and(|d| {
+                d.len() <= 4096 || chunk.len().saturating_mul(4) >= d.len()
             });
-            values.clear();
-            values.extend(positions.iter().map(|&p| cols[p][i].as_ref()));
-            groups[slot].1.add(&plan, &values);
+            let mut dense: Vec<Option<ChunkAcc>> = Vec::new();
+            if use_dense {
+                dense.resize_with(dict_len, || None);
+            }
+            let mut sparse: FastHashMap<u32, ChunkAcc> = FastHashMap::default();
+            let mut null_acc: Option<ChunkAcc> = None;
+
+            for bi in 0..block_count {
+                let row_range = loaded[0].row_range(bi);
+                plan_blocks.clear();
+                for (p, &read_i) in positions.iter().enumerate() {
+                    plan_blocks.push(PlanAttrBlock::new(
+                        views[read_i][bi],
+                        read_types[read_i],
+                        plan_needs_value[p],
+                        dicts[read_i],
+                    ));
+                }
+                let key_view = views[0][bi];
+                let key_codes = key_view.and_then(|v| v.dict_codes());
+                for ri in row_range {
+                    let slot = chunk[ri].slot();
+                    let present = key_view.is_some_and(|v| v.is_present(slot));
+                    if !present {
+                        if spec.null_policy == GroupNullPolicy::Exclude {
+                            continue;
+                        }
+                        let acc = null_acc.get_or_insert_with(|| ChunkAcc::new(&plan));
+                        acc.add_row(&plan, &plan_blocks, slot)?;
+                        continue;
+                    }
+                    let dict = dict.ok_or_else(dict_missing_error)?;
+                    let code = key_codes
+                        .and_then(|codes| codes.code_at(slot))
+                        .ok_or_else(|| {
+                            TreeError::CorruptedData(
+                                "dictionary-encoded ColumnBlock present slot missing code"
+                                    .into(),
+                            )
+                        })?;
+                    if code as usize >= dict_len {
+                        return Err(dict_code_error(code, dict));
+                    }
+                    let acc = if use_dense {
+                        let slot_acc = &mut dense[code as usize];
+                        if slot_acc.is_none() {
+                            *slot_acc = Some(ChunkAcc::new(&plan));
+                        }
+                        slot_acc.as_mut().unwrap()
+                    } else {
+                        sparse
+                            .entry(code)
+                            .or_insert_with(|| ChunkAcc::new(&plan))
+                    };
+                    acc.add_row(&plan, &plan_blocks, slot)?;
+                }
+            }
+
+            if !sparse.is_empty() || dense.iter().any(Option::is_some) {
+                let dict = dict.ok_or_else(dict_missing_error)?;
+                if use_dense {
+                    for (code, slot_acc) in dense.into_iter().enumerate() {
+                        let Some(acc) = slot_acc else {
+                            continue;
+                        };
+                        let code = code as u32;
+                        let s = dict.get_str(code).ok_or_else(|| dict_code_error(code, dict))?;
+                        let key_str = s.to_owned();
+                        let id = encoder.encode_single_string(&key_str);
+                        merge_chunk_acc(
+                            &plan,
+                            &plan_dicts,
+                            vec![ScalarValue::String(key_str)],
+                            id,
+                            acc,
+                            &mut index,
+                            &mut groups,
+                        )?;
+                    }
+                } else {
+                    for (code, acc) in sparse {
+                        let s = dict.get_str(code).ok_or_else(|| dict_code_error(code, dict))?;
+                        let key_str = s.to_owned();
+                        let id = encoder.encode_single_string(&key_str);
+                        merge_chunk_acc(
+                            &plan,
+                            &plan_dicts,
+                            vec![ScalarValue::String(key_str)],
+                            id,
+                            acc,
+                            &mut index,
+                            &mut groups,
+                        )?;
+                    }
+                }
+            }
+            if let Some(acc) = null_acc {
+                let id = encoder.encode_single_null();
+                merge_chunk_acc(
+                    &plan,
+                    &plan_dicts,
+                    vec![ScalarValue::Null],
+                    id,
+                    acc,
+                    &mut index,
+                    &mut groups,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let mut chunk_accs: Vec<Option<ChunkAcc>> = Vec::new();
+        let mut touched: Vec<usize> = Vec::new();
+        if single_fixed_key {
+            let ty = read_types[0];
+            for bi in 0..block_count {
+                let row_range = loaded[0].row_range(bi);
+                plan_blocks.clear();
+                for (p, &read_i) in positions.iter().enumerate() {
+                    plan_blocks.push(PlanAttrBlock::new(
+                        views[read_i][bi],
+                        read_types[read_i],
+                        plan_needs_value[p],
+                        dicts[read_i],
+                    ));
+                }
+                let key_view = views[0][bi];
+                for ri in row_range {
+                    let slot = chunk[ri].slot();
+                    let present = key_view.is_some_and(|v| v.is_present(slot));
+                    let id = if !present {
+                        if spec.null_policy == GroupNullPolicy::Exclude {
+                            continue;
+                        }
+                        GroupKeyId::Fixed(None)
+                    } else {
+                        let key_view = key_view.unwrap();
+                        let value = match ty {
+                            AttributeType::Int => {
+                                (key_view.get_i64(slot).unwrap() as u64) ^ (1 << 63)
+                            }
+                            AttributeType::Uint => key_view.get_u64(slot).unwrap(),
+                            AttributeType::Bool => u64::from(key_view.get_bool(slot).unwrap()),
+                            _ => unreachable!(),
+                        };
+                        GroupKeyId::Fixed(Some(value))
+                    };
+                    let group_slot = if let Some(&slot) = index.get(&id) {
+                        slot
+                    } else {
+                        let scalar = match id {
+                            GroupKeyId::Fixed(None) => ScalarValue::Null,
+                            GroupKeyId::Fixed(Some(v)) => match ty {
+                                AttributeType::Int => ScalarValue::Int((v ^ (1 << 63)) as i64),
+                                AttributeType::Uint => ScalarValue::Uint(v),
+                                AttributeType::Bool => ScalarValue::Bool(v != 0),
+                                _ => unreachable!(),
+                            },
+                            _ => unreachable!(),
+                        };
+                        let slot = groups.len();
+                        groups.push((vec![scalar], GroupAcc::new(&plan)));
+                        index.insert(id, slot);
+                        slot
+                    };
+                    if chunk_accs.len() < groups.len() {
+                        chunk_accs.resize_with(groups.len(), || None);
+                    }
+                    if chunk_accs[group_slot].is_none() {
+                        chunk_accs[group_slot] = Some(ChunkAcc::new(&plan));
+                        touched.push(group_slot);
+                    }
+                    let acc = chunk_accs[group_slot].as_mut().unwrap();
+                    acc.add_row(&plan, &plan_blocks, slot)?;
+                }
+            }
+            for group_slot in touched {
+                if let Some(acc) = chunk_accs[group_slot].take() {
+                    let other = acc.into_group_acc(&plan, &plan_dicts)?;
+                    groups[group_slot].1.merge(&plan, &other);
+                }
+            }
+            return Ok(());
+        }
+
+        for bi in 0..block_count {
+            let row_range = loaded[0].row_range(bi);
+            plan_blocks.clear();
+            for (p, &read_i) in positions.iter().enumerate() {
+                plan_blocks.push(PlanAttrBlock::new(
+                    views[read_i][bi],
+                    read_types[read_i],
+                    plan_needs_value[p],
+                    dicts[read_i],
+                ));
+            }
+            for ri in row_range {
+                let slot = chunk[ri].slot();
+                key_inputs.clear();
+                let mut null_key = false;
+                for ki in 0..nkeys {
+                    let input =
+                        extract_key_input(views[ki][bi], slot, read_types[ki], dicts[ki])?;
+                    if matches!(input, KeyInput::Null) {
+                        null_key = true;
+                    }
+                    key_inputs.push(input);
+                }
+                if null_key && spec.null_policy == GroupNullPolicy::Exclude {
+                    continue;
+                }
+                let id = encoder.encode_inputs(&key_inputs);
+                let group_slot = if let Some(&slot) = index.get(&id) {
+                    slot
+                } else {
+                    let key: Vec<ScalarValue> =
+                        key_inputs.iter().map(|input| input.into_scalar()).collect();
+                    let slot = groups.len();
+                    groups.push((key, GroupAcc::new(&plan)));
+                    index.insert(id, slot);
+                    slot
+                };
+                if chunk_accs.len() < groups.len() {
+                    chunk_accs.resize_with(groups.len(), || None);
+                }
+                if chunk_accs[group_slot].is_none() {
+                    chunk_accs[group_slot] = Some(ChunkAcc::new(&plan));
+                    touched.push(group_slot);
+                }
+                let acc = chunk_accs[group_slot].as_mut().unwrap();
+                acc.add_row(&plan, &plan_blocks, slot)?;
+            }
+        }
+        for group_slot in touched {
+            if let Some(acc) = chunk_accs[group_slot].take() {
+                let other = acc.into_group_acc(&plan, &plan_dicts)?;
+                groups[group_slot].1.merge(&plan, &other);
+            }
         }
         Ok(())
     })?;
+
     Ok(groups
         .into_iter()
         .map(|(key, acc)| FinishedGroup {

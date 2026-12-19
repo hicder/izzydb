@@ -22,11 +22,12 @@ use izzydb_core::facet::{FacetSpec, FacetedSearchResponse};
 use izzydb_core::filter::Filter;
 use izzydb_core::rank::{NullsOrder, OrderBySpec, OrderedResult, SortDirection, validate_order_by};
 use izzydb_core::rowset::{Liveness, RowSet};
-use izzydb_core::schema::ScalarValue;
+use izzydb_core::schema::{CollectionSchema, ScalarValue};
 use izzydb_storage::SegmentTableSnapshot;
 use izzydb_storage::codec::{
     SegPostingView, decode_scalar_val_bytes, ordered_type_tag,
 };
+use izzydb_storage::column::ColumnDict;
 
 use crate::attr_reader::{AttrReader, ColumnReader};
 use crate::collection::Collection;
@@ -49,34 +50,6 @@ fn scalar_cmp(a: &ScalarValue, b: &ScalarValue) -> Ordering {
         (ScalarValue::Bool(x), ScalarValue::Bool(y)) => x.cmp(y),
         _ => Ordering::Equal,
     }
-}
-
-/// Compare two key tuples under `specs` (nulls placed per spec regardless of direction).
-fn cmp_keys(specs: &[OrderBySpec], a: &[ScalarValue], b: &[ScalarValue]) -> Ordering {
-    for (spec, (x, y)) in specs.iter().zip(a.iter().zip(b)) {
-        let ord = match (matches!(x, ScalarValue::Null), matches!(y, ScalarValue::Null)) {
-            (true, true) => Ordering::Equal,
-            (true, false) => match spec.nulls {
-                NullsOrder::First => Ordering::Less,
-                NullsOrder::Last => Ordering::Greater,
-            },
-            (false, true) => match spec.nulls {
-                NullsOrder::First => Ordering::Greater,
-                NullsOrder::Last => Ordering::Less,
-            },
-            (false, false) => {
-                let o = scalar_cmp(x, y);
-                match spec.direction {
-                    SortDirection::Asc => o,
-                    SortDirection::Desc => o.reverse(),
-                }
-            }
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
 }
 
 /// The rows an ordered stream may emit, borrowed from the executed filter.
@@ -462,12 +435,295 @@ impl SortedRow {
     }
 }
 
+/// Compact sort value for a dictionary-encoded `String` column.
+///
+/// ```text
+/// Dict { chunk_idx: 0, code: 42 }   // code in the batch's dictionary table
+/// Raw(3)                           // index into the raw fallback string pool
+/// ```
+#[derive(Debug, Clone, Copy)]
+enum DictSortVal {
+    /// Dictionary code from the `chunk_idx`-th dictionary in the batch table.
+    Dict { chunk_idx: u16, code: u32 },
+    /// Raw/open-segment string at `index` in the fallback pool.
+    Raw(u32),
+}
+
+/// Loaded sort-key column for the in-memory `ORDER BY` path.
+enum SortColumn {
+    /// Non-dictionary attribute, read into borrowed-from-row owned scalars once.
+    Scalar(Vec<Option<ScalarValue>>),
+    /// Dictionary-encoded string attribute stored as compact codes until materialization.
+    DictString(DictStringColumn),
+}
+
+/// Compact dictionary-string sort buffer for one sort column.
+struct DictStringColumn {
+    /// Per row compact value (`None` when null/missing).
+    vals: Vec<Option<DictSortVal>>,
+    /// Dictionaries referenced by `DictSortVal::Dict`.
+    dicts: Vec<Arc<ColumnDict>>,
+    /// Raw strings for raw blocks and open-segment fallback rows.
+    raw: Vec<String>,
+    /// True when every non-null value is a code in one sorted dictionary.
+    single_sorted_chunk: bool,
+}
+
+impl SortColumn {
+    fn is_null(&self, row_idx: usize) -> bool {
+        match self {
+            Self::Scalar(vals) => vals[row_idx].is_none(),
+            Self::DictString(col) => col.vals[row_idx].is_none(),
+        }
+    }
+
+    fn cmp_non_null(&self, a: usize, b: usize) -> Ordering {
+        match self {
+            Self::Scalar(vals) => {
+                let x = vals[a].as_ref().expect("non-null sort value");
+                let y = vals[b].as_ref().expect("non-null sort value");
+                scalar_cmp(x, y)
+            }
+            Self::DictString(col) => {
+                let x = col.vals[a].expect("non-null sort value");
+                let y = col.vals[b].expect("non-null sort value");
+                match (x, y) {
+                    (
+                        DictSortVal::Dict {
+                            chunk_idx: ca,
+                            code: xa,
+                        },
+                        DictSortVal::Dict {
+                            chunk_idx: cb,
+                            code: xb,
+                        },
+                    ) => {
+                        if col.single_sorted_chunk
+                            || (ca == cb && col.dicts[ca as usize].is_sorted())
+                        {
+                            xa.cmp(&xb)
+                        } else {
+                            let da = col.dicts[ca as usize]
+                                .get(xa)
+                                .expect("validated dictionary code");
+                            let db = col.dicts[cb as usize]
+                                .get(xb)
+                                .expect("validated dictionary code");
+                            da.cmp(db)
+                        }
+                    }
+                    (DictSortVal::Dict { chunk_idx, code }, DictSortVal::Raw(idx)) => col.dicts
+                        [chunk_idx as usize]
+                        .get(code)
+                        .expect("validated dictionary code")
+                        .cmp(col.raw[idx as usize].as_bytes()),
+                    (DictSortVal::Raw(idx), DictSortVal::Dict { chunk_idx, code }) => col.raw
+                        [idx as usize]
+                        .as_bytes()
+                        .cmp(
+                            col.dicts[chunk_idx as usize]
+                                .get(code)
+                                .expect("validated dictionary code"),
+                        ),
+                    (DictSortVal::Raw(x), DictSortVal::Raw(y)) => {
+                        col.raw[x as usize].as_bytes().cmp(col.raw[y as usize].as_bytes())
+                    }
+                }
+            }
+        }
+    }
+
+    fn materialize(&self, row_idx: usize) -> ScalarValue {
+        match self {
+            Self::Scalar(vals) => vals[row_idx].clone().unwrap_or(ScalarValue::Null),
+            Self::DictString(col) => match col.vals[row_idx] {
+                None => ScalarValue::Null,
+                Some(DictSortVal::Dict { chunk_idx, code }) => ScalarValue::String(
+                    col.dicts[chunk_idx as usize]
+                        .get_str(code)
+                        .expect("validated dictionary code")
+                        .to_owned(),
+                ),
+                Some(DictSortVal::Raw(idx)) => {
+                    ScalarValue::String(col.raw[idx as usize].clone())
+                }
+            },
+        }
+    }
+}
+
+fn read_dict_sort_column(
+    reader: &ColumnReader<'_>,
+    attr_id: AttrId,
+    rows: &[RowId],
+) -> Result<DictStringColumn> {
+    let (chunks, fallback_indices) = reader.load_column_chunks(attr_id, rows)?;
+    let mut vals: Vec<Option<DictSortVal>> = vec![None; rows.len()];
+    let mut dicts: Vec<Arc<ColumnDict>> = Vec::new();
+    let mut raw: Vec<String> = Vec::new();
+    for chunk in &chunks {
+        let views = chunk.views()?;
+        let chunk_idx = match chunk.dict_arc().cloned() {
+            Some(dict) => {
+                let idx = u16::try_from(dicts.len()).map_err(|_| {
+                    TreeError::InvariantViolation("too many dictionaries in ORDER BY batch".into())
+                })?;
+                dicts.push(dict);
+                Some(idx)
+            }
+            None => None,
+        };
+        for (bi, opt_view) in views.iter().enumerate() {
+            let Some(view) = *opt_view else {
+                continue;
+            };
+            let row_range = chunk.row_range(bi);
+            if view.is_dict() {
+                let dict_idx = chunk_idx.ok_or_else(|| {
+                    TreeError::CorruptedData(
+                        "dictionary-encoded ColumnBlock requires a ColumnDict".into(),
+                    )
+                })?;
+                let dict = &dicts[dict_idx as usize];
+                let codes = view.dict_codes().ok_or_else(|| {
+                    TreeError::CorruptedData("invalid dictionary ColumnBlock width".into())
+                })?;
+                for ri in row_range {
+                    let slot = rows[ri].slot();
+                    if !view.is_present(slot) {
+                        continue;
+                    }
+                    let code = codes.code_at(slot).ok_or_else(|| {
+                        TreeError::CorruptedData(
+                            "dictionary-encoded ColumnBlock present slot missing code".into(),
+                        )
+                    })?;
+                    if dict.get(code).is_none() {
+                        return Err(TreeError::CorruptedData(format!(
+                            "ColumnBlock dictionary code {code} out of range for dictionary of {} entries",
+                            dict.len()
+                        )));
+                    }
+                    vals[ri] = Some(DictSortVal::Dict {
+                        chunk_idx: dict_idx,
+                        code,
+                    });
+                }
+            } else {
+                for ri in row_range {
+                    let slot = rows[ri].slot();
+                    if !view.is_present(slot) {
+                        continue;
+                    }
+                    let bytes = view.get_str(slot).expect("present string slot has bytes");
+                    let s = std::str::from_utf8(bytes).map_err(|e| {
+                        TreeError::CorruptedData(format!("column string utf8: {e}"))
+                    })?;
+                    let idx = u32::try_from(raw.len()).map_err(|_| {
+                        TreeError::InvariantViolation("too many raw strings in ORDER BY batch".into())
+                    })?;
+                    raw.push(s.to_owned());
+                    vals[ri] = Some(DictSortVal::Raw(idx));
+                }
+            }
+        }
+    }
+    if !fallback_indices.is_empty() {
+        let fb_rows: Vec<RowId> = fallback_indices.iter().map(|&i| rows[i]).collect();
+        let mut fb_vals = Vec::with_capacity(fb_rows.len());
+        reader.read_scalars(attr_id, &fb_rows, &mut fb_vals)?;
+        for (ri, val) in fallback_indices.into_iter().zip(fb_vals) {
+            match val {
+                None | Some(ScalarValue::Null) => {}
+                Some(ScalarValue::String(s)) => {
+                    let idx = u32::try_from(raw.len()).map_err(|_| {
+                        TreeError::InvariantViolation(
+                            "too many raw strings in ORDER BY batch".into(),
+                        )
+                    })?;
+                    raw.push(s);
+                    vals[ri] = Some(DictSortVal::Raw(idx));
+                }
+                Some(other) => {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "unexpected non-string sort value {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+    let mut single_chunk: Option<u16> = None;
+    let mut single = true;
+    for val in vals.iter().flatten() {
+        match *val {
+            DictSortVal::Dict { chunk_idx, .. } => {
+                if let Some(cur) = single_chunk {
+                    if cur != chunk_idx {
+                        single = false;
+                        break;
+                    }
+                } else {
+                    single_chunk = Some(chunk_idx);
+                }
+            }
+            DictSortVal::Raw(_) => {
+                single = false;
+                break;
+            }
+        }
+    }
+    let single_sorted_chunk =
+        single && single_chunk.is_some_and(|idx| dicts[idx as usize].is_sorted());
+    Ok(DictStringColumn {
+        vals,
+        dicts,
+        raw,
+        single_sorted_chunk,
+    })
+}
+
+fn cmp_row_indices(
+    order_by: &[OrderBySpec],
+    skip: usize,
+    columns: &[SortColumn],
+    doc_ids: &[DocId],
+    a: usize,
+    b: usize,
+) -> Ordering {
+    for (j, column) in columns.iter().enumerate() {
+        let spec = &order_by[skip + j];
+        let ord = match (column.is_null(a), column.is_null(b)) {
+            (true, true) => Ordering::Equal,
+            (true, false) => match spec.nulls {
+                NullsOrder::First => Ordering::Less,
+                NullsOrder::Last => Ordering::Greater,
+            },
+            (false, true) => match spec.nulls {
+                NullsOrder::First => Ordering::Greater,
+                NullsOrder::Last => Ordering::Less,
+            },
+            (false, false) => {
+                let o = column.cmp_non_null(a, b);
+                match spec.direction {
+                    SortDirection::Asc => o,
+                    SortDirection::Desc => o.reverse(),
+                }
+            }
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    doc_ids[a].cmp(&doc_ids[b])
+}
+
 /// The best `limit` of `rows` by `order_by` then `DocId`. `known_primary` is the value every
 /// row has for `order_by[0]`, when the caller knows it, so that column is not read.
+#[allow(clippy::too_many_arguments)]
 fn sort_rows_with_reader(
     storage: &izzydb_storage::Storage,
-    schema: &izzydb_core::schema::CollectionSchema,
-    reader: &dyn AttrReader,
+    schema: &CollectionSchema,
+    reader: &ColumnReader<'_>,
     order_by: &[OrderBySpec],
     known_primary: Option<&ScalarValue>,
     rows: &[RowId],
@@ -487,33 +743,48 @@ fn sort_rows_with_reader(
         .map(|s| schema.get_by_name(&s.attr).map(|e| e.id).unwrap_or_default())
         .collect();
 
-    let mut per_attr_vals: Vec<Vec<Option<ScalarValue>>> =
-        vec![Vec::with_capacity(sorted_rows.len()); attr_ids.len()];
-    for (col_buf, &attr_id) in per_attr_vals.iter_mut().zip(&attr_ids) {
-        reader.read_scalars(attr_id, &sorted_rows, col_buf)?;
+    let mut columns = Vec::with_capacity(attr_ids.len());
+    for &attr_id in &attr_ids {
+        let is_dict = schema
+            .get_by_id(attr_id)
+            .is_some_and(|entry| entry.dictionary);
+        if is_dict {
+            columns.push(SortColumn::DictString(read_dict_sort_column(
+                reader,
+                attr_id,
+                &sorted_rows,
+            )?));
+        } else {
+            let mut col = Vec::with_capacity(sorted_rows.len());
+            reader.read_scalars(attr_id, &sorted_rows, &mut col)?;
+            columns.push(SortColumn::Scalar(col));
+        }
     }
 
-    let mut items: Vec<SortedRow> = Vec::with_capacity(sorted_rows.len());
-    for (idx, (doc, &row)) in doc_ids.into_iter().zip(&sorted_rows).enumerate() {
-        let keys = known_primary
-            .cloned()
-            .into_iter()
-            .chain(
-                per_attr_vals
-                    .iter()
-                    .map(|col| col[idx].clone().unwrap_or(ScalarValue::Null)),
-            )
-            .collect();
-        items.push(SortedRow { row, doc, keys });
-    }
-
-    let cmp = |a: &SortedRow, b: &SortedRow| {
-        cmp_keys(order_by, &a.keys, &b.keys).then_with(|| a.doc.cmp(&b.doc))
+    let mut indices: Vec<usize> = (0..sorted_rows.len()).collect();
+    let cmp = |&a: &usize, &b: &usize| {
+        cmp_row_indices(order_by, skip, &columns, &doc_ids, a, b)
     };
-    if items.len() > limit {
-        items.select_nth_unstable_by(limit - 1, cmp);
-        items.truncate(limit);
+    if indices.len() > limit {
+        indices.select_nth_unstable_by(limit - 1, cmp);
+        indices.truncate(limit);
     }
-    items.sort_by(cmp);
+    indices.sort_by(cmp);
+
+    let mut items = Vec::with_capacity(indices.len());
+    for idx in indices {
+        let mut keys = Vec::with_capacity(order_by.len());
+        if let Some(known) = known_primary {
+            keys.push(known.clone());
+        }
+        for column in &columns {
+            keys.push(column.materialize(idx));
+        }
+        items.push(SortedRow {
+            row: sorted_rows[idx],
+            doc: doc_ids[idx],
+            keys,
+        });
+    }
     Ok(items)
 }

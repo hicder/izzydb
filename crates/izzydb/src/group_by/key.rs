@@ -3,6 +3,9 @@
 //! A group key is a tuple of scalar values, one per `GroupBySpec::attrs` attribute. Two rows
 //! belong to the same group exactly when their [`GroupKeyId`]s are equal.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
 use izzydb_core::config::{AttrId, RowId};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{AttributeType, CollectionSchema, ScalarValue};
@@ -20,7 +23,7 @@ use crate::attr_reader::{AttrReader, ColumnReader};
 /// // attrs = ["tenant", "tag"]            -> Bytes(01 00 00 00 01 61 | 01 00 00 00 02 62 63)
 /// // Singleton null policy, hit #7        -> Singleton(7)
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GroupKeyId {
     /// Single `Int` / `Uint` / `Bool` key column, with `None` for `Null`. Needs no byte buffer.
     Fixed(Option<u64>),
@@ -30,6 +33,126 @@ pub(crate) enum GroupKeyId {
     /// A document that is its own group under [`izzydb_core::GroupNullPolicy::Singleton`],
     /// identified by its position in the candidate list.
     Singleton(u64),
+}
+
+impl Hash for GroupKeyId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Fixed(None) => state.write_u8(0),
+            Self::Fixed(Some(v)) => {
+                state.write_u8(1);
+                state.write_u64(*v);
+            }
+            Self::Bytes(bytes) => {
+                state.write_u8(2);
+                state.write_u32(bytes.len() as u32);
+                state.write(bytes);
+            }
+            Self::Singleton(v) => {
+                state.write_u8(3);
+                state.write_u64(*v);
+            }
+        }
+    }
+}
+
+/// Small non-cryptographic hasher for internal group-key maps.
+///
+/// Group keys are short canonical byte sequences or fixed integers; Fx-style mixing is much
+/// cheaper than SipHash while retaining good distribution for sequential integers and strings.
+///
+/// ```text
+/// let mut index: FastHashMap<GroupKeyId, usize> = FastHashMap::default();
+/// ```
+#[derive(Default)]
+pub(crate) struct FastHasher {
+    /// Accumulated Fx-style hash state.
+    hash: u64,
+}
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, value: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add(u64::from_le_bytes(*chunk));
+        }
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.add(u64::from_le_bytes(buf) ^ ((rem.len() as u64) << 56));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
+/// HashMap using the fast internal group-key hasher.
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+/// Borrowed scalar key component used while hashing rows without allocating `ScalarValue`s.
+///
+/// ```text
+/// KeyInput::Int(7) / KeyInput::Str("beef") / KeyInput::Null
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum KeyInput<'a> {
+    /// Missing or null key component.
+    Null,
+    /// Boolean key component.
+    Bool(bool),
+    /// Signed integer key component.
+    Int(i64),
+    /// Unsigned integer key component.
+    Uint(u64),
+    /// Floating-point key component (`-0.0` normalized to `+0.0` when encoded).
+    Float(f64),
+    /// Validated UTF-8 string key component.
+    Str(&'a str),
+}
+
+impl KeyInput<'_> {
+    /// Materialize this borrowed component as a [`ScalarValue`].
+    pub(crate) fn into_scalar(self) -> ScalarValue {
+        match self {
+            Self::Null => ScalarValue::Null,
+            Self::Bool(v) => ScalarValue::Bool(v),
+            Self::Int(v) => ScalarValue::Int(v),
+            Self::Uint(v) => ScalarValue::Uint(v),
+            Self::Float(v) => ScalarValue::Float(v),
+            Self::Str(s) => ScalarValue::String(s.to_owned()),
+        }
+    }
 }
 
 /// Turns key tuples into [`GroupKeyId`]s, reusing one scratch buffer.
@@ -91,7 +214,9 @@ impl KeyEncoder {
         for i in 0..columns {
             match get(i) {
                 None | Some(ScalarValue::Null) => self.scratch.push(0x00),
-                Some(ScalarValue::Bool(v)) => self.scratch.extend_from_slice(&[0x01, u8::from(*v)]),
+                Some(ScalarValue::Bool(v)) => {
+                    self.scratch.extend_from_slice(&[0x01, u8::from(*v)])
+                }
                 Some(ScalarValue::Int(v)) => {
                     self.scratch.push(0x01);
                     self.scratch.extend_from_slice(&v.to_be_bytes());
@@ -115,6 +240,66 @@ impl KeyEncoder {
                 }
             }
         }
+        GroupKeyId::Bytes(self.scratch.as_slice().into())
+    }
+
+    /// The identity of a row whose key components are supplied as borrowed [`KeyInput`]s.
+    /// Avoids constructing `ScalarValue::String` for dictionary-coded string keys.
+    pub(crate) fn encode_inputs(&mut self, inputs: &[KeyInput<'_>]) -> GroupKeyId {
+        if self.fixed && inputs.len() == 1 {
+            return GroupKeyId::Fixed(match inputs[0] {
+                KeyInput::Int(v) => Some((v as u64) ^ (1 << 63)),
+                KeyInput::Uint(v) => Some(v),
+                KeyInput::Bool(v) => Some(u64::from(v)),
+                _ => None,
+            });
+        }
+        self.scratch.clear();
+        for &input in inputs {
+            match input {
+                KeyInput::Null => self.scratch.push(0x00),
+                KeyInput::Bool(v) => {
+                    self.scratch.extend_from_slice(&[0x01, u8::from(v)])
+                }
+                KeyInput::Int(v) => {
+                    self.scratch.push(0x01);
+                    self.scratch.extend_from_slice(&v.to_be_bytes());
+                }
+                KeyInput::Uint(v) => {
+                    self.scratch.push(0x01);
+                    self.scratch.extend_from_slice(&v.to_be_bytes());
+                }
+                KeyInput::Float(v) => {
+                    let canonical = if v == 0.0 { 0.0 } else { v };
+                    self.scratch.push(0x01);
+                    self.scratch
+                        .extend_from_slice(&canonical.to_bits().to_be_bytes());
+                }
+                KeyInput::Str(s) => {
+                    self.scratch.push(0x01);
+                    self.scratch
+                        .extend_from_slice(&(s.len() as u32).to_be_bytes());
+                    self.scratch.extend_from_slice(s.as_bytes());
+                }
+            }
+        }
+        GroupKeyId::Bytes(self.scratch.as_slice().into())
+    }
+
+    /// Identity of a single non-null string key.
+    pub(crate) fn encode_single_string(&mut self, s: &str) -> GroupKeyId {
+        self.scratch.clear();
+        self.scratch.push(0x01);
+        self.scratch
+            .extend_from_slice(&(s.len() as u32).to_be_bytes());
+        self.scratch.extend_from_slice(s.as_bytes());
+        GroupKeyId::Bytes(self.scratch.as_slice().into())
+    }
+
+    /// Identity of a null key (single or composite all-null pattern for one column).
+    pub(crate) fn encode_single_null(&mut self) -> GroupKeyId {
+        self.scratch.clear();
+        self.scratch.push(0x00);
         GroupKeyId::Bytes(self.scratch.as_slice().into())
     }
 }
