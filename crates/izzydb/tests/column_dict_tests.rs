@@ -263,6 +263,57 @@ fn assert_queries_match_oracle(col: &Collection, oracle: &BTreeMap<DocId, Docume
     }
     assert_eq!(got_groups, expected_groups, "{context}: group_by mismatch");
     assert_eq!(got.total_rows, expected_total, "{context}: group_by total_rows");
+
+    // GROUP BY cat with MIN/MAX string aggregates (exercises dictionary code folding).
+    let spec = GroupAggregateSpec::new(
+        vec!["cat".into()],
+        vec![
+            AggregateSpec::min("cat"),
+            AggregateSpec::max("cat"),
+            AggregateSpec::count(),
+        ],
+    )
+    .with_null_policy(izzydb::GroupNullPolicy::Exclude);
+    let got = col.group_by(None, &spec).unwrap();
+    let mut expected: HashMap<String, (String, String, u64)> = HashMap::new();
+    for d in oracle.values() {
+        if let Some(AttributeValue::String(s)) = d.attributes.get("cat") {
+            expected
+                .entry(s.clone())
+                .and_modify(|(mn, mx, count)| {
+                    if s < mn {
+                        *mn = s.clone();
+                    }
+                    if s > mx {
+                        *mx = s.clone();
+                    }
+                    *count += 1;
+                })
+                .or_insert((s.clone(), s.clone(), 1));
+        }
+    }
+    let mut actual: HashMap<String, (String, String, u64)> = HashMap::new();
+    for g in &got.groups {
+        let ScalarValue::String(k) = &g.key[0] else {
+            panic!("unexpected group key {:?}", g.key);
+        };
+        let get_str = |alias: &str| match g.aggregates.get(alias) {
+            Some(izzydb::AggregateValue::Min(Some(ScalarValue::String(s))))
+            | Some(izzydb::AggregateValue::Max(Some(ScalarValue::String(s)))) => s.clone(),
+            other => panic!("unexpected aggregate {alias}: {other:?}"),
+        };
+        let mn = get_str("min(cat)");
+        let mx = get_str("max(cat)");
+        let count = match g.aggregates.get("count") {
+            Some(izzydb::AggregateValue::Count(c)) => *c,
+            other => panic!("unexpected aggregate {other:?}"),
+        };
+        actual.insert(k.clone(), (mn, mx, count));
+    }
+    assert_eq!(
+        actual, expected,
+        "{context}: group_by MIN/MAX string mismatch"
+    );
 }
 
 fn assert_only_dict_columns(col: &Collection) {
@@ -894,4 +945,349 @@ fn all_null_chunk_creates_dictionary_on_first_string() {
             .unwrap(),
         vec![2]
     );
+}
+
+fn term_facet_counts(
+    col: &Collection,
+    filter: Option<&Filter>,
+    attr: &str,
+) -> HashMap<String, u64> {
+    let got = col
+        .facet(filter, &[FacetSpec::terms(attr).with_limit(10_000).with_missing()])
+        .unwrap();
+    got.terms(attr)
+        .unwrap()
+        .buckets
+        .iter()
+        .map(|b| match &b.value {
+            ScalarValue::String(s) => (s.clone(), b.count),
+            other => panic!("unexpected facet bucket value {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn mixed_dict_and_raw_blocks_query_parity() {
+    let dir = TempDir::new().unwrap();
+    let cfg = CollectionConfig::without_vectors()
+        .with_segment_config(SegmentConfig {
+            seal_rows: 512,
+            defer_column_build: false,
+        })
+        .with_attribute_config(
+            AttributeConfig::new("mix", AttributeType::String)
+                .filterable(true)
+                .with_dictionary(true),
+        )
+        .with_attribute("bucket", AttributeType::Int, true);
+    let mut col = Collection::open(dir.path(), cfg).unwrap();
+    let values = ["a0", "a1", "b0", "b1", "c0", "c1"];
+    let mut docs = Vec::new();
+    let mut oracle: BTreeMap<DocId, Document> = BTreeMap::new();
+    for i in 0..512u64 {
+        let mut attrs = Attributes::new();
+        if i % 23 != 0 {
+            attrs.insert(
+                "mix".into(),
+                values[(i as usize) % values.len()].into(),
+            );
+        }
+        attrs.insert("bucket".into(), ((i % 8) as i64).into());
+        let doc = Document {
+            id: i + 1,
+            embedding: None,
+            attributes: attrs,
+        };
+        docs.push(doc.clone());
+        oracle.insert(doc.id, doc);
+    }
+    col.upsert_batch(&docs).unwrap();
+    col.seal().unwrap();
+
+    // Overflow block 1 in the chunk with > 2 MiB of distinct in-place dictionary appends:
+    // block 1 materializes raw while sibling block 0 stays dictionary-coded. Each value stays
+    // below the u16 zone-map bound so the filterable column remains queryable.
+    let updates: Vec<(DocId, Attributes)> = (257..=512u64)
+        .map(|id| {
+            let mut a = Attributes::new();
+            let value = format!("raw-{id:04}-{}", "z".repeat(9000));
+            a.insert("mix".into(), value.into());
+            (id, a)
+        })
+        .collect();
+    col.set_columns_batch(&updates).unwrap();
+    for (id, attrs) in &updates {
+        let value = attrs.get("mix").cloned().unwrap();
+        oracle
+            .get_mut(id)
+            .unwrap()
+            .attributes
+            .insert("mix".into(), value);
+    }
+    col.verify_invariants().unwrap();
+    let mix_id = col.schema().get_by_name("mix").unwrap().id;
+    let block0 = col
+        .storage()
+        .get_column_block_pinned(0, mix_id, 0)
+        .unwrap()
+        .expect("block 0");
+    let block0_view = izzydb_storage::column::ColumnBlockView::parse(&block0).unwrap();
+    assert!(block0_view.is_dict(), "block 0 stays dictionary-coded");
+    let block1 = col
+        .storage()
+        .get_column_block_pinned(0, mix_id, 1)
+        .unwrap()
+        .expect("block 1");
+    let block1_view = izzydb_storage::column::ColumnBlockView::parse(&block1).unwrap();
+    assert!(!block1_view.is_dict(), "block 1 materializes raw");
+
+    let filters = vec![
+        Filter::Eq("mix".into(), "a0".into()),
+        Filter::NotEq("mix".into(), "a0".into()),
+        Filter::In("mix".into(), vec!["a0".into(), "b1".into()]),
+        Filter::NotIn("mix".into(), vec!["a0".into(), "b1".into()]),
+        Filter::Gt("mix".into(), "b0".into()),
+        Filter::Lte("mix".into(), "b0".into()),
+        Filter::And(vec![
+            Filter::Gte("mix".into(), "a".into()),
+            Filter::Lt("bucket".into(), 4i64.into()),
+        ]),
+        Filter::IsNull("mix".into()),
+    ];
+    for filter in &filters {
+        assert_eq!(
+            col.resolve_filter_doc_ids(filter).unwrap(),
+            oracle_ids(&oracle, filter),
+            "mixed filter {filter:?}"
+        );
+    }
+
+    let selective = Filter::Eq("bucket".into(), 3i64.into());
+    for filter in [None, Some(&selective)] {
+        let got = term_facet_counts(&col, filter, "mix");
+        let mut expected: HashMap<String, u64> = HashMap::new();
+        for d in oracle.values() {
+            if filter.is_some_and(|f| !eval_oracle(d, f)) {
+                continue;
+            }
+            if let Some(AttributeValue::String(s)) = d.attributes.get("mix") {
+                *expected.entry(s.clone()).or_default() += 1;
+            }
+        }
+        assert_eq!(got, expected, "mixed facet filter {filter:?}");
+    }
+
+    for spec in [OrderBySpec::asc("mix"), OrderBySpec::desc("mix")] {
+        let got = col
+            .order_by(std::slice::from_ref(&spec), Some(&selective), 512)
+            .unwrap();
+        let mut expected: Vec<(DocId, Option<String>)> = oracle
+            .iter()
+            .filter(|(_, d)| eval_oracle(d, &selective))
+            .map(|(&id, d)| {
+                let v = match d.attributes.get("mix") {
+                    Some(AttributeValue::String(s)) => Some(s.clone()),
+                    _ => None,
+                };
+                (id, v)
+            })
+            .collect();
+        let desc = matches!(spec.direction, izzydb::SortDirection::Desc);
+        expected.sort_by(|a, b| {
+            let ord = match (&a.1, &b.1) {
+                (Some(x), Some(y)) => {
+                    if desc {
+                        y.cmp(x)
+                    } else {
+                        x.cmp(y)
+                    }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            ord.then_with(|| a.0.cmp(&b.0))
+        });
+        let got_ids: Vec<DocId> = got.iter().map(|r| r.id).collect();
+        let want_ids: Vec<DocId> = expected.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(got_ids, want_ids, "mixed order_by {spec:?}");
+    }
+
+    // Single dictionary/raw string key aggregation.
+    let spec = GroupAggregateSpec::new(
+        vec!["mix".into()],
+        vec![
+            AggregateSpec::min("mix"),
+            AggregateSpec::max("mix"),
+            AggregateSpec::count_present("mix"),
+            AggregateSpec::count(),
+        ],
+    )
+    .with_null_policy(izzydb::GroupNullPolicy::Exclude);
+    let got = col.group_by(None, &spec).unwrap();
+    let mut expected: HashMap<String, (String,String, u64)> = HashMap::new();
+    for d in oracle.values() {
+        if let Some(AttributeValue::String(s)) = d.attributes.get("mix") {
+            expected
+                .entry(s.clone())
+                .and_modify(|(mn, mx, count)| {
+                    if s < mn {
+                        *mn = s.clone();
+                    }
+                    if s > mx {
+                        *mx = s.clone();
+                    }
+                    *count += 1;
+                })
+                .or_insert((s.clone(), s.clone(), 1));
+        }
+    }
+    let mut actual = HashMap::new();
+    for g in &got.groups {
+        let ScalarValue::String(k) = &g.key[0] else {
+            panic!("unexpected key {:?}", g.key);
+        };
+        let str_val = |alias: &str| match g.aggregates.get(alias) {
+            Some(izzydb::AggregateValue::Min(Some(ScalarValue::String(s))))
+            | Some(izzydb::AggregateValue::Max(Some(ScalarValue::String(s)))) => s.clone(),
+            other => panic!("unexpected aggregate {alias}: {other:?}"),
+        };
+        actual.insert(
+            k.clone(),
+            (
+                str_val("min(mix)"),
+                str_val("max(mix)"),
+                match g.aggregates.get("count") {
+                    Some(izzydb::AggregateValue::Count(c)) => *c,
+                    other => panic!("unexpected aggregate {other:?}"),
+                },
+            ),
+        );
+    }
+    assert_eq!(actual, expected, "mixed group_by mix mismatch");
+
+    // Dictionary-code max over a non-dictionary (Int) group key with a mixed raw/dict payload.
+    let spec = GroupAggregateSpec::new(
+        vec!["bucket".into()],
+        vec![AggregateSpec::max("mix"), AggregateSpec::count()],
+    );
+    let got = col.group_by(None, &spec).unwrap();
+    let mut expected_max: HashMap<i64, (Option<String>, u64)> = HashMap::new();
+    for d in oracle.values() {
+        let bucket = match d.attributes.get("bucket") {
+            Some(AttributeValue::Int(v)) => *v,
+            _ => continue,
+        };
+        let entry = expected_max.entry(bucket).or_insert((None, 0));
+        entry.1 += 1;
+        if let Some(AttributeValue::String(s)) = d.attributes.get("mix")
+            && entry.0.as_ref().is_none_or(|m| s > m)
+        {
+            entry.0 = Some(s.clone());
+        }
+    }
+    for g in &got.groups {
+        let ScalarValue::Int(bucket) = &g.key[0] else {
+            panic!("unexpected key {:?}", g.key);
+        };
+        let max = match g.aggregates.get("max(mix)") {
+            Some(izzydb::AggregateValue::Max(Some(ScalarValue::String(s)))) => Some(s.clone()),
+            Some(izzydb::AggregateValue::Max(None)) => None,
+            other => panic!("unexpected aggregate {other:?}"),
+        };
+        let count = match g.aggregates.get("count") {
+            Some(izzydb::AggregateValue::Count(c)) => *c,
+            other => panic!("unexpected aggregate {other:?}"),
+        };
+        assert_eq!(
+            (max, count),
+            expected_max[bucket].clone(),
+            "mixed group_by bucket bucket={bucket}"
+        );
+    }
+}
+
+#[test]
+fn width_zero_constant_blocks_query_parity() {
+    let dir = TempDir::new().unwrap();
+    let cfg = vectorless_config(512, false);
+    let mut col = Collection::open(dir.path(), cfg).unwrap();
+    let mut docs = Vec::new();
+    let mut oracle: BTreeMap<DocId, Document> = BTreeMap::new();
+    for i in 1..=512u64 {
+        let mut doc = make_doc(i, None);
+        if i <= 256 {
+            if i % 8 == 0 {
+                doc.attributes.remove("cat");
+            } else {
+                doc.attributes.insert("cat".into(), "same".into());
+            }
+        } else {
+            doc.attributes.insert("cat".into(), "other".into());
+        }
+        oracle.insert(doc.id, doc.clone());
+        docs.push(doc);
+    }
+    col.upsert_batch(&docs).unwrap();
+    col.seal().unwrap();
+    col.verify_invariants().unwrap();
+
+    let cat_id = col.schema().get_by_name("cat").unwrap().id;
+    let block0 = col
+        .storage()
+        .get_column_block_pinned(0, cat_id, 0)
+        .unwrap()
+        .expect("block 0");
+    let view0 = izzydb_storage::column::ColumnBlockView::parse(&block0).unwrap();
+    assert_eq!(view0.width, 0);
+    assert!(view0.is_dict());
+    assert!(view0.present_count > 0 && view0.present_count < 256);
+    let block1 = col
+        .storage()
+        .get_column_block_pinned(0, cat_id, 1)
+        .unwrap()
+        .expect("block 1");
+    let view1 = izzydb_storage::column::ColumnBlockView::parse(&block1).unwrap();
+    assert_eq!(view1.width, 0);
+    assert!(view1.is_dict());
+    assert_eq!(view1.present_count, 256);
+
+    assert_queries_match_oracle(&col, &oracle, "width-zero constant blocks");
+}
+
+#[test]
+fn sealed_dict_and_open_segment_query_parity() {
+    let dir = TempDir::new().unwrap();
+    let cfg = vectorless_config(64, false);
+    let mut col = Collection::open(dir.path(), cfg).unwrap();
+    let mut oracle: BTreeMap<DocId, Document> = BTreeMap::new();
+    let first: Vec<Document> = (1..=64).map(|i| make_doc(i, None)).collect();
+    for doc in &first {
+        oracle.insert(doc.id, doc.clone());
+    }
+    col.upsert_batch(&first).unwrap();
+    col.seal().unwrap();
+    col.verify_invariants().unwrap();
+
+    let second: Vec<Document> = (65..=92).map(|i| make_doc(i, None)).collect();
+    for doc in &second {
+        oracle.insert(doc.id, doc.clone());
+    }
+    col.upsert_batch(&second).unwrap();
+    col.verify_invariants().unwrap();
+    let snap = col.segment_snapshot();
+    assert!(
+        snap.segments
+            .values()
+            .any(|e| e.meta.state == SegmentState::Sealed),
+        "expected a sealed segment"
+    );
+    assert!(
+        snap.segments
+            .values()
+            .any(|e| e.meta.state != SegmentState::Sealed),
+        "expected an open segment"
+    );
+
+    assert_queries_match_oracle(&col, &oracle, "sealed dict + open segment");
 }

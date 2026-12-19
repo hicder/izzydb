@@ -1,4 +1,4 @@
-//! Bounded LRU cache of decoded chunk dictionaries (`cf_columns` dictionary blobs).
+//! Bounded FIFO cache of decoded chunk dictionaries (`cf_columns` dictionary blobs).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -16,22 +16,24 @@ pub const DEFAULT_COLUMN_DICT_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 type DictKey = (SegmentId, AttrId, u32);
 
-/// Process-wide bounded LRU cache mapping `(seg, attr_id, chunk)` to a decoded [`ColumnDict`].
+/// Process-wide bounded FIFO cache mapping `(seg, attr_id, chunk)` to a decoded [`ColumnDict`].
 ///
-/// Negative lookups (`None`) are cached too, so chunks that fell back to raw inline blocks do not
-/// repeatedly hit RocksDB. Values are shared as `Arc<ColumnDict>` with query executors.
+/// Cache hits take only a shared lock on the enclosing [`std::sync::RwLock`]; eviction is in
+/// insertion order, matching the other bounded codec caches. Negative lookups (`None`) are
+/// cached too, so chunks that fell back to raw inline blocks do not repeatedly hit RocksDB.
+/// Values are shared as `Arc<ColumnDict>` with query executors.
 ///
 /// ```text
 /// let dict = storage.get_column_dict(seg, attr_id, chunk)?; // Arc<ColumnDict> or None
 /// ```
 pub struct ColumnDictCache {
-    /// Strict maximum resident byte budget before LRU eviction.
+    /// Strict maximum resident byte budget before FIFO eviction.
     max_bytes: usize,
     /// Current sum of entry weights (`byte_size + 64` per cached key).
     used_bytes: usize,
     /// Cached dictionary values keyed by `(seg, attr_id, chunk)`; outer `None` caches negatives.
     entries: HashMap<DictKey, (Option<Arc<ColumnDict>>, usize)>,
-    /// Recency order from least to most recently used.
+    /// FIFO insertion order from oldest to newest.
     order: VecDeque<DictKey>,
 }
 
@@ -46,15 +48,12 @@ impl ColumnDictCache {
         }
     }
 
-    /// Look up a cached entry, refreshing its LRU recency.
-    pub fn get(&mut self, key: &DictKey) -> Option<Option<Arc<ColumnDict>>> {
-        let value = self.entries.get(key).map(|(v, _)| v.clone())?;
-        self.order.retain(|k| k != key);
-        self.order.push_back(*key);
-        Some(value)
+    /// Look up a cached entry under a shared lock.
+    pub fn get(&self, key: &DictKey) -> Option<Option<Arc<ColumnDict>>> {
+        self.entries.get(key).map(|(v, _)| v.clone())
     }
 
-    /// Insert or replace a cached entry, evicting least-recently-used keys as needed.
+    /// Insert or replace a cached entry, evicting oldest inserted keys as needed.
     pub fn insert(&mut self, key: DictKey, value: Option<Arc<ColumnDict>>) {
         let weight = value.as_ref().map_or(0, |dict| dict.byte_size()) + 64;
         if weight > self.max_bytes {
@@ -110,9 +109,9 @@ impl Storage {
     ) -> Result<Option<Arc<ColumnDict>>> {
         let key = (seg, attr_id, chunk);
         {
-            let mut cache = self
+            let cache = self
                 .column_dict_cache
-                .write()
+                .read()
                 .expect("column_dict_cache poisoned");
             if let Some(hit) = cache.get(&key) {
                 return Ok(hit);
@@ -132,6 +131,9 @@ impl Storage {
                 .column_dict_cache
                 .write()
                 .expect("column_dict_cache poisoned");
+            if let Some(hit) = cache.get(&key) {
+                return Ok(hit);
+            }
             cache.insert(key, loaded.clone());
         }
         Ok(loaded)

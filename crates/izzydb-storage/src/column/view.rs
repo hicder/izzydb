@@ -7,6 +7,59 @@ use crate::codec::{encode_f64_ordered, encode_i64_ordered, encode_str_ordered};
 
 use super::*;
 
+/// Block-level dictionary-code view over a 256-slot `String` block, dispatched once per block.
+///
+/// The byte slices borrow the parsed [`ColumnBlockView`] payload directly: `U8` holds 256
+/// one-byte codes, `U16` 512 little-endian `u16` bytes, and `U32` 1024 little-endian `u32` bytes.
+///
+/// ```text
+/// match view.dict_codes() {
+///     Some(DictBlockCodes::Const(code)) => ..., // width 0, same code in every present slot
+///     Some(DictBlockCodes::U8(bytes)) => ...,   // bytes[slot] as u32
+///     _ => ...,
+/// }
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub enum DictBlockCodes<'a> {
+    /// A dictionary-coded block with no present slots.
+    Empty,
+    /// A constant block (`width == 0`): every present slot has this code.
+    Const(u32),
+    /// One-byte codes per slot (256 bytes).
+    U8(&'a [u8]),
+    /// Two-byte little-endian codes per slot (512 bytes).
+    U16(&'a [u8]),
+    /// Four-byte little-endian codes per slot (1024 bytes).
+    U32(&'a [u8]),
+}
+
+impl DictBlockCodes<'_> {
+    /// Read the dictionary code for `slot`, or `None` for an empty block.
+    ///
+    /// Callers that process a whole block should match the variant outside the slot loop;
+    /// this helper is for mixed per-row paths.
+    #[inline(always)]
+    pub fn code_at(self, slot: u8) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::Const(code) => Some(code),
+            Self::U8(bytes) => bytes.get(slot as usize).map(|&b| b as u32),
+            Self::U16(bytes) => {
+                let off = slot as usize * 2;
+                bytes
+                    .get(off..off + 2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]) as u32)
+            }
+            Self::U32(bytes) => {
+                let off = slot as usize * 4;
+                bytes
+                    .get(off..off + 4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            }
+        }
+    }
+}
+
 /// Zero-copy borrowed view over an encoded 256-slot `ColumnBlock`.
 #[derive(Debug, Clone, Copy)]
 pub struct ColumnBlockView<'a> {
@@ -299,6 +352,46 @@ impl<'a> ColumnBlockView<'a> {
         self.attr_type == AttributeType::String && (self.flags & COL_FLAG_DICT) != 0
     }
 
+    /// Expose the block's dictionary codes as a width-specialized slice view.
+    ///
+    /// Returns `None` for non-dictionary blocks. Query operators call this once per block, then
+    /// dispatch on the code width outside the 256-slot loop.
+    #[inline]
+    pub fn dict_codes(&self) -> Option<DictBlockCodes<'a>> {
+        if !self.is_dict() {
+            return None;
+        }
+        if self.present_count == 0 {
+            return Some(DictBlockCodes::Empty);
+        }
+        Some(match self.width {
+            0 => DictBlockCodes::Const(read_u32_at(self.payload, 0)),
+            1 => DictBlockCodes::U8(&self.payload[..ROW_BLOCK_SIZE]),
+            2 => DictBlockCodes::U16(&self.payload[..ROW_BLOCK_SIZE * 2]),
+            4 => DictBlockCodes::U32(&self.payload[..ROW_BLOCK_SIZE * 4]),
+            _ => return None,
+        })
+    }
+
+    /// Resolve a dictionary-coded string slot to its validated UTF-8 entry.
+    #[inline]
+    fn dict_str<'d>(&self, slot: u8, dict: Option<&'d ColumnDict>) -> Result<&'d str> {
+        let dict = dict.ok_or_else(|| {
+            TreeError::CorruptedData("dictionary-encoded ColumnBlock requires a ColumnDict".into())
+        })?;
+        let code = self.get_dict_code(slot).ok_or_else(|| {
+            TreeError::CorruptedData(
+                "dictionary-encoded ColumnBlock present slot missing code".into(),
+            )
+        })?;
+        dict.get_str(code).ok_or_else(|| {
+            TreeError::CorruptedData(format!(
+                "ColumnBlock dictionary code {code} out of range for dictionary of {} entries",
+                dict.len()
+            ))
+        })
+    }
+
     /// Read the dictionary code stored for `slot`, if the block is dictionary-coded and the
     /// slot is present.
     #[inline]
@@ -396,12 +489,17 @@ impl<'a> ColumnBlockView<'a> {
             AttributeType::Uint => Ok(ScalarValue::Uint(self.get_u64(slot).unwrap())),
             AttributeType::Float => Ok(ScalarValue::Float(self.get_f64(slot).unwrap())),
             AttributeType::String => {
-                let bytes = self
-                    .get_str_with_dict(slot, dict)?
-                    .expect("present slot must yield string bytes");
-                let st = std::str::from_utf8(bytes)
-                    .map_err(|e| TreeError::CorruptedData(format!("column string utf8: {e}")))?;
-                Ok(ScalarValue::String(st.to_owned()))
+                if self.is_dict() {
+                    Ok(ScalarValue::String(self.dict_str(slot, dict)?.to_owned()))
+                } else {
+                    let bytes = self
+                        .get_str(slot)
+                        .expect("present slot must yield string bytes");
+                    let st = std::str::from_utf8(bytes).map_err(|e| {
+                        TreeError::CorruptedData(format!("column string utf8: {e}"))
+                    })?;
+                    Ok(ScalarValue::String(st.to_owned()))
+                }
             }
             AttributeType::IntArray | AttributeType::UintArray | AttributeType::StringArray => {
                 Ok(ScalarValue::Null)
@@ -562,12 +660,17 @@ impl<'a> ColumnBlockView<'a> {
             AttributeType::Uint => Ok(AttributeValue::Uint(self.get_u64(slot).unwrap())),
             AttributeType::Float => Ok(AttributeValue::Float(self.get_f64(slot).unwrap())),
             AttributeType::String => {
-                let bytes = self
-                    .get_str_with_dict(slot, dict)?
-                    .expect("present slot must yield string bytes");
-                let st = std::str::from_utf8(bytes)
-                    .map_err(|e| TreeError::CorruptedData(format!("column string utf8: {e}")))?;
-                Ok(AttributeValue::String(st.to_owned()))
+                if self.is_dict() {
+                    Ok(AttributeValue::String(self.dict_str(slot, dict)?.to_owned()))
+                } else {
+                    let bytes = self
+                        .get_str(slot)
+                        .expect("present slot must yield string bytes");
+                    let st = std::str::from_utf8(bytes).map_err(|e| {
+                        TreeError::CorruptedData(format!("column string utf8: {e}"))
+                    })?;
+                    Ok(AttributeValue::String(st.to_owned()))
+                }
             }
             AttributeType::IntArray => {
                 let start = read_u32_at(self.payload, s * 4) as usize;

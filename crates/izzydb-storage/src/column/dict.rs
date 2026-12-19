@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use izzydb_core::error::{Result, TreeError};
 
@@ -59,8 +60,26 @@ pub struct ColumnDict {
     offsets: Vec<u32>,
     /// Concatenated entry bytes, sliced by `offsets`.
     data: Vec<u8>,
-    /// Hash map from entry bytes to code, built only while `sorted == false`.
-    unsorted_index: Option<HashMap<Box<[u8]>, u32>>,
+    /// Hash map from entry bytes to code, built lazily only when an unsorted dictionary is
+    /// probed with `find_eq`.
+    unsorted_index: OnceLock<HashMap<Box<[u8]>, u32>>,
+}
+
+fn validate_utf8_entry(bytes: &[u8]) -> Result<()> {
+    std::str::from_utf8(bytes).map(|_| ()).map_err(|e| {
+        TreeError::CorruptedData(format!("ColumnDict entry invalid utf8: {e}"))
+    })
+}
+
+fn build_unsorted_index(offsets: &[u32], data: &[u8]) -> HashMap<Box<[u8]>, u32> {
+    let count = offsets.len().saturating_sub(1);
+    let mut index = HashMap::with_capacity(count);
+    for i in 0..count {
+        let start = offsets[i] as usize;
+        let end = offsets[i + 1] as usize;
+        index.insert(data[start..end].to_vec().into_boxed_slice(), i as u32);
+    }
+    index
 }
 
 impl Default for ColumnDict {
@@ -76,7 +95,7 @@ impl ColumnDict {
             sorted: true,
             offsets: vec![0],
             data: Vec::new(),
-            unsorted_index: None,
+            unsorted_index: OnceLock::new(),
         }
     }
 
@@ -89,6 +108,7 @@ impl ColumnDict {
         let mut dict = Self::new();
         for entry in entries {
             let bytes = entry.as_ref();
+            validate_utf8_entry(bytes)?;
             if let Some(last_code) = dict.len().checked_sub(1) {
                 let last = dict.get(last_code as u32).unwrap();
                 if bytes <= last {
@@ -181,12 +201,23 @@ impl ColumnDict {
                 "ColumnDict final offset does not match data length".into(),
             ));
         }
+        let data_bytes = &bytes[data_start..];
+        let data_str = std::str::from_utf8(data_bytes).map_err(|e| {
+            TreeError::CorruptedData(format!("ColumnDict data invalid utf8: {e}"))
+        })?;
+        for &offset in &offsets {
+            if !data_str.is_char_boundary(offset as usize) {
+                return Err(TreeError::CorruptedData(format!(
+                    "ColumnDict offset {offset} is not a UTF-8 character boundary"
+                )));
+            }
+        }
         let sorted = (flags & DICT_FLAG_SORTED) != 0;
-        let mut dict = Self {
+        let dict = Self {
             sorted,
             offsets,
-            data: bytes[data_start..].to_vec(),
-            unsorted_index: None,
+            data: data_bytes.to_vec(),
+            unsorted_index: OnceLock::new(),
         };
         if sorted {
             for i in 1..dict.len() {
@@ -196,8 +227,6 @@ impl ColumnDict {
                     ));
                 }
             }
-        } else {
-            dict.rebuild_index();
         }
         Ok(dict)
     }
@@ -249,7 +278,7 @@ impl ColumnDict {
             + self.data.len()
             + self
                 .unsorted_index
-                .as_ref()
+                .get()
                 .map_or(0, |map| map.len() * 96 + self.data.len())
     }
 
@@ -261,6 +290,22 @@ impl ColumnDict {
             return None;
         }
         Some(self.entry_bytes(idx))
+    }
+
+    /// Look up a validated UTF-8 entry by dense code in O(1).
+    ///
+    /// Construction parses and validates every entry once, so this performs no per-call UTF-8
+    /// validation.
+    #[inline]
+    pub fn get_str(&self, code: u32) -> Option<&str> {
+        let idx = code as usize;
+        if idx >= self.len() {
+            return None;
+        }
+        let bytes = self.entry_bytes(idx);
+        // SAFETY: every constructor (`parse`, `from_sorted_entries`, `append`, `from_entries`)
+        // validates that the entry bytes are valid UTF-8.
+        Some(unsafe { std::str::from_utf8_unchecked(bytes) })
     }
 
     /// Look up the code for `target`, using binary search when sorted or the hash index when
@@ -279,12 +324,13 @@ impl ColumnDict {
                 }
             }
             None
-        } else if let Some(index) = &self.unsorted_index {
-            index.get(target).copied()
         } else {
-            (0..self.len()).find_map(|i| {
-                (self.entry_bytes(i) == target).then_some(i as u32)
-            })
+            let offsets = &self.offsets;
+            let data = &self.data;
+            let index = self
+                .unsorted_index
+                .get_or_init(|| build_unsorted_index(offsets, data));
+            index.get(target).copied()
         }
     }
 
@@ -308,6 +354,7 @@ impl ColumnDict {
     /// Append a new entry, assigning the next dense code. Clears `sorted` (and builds the
     /// equality hash index) if the new entry is not strictly greater than the previous entry.
     pub fn append(&mut self, s: &[u8]) -> Result<u32> {
+        validate_utf8_entry(s)?;
         let code = self.len();
         if code >= u32::MAX as usize {
             return Err(TreeError::CorruptedData(
@@ -336,18 +383,17 @@ impl ColumnDict {
         self.push_raw(s)?;
         if !remains_sorted && self.sorted {
             self.sorted = false;
-            self.rebuild_index();
-        } else if !self.sorted {
-            if let Some(index) = &mut self.unsorted_index {
-                index.insert(s.to_vec().into_boxed_slice(), code);
-            } else {
-                self.rebuild_index();
-            }
+            self.unsorted_index = OnceLock::new();
+        } else if !self.sorted
+            && let Some(index) = self.unsorted_index.get_mut()
+        {
+            index.insert(s.to_vec().into_boxed_slice(), code);
         }
         Ok(code)
     }
 
     fn push_raw(&mut self, s: &[u8]) -> Result<()> {
+        debug_assert!(std::str::from_utf8(s).is_ok());
         let new_data_len = self
             .data
             .len()
@@ -397,13 +443,6 @@ impl ColumnDict {
         lo
     }
 
-    fn rebuild_index(&mut self) {
-        let mut index = HashMap::with_capacity(self.len());
-        for i in 0..self.len() {
-            index.insert(self.entry_bytes(i).to_vec().into_boxed_slice(), i as u32);
-        }
-        self.unsorted_index = Some(index);
-    }
 }
 
 #[cfg(test)]
@@ -441,6 +480,27 @@ mod tests {
         assert!(!parsed.is_sorted());
         assert_eq!(parsed.find_eq(b"d"), Some(1));
         assert_eq!(parsed.find_eq(b"a"), Some(2));
+    }
+
+    #[test]
+    fn dict_validates_utf8_and_get_str() {
+        assert!(ColumnDict::from_sorted_entries([&[0xffu8][..]]).is_err());
+        let mut dict = ColumnDict::new();
+        assert!(dict.append(&[0xff]).is_err());
+        assert!(dict.append(b"ok").is_ok());
+        assert_eq!(dict.get_str(0), Some("ok"));
+
+        let bytes = ColumnDict::from_sorted_entries(["a", "b"]).unwrap().encode();
+        let mut invalid = bytes.clone();
+        let last = invalid.len() - 1;
+        invalid[last] = 0xff;
+        assert!(ColumnDict::parse(&invalid).is_err());
+        let mut bad_boundary = ColumnDict::from_sorted_entries(["é", "éz"]).unwrap().encode();
+        // Corrupt entry 1's start offset to cut inside the two-byte UTF-8 char.
+        let first_offset_pos = 8 + 4;
+        bad_boundary[first_offset_pos..first_offset_pos + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        assert!(ColumnDict::parse(&bad_boundary).is_err());
     }
 
     #[test]

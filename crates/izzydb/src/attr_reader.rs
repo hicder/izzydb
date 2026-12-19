@@ -1,7 +1,7 @@
 //! Batched, `RowId`-ordered attribute readers: [`RowStoreReader`] (`cf_rows`) and
 //! [`ColumnReader`] (`cf_columns` for sealed segments with automatic `cf_rows` fallback).
 
-use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use izzydb_core::config::{AttrId, RowId, SegmentId};
@@ -150,27 +150,6 @@ impl<'a> ColumnReader<'a> {
         })
     }
 
-    /// Collect sorted `(seg, block)` pairs for columnar segments plus fallback `RowId`s.
-    fn split_rows_for_attr(
-        &self,
-        attr: AttrId,
-        rows: &[RowId],
-    ) -> (Vec<(SegmentId, u32)>, Vec<RowId>) {
-        let mut block_coords: Vec<(SegmentId, u32)> = Vec::new();
-        let mut fallback_rows: Vec<RowId> = Vec::new();
-        for &row in rows {
-            if self.segment_has_columns(row.seg(), attr) {
-                let k = (row.seg(), row.block_idx());
-                if block_coords.last().copied() != Some(k) {
-                    block_coords.push(k);
-                }
-            } else {
-                fallback_rows.push(row);
-            }
-        }
-        (block_coords, fallback_rows)
-    }
-
     pub(crate) fn fetch_column_slices(
         &self,
         attr: AttrId,
@@ -181,6 +160,151 @@ impl<'a> ColumnReader<'a> {
             .map(|&(seg, blk)| (seg, attr, blk))
             .collect();
         self.storage.multi_get_column_blocks_pinned(&keys, true)
+    }
+
+    /// Load columnar data for sorted `rows`, grouped by `(segment, chunk)`.
+    ///
+    /// Each returned chunk owns its pinned block slices and the chunk dictionary, and exposes
+    /// parsed [`ColumnBlockView`]s plus each block's `row_range` into `rows`. Rows belonging to
+    /// non-columnar/open segments are returned separately as indices into `rows`. All block
+    /// lookups for the batch are issued in one ascending `multi_get`.
+    pub(crate) fn load_column_chunks(
+        &self,
+        attr: AttrId,
+        rows: &[RowId],
+    ) -> Result<(Vec<LoadedColumnChunk<'_>>, Vec<usize>)> {
+        let is_dict_attr = self
+            .schema
+            .get_by_id(attr)
+            .is_some_and(|entry| entry.dictionary);
+        let mut specs: Vec<ChunkLoadSpec> = Vec::new();
+        let mut coords: Vec<(SegmentId, u32)> = Vec::new();
+        let mut fallback_indices = Vec::new();
+        let mut i = 0usize;
+        while i < rows.len() {
+            let row = rows[i];
+            if !self.segment_has_columns(row.seg(), attr) {
+                fallback_indices.push(i);
+                i += 1;
+                continue;
+            }
+            let seg = row.seg();
+            let chunk = row.block_idx() >> 8;
+            let mut blocks: Vec<BlockLoadSpec> = Vec::new();
+            while i < rows.len() {
+                let current = rows[i];
+                if current.seg() != seg
+                    || (current.block_idx() >> 8) != chunk
+                    || !self.segment_has_columns(current.seg(), attr)
+                {
+                    break;
+                }
+                let block = current.block_idx();
+                let start = i;
+                while i < rows.len()
+                    && rows[i].seg() == seg
+                    && rows[i].block_idx() == block
+                {
+                    i += 1;
+                }
+                blocks.push((block, start..i));
+                coords.push((seg, block));
+            }
+            specs.push((seg, chunk, blocks));
+        }
+
+        let slices = self.fetch_column_slices(attr, &coords)?;
+        let mut slice_iter = slices.into_iter();
+        let mut chunks = Vec::with_capacity(specs.len());
+        for (seg, chunk, blocks) in specs {
+            let count = blocks.len();
+            let chunk_slices: Vec<_> = slice_iter.by_ref().take(count).collect();
+            let row_ranges: Vec<Range<usize>> =
+                blocks.into_iter().map(|(_, range)| range).collect();
+            let dict = if is_dict_attr {
+                self.storage.get_column_dict(seg, attr, chunk)?
+            } else {
+                None
+            };
+            chunks.push(LoadedColumnChunk {
+                dict,
+                row_ranges,
+                slices: chunk_slices,
+            });
+        }
+        Ok((chunks, fallback_indices))
+    }
+}
+
+type BlockLoadSpec = (u32, Range<usize>);
+type ChunkLoadSpec = (SegmentId, u32, Vec<BlockLoadSpec>);
+
+/// Blocks of one `(segment, chunk)` loaded for a sorted row batch.
+///
+/// Each block view borrows pinned RocksDB slices owned by this chunk, so callers can parse a
+/// block once and dispatch its dictionary width outside the slot loop. `row_range` indexes the
+/// original `rows` slice passed to [`ColumnReader::load_column_chunks`].
+///
+/// ```text
+/// let (chunks, fallback_rows) = reader.load_column_chunks(attr, &sorted_rows)?;
+/// for chunk in &chunks {
+///     let views = chunk.views()?;
+///     for (bi, view) in views.iter().enumerate() {
+///         let rows = chunk.row_range(bi);
+///         let dict = chunk.dict();
+///     }
+/// }
+/// ```
+pub(crate) struct LoadedColumnChunk<'a> {
+    /// Decoded dictionary shared by dictionary-coded blocks, or `None` when absent/not requested.
+    dict: Option<Arc<ColumnDict>>,
+    /// Range of input row indices for each block, in ascending block order.
+    row_ranges: Vec<Range<usize>>,
+    /// Pinned encoded block bytes, parallel to `row_ranges`.
+    slices: Vec<Option<izzydb_storage::DBPinnableSlice<'a>>>,
+}
+
+impl LoadedColumnChunk<'_> {
+    /// Chunk dictionary (possibly cached negative for all-raw chunks).
+    #[inline]
+    pub(crate) fn dict(&self) -> Option<&ColumnDict> {
+        self.dict.as_deref()
+    }
+
+    /// Shared chunk dictionary handle.
+    #[inline]
+    pub(crate) fn dict_arc(&self) -> Option<&Arc<ColumnDict>> {
+        self.dict.as_ref()
+    }
+
+    /// Number of data blocks in this chunk.
+    #[inline]
+    pub(crate) fn block_count(&self) -> usize {
+        self.row_ranges.len()
+    }
+
+    /// Input-row range for block position `bi`.
+    #[inline]
+    pub(crate) fn row_range(&self, bi: usize) -> Range<usize> {
+        self.row_ranges[bi].clone()
+    }
+
+    /// Number of input rows in this chunk.
+    pub(crate) fn row_count(&self) -> usize {
+        self.row_ranges.iter().map(Range::len).sum()
+    }
+
+    /// Parse every block in this chunk.
+    pub(crate) fn views(&self) -> Result<Vec<Option<ColumnBlockView<'_>>>> {
+        self.slices
+            .iter()
+            .map(|slice| {
+                slice
+                    .as_ref()
+                    .map(|slice| ColumnBlockView::parse(slice))
+                    .transpose()
+            })
+            .collect()
     }
 }
 
@@ -195,71 +319,33 @@ impl AttrReader for ColumnReader<'_> {
         if rows.is_empty() {
             return Ok(());
         }
-        let (block_coords, fallback_rows) = self.split_rows_for_attr(attr, rows);
-        if block_coords.is_empty() {
+        let (chunks, fallback_indices) = self.load_column_chunks(attr, rows)?;
+        if chunks.is_empty() {
             return self.row_fallback.read_scalars(attr, rows, out);
         }
-
-        let is_dict_attr = self
-            .schema
-            .get_by_id(attr)
-            .is_some_and(|entry| entry.dictionary);
-
-        let block_slices = self.fetch_column_slices(attr, &block_coords)?;
-        let mut block_views: HashMap<(SegmentId, u32), Option<ColumnBlockView<'_>>> =
-            HashMap::with_capacity(block_coords.len());
-        for (&coord, opt_slice) in block_coords.iter().zip(block_slices.iter()) {
-            let parsed = opt_slice
-                .as_ref()
-                .map(|s| ColumnBlockView::parse(s))
-                .transpose()?;
-            block_views.insert(coord, parsed);
-        }
-        let mut dicts: HashMap<(SegmentId, u32), Option<Arc<ColumnDict>>> = HashMap::new();
-        if is_dict_attr {
-            for (&coord, opt_view) in &block_views {
-                let Some(view) = opt_view else {
+        out.resize(rows.len(), None);
+        for chunk in &chunks {
+            let views = chunk.views()?;
+            let dict = chunk.dict();
+            for (bi, opt_view) in views.iter().enumerate() {
+                let Some(view) = *opt_view else {
                     continue;
                 };
-                if !view.is_dict() {
-                    continue;
-                }
-                let (seg, block) = coord;
-                let chunk = block >> 8;
-                let key = (seg, chunk);
-                if let std::collections::hash_map::Entry::Vacant(entry) = dicts.entry(key) {
-                    entry.insert(self.storage.get_column_dict(seg, attr, chunk)?);
+                for ri in chunk.row_range(bi) {
+                    let slot = rows[ri].slot();
+                    let v = view.get_scalar_with_dict(slot, dict)?;
+                    if !matches!(v, ScalarValue::Null) {
+                        out[ri] = Some(v);
+                    }
                 }
             }
         }
-
-        let mut fb_vals: Vec<Option<ScalarValue>> = Vec::new();
-        if !fallback_rows.is_empty() {
-            self.row_fallback
-                .read_scalars(attr, &fallback_rows, &mut fb_vals)?;
-        }
-        let mut fb_idx = 0usize;
-
-        out.reserve(rows.len());
-        for &row in rows {
-            if let Some(opt_view) = block_views.get(&(row.seg(), row.block_idx())) {
-                match opt_view {
-                    Some(view) => {
-                        let dict = if is_dict_attr && view.is_dict() {
-                            dicts
-                                .get(&(row.seg(), row.block_idx() >> 8))
-                                .and_then(|d| d.as_deref())
-                        } else {
-                            None
-                        };
-                        let v = view.get_scalar_with_dict(row.slot(), dict)?;
-                        out.push((!matches!(v, ScalarValue::Null)).then_some(v));
-                    }
-                    None => out.push(None),
-                }
-            } else {
-                out.push(fb_vals[fb_idx].take());
-                fb_idx += 1;
+        if !fallback_indices.is_empty() {
+            let fb_rows: Vec<RowId> = fallback_indices.iter().map(|&i| rows[i]).collect();
+            let mut fb_vals = Vec::with_capacity(fb_rows.len());
+            self.row_fallback.read_scalars(attr, &fb_rows, &mut fb_vals)?;
+            for (idx, val) in fallback_indices.into_iter().zip(fb_vals) {
+                out[idx] = val;
             }
         }
         Ok(())
@@ -275,39 +361,29 @@ impl AttrReader for ColumnReader<'_> {
         if rows.is_empty() {
             return Ok(());
         }
-        let (block_coords, fallback_rows) = self.split_rows_for_attr(attr, rows);
-        if block_coords.is_empty() {
+        let (chunks, fallback_indices) = self.load_column_chunks(attr, rows)?;
+        if chunks.is_empty() {
             return self.row_fallback.read_numeric_batch(attr, rows, out);
         }
-
-        let block_slices = self.fetch_column_slices(attr, &block_coords)?;
-        let mut block_views: HashMap<(SegmentId, u32), Option<ColumnBlockView<'_>>> =
-            HashMap::with_capacity(block_coords.len());
-        for (&coord, opt_slice) in block_coords.iter().zip(block_slices.iter()) {
-            let parsed = opt_slice
-                .as_ref()
-                .map(|s| ColumnBlockView::parse(s))
-                .transpose()?;
-            block_views.insert(coord, parsed);
-        }
-
-        let mut fb_vals: Vec<Option<f64>> = Vec::new();
-        if !fallback_rows.is_empty() {
-            self.row_fallback
-                .read_numeric_batch(attr, &fallback_rows, &mut fb_vals)?;
-        }
-        let mut fb_idx = 0usize;
-
-        out.reserve(rows.len());
-        for &row in rows {
-            if let Some(opt_view) = block_views.get(&(row.seg(), row.block_idx())) {
-                match opt_view {
-                    Some(view) => out.push(view.get_numeric_f64(row.slot())),
-                    None => out.push(None),
+        out.resize(rows.len(), None);
+        for chunk in &chunks {
+            let views = chunk.views()?;
+            for (bi, opt_view) in views.iter().enumerate() {
+                let Some(view) = *opt_view else {
+                    continue;
+                };
+                for ri in chunk.row_range(bi) {
+                    out[ri] = view.get_numeric_f64(rows[ri].slot());
                 }
-            } else {
-                out.push(fb_vals[fb_idx]);
-                fb_idx += 1;
+            }
+        }
+        if !fallback_indices.is_empty() {
+            let fb_rows: Vec<RowId> = fallback_indices.iter().map(|&i| rows[i]).collect();
+            let mut fb_vals = Vec::with_capacity(fb_rows.len());
+            self.row_fallback
+                .read_numeric_batch(attr, &fb_rows, &mut fb_vals)?;
+            for (idx, val) in fallback_indices.into_iter().zip(fb_vals) {
+                out[idx] = val;
             }
         }
         Ok(())
