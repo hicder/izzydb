@@ -9,7 +9,9 @@ use izzydb_core::config::{AttrId, RowId, SegmentId, for_each_set_bit_256};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::filter::Filter;
 use izzydb_core::schema::{AttributeType, CollectionSchema, ScalarValue};
-use izzydb_storage::column::{CmpOp, ColumnBlockView, ColumnDict, DictBlockCodes};
+use izzydb_storage::column::{
+    CmpOp, ColumnBlockView, ColumnDict, ColumnFsstTable, DictBlockCodes,
+};
 use izzydb_storage::Storage;
 
 use crate::columns::force_row_fallback_enabled;
@@ -31,6 +33,8 @@ pub(crate) struct CompiledColumnFilter {
     predicate: ColumnPredicate,
     /// Parallel to `attrs`: whether each schema attribute is dictionary-enabled.
     dict_attrs: Vec<bool>,
+    /// Parallel to `attrs`: whether each schema attribute is FSST-enabled.
+    fsst_attrs: Vec<bool>,
 }
 
 impl CompiledColumnFilter {
@@ -50,11 +54,16 @@ impl CompiledColumnFilter {
             .iter()
             .map(|&id| schema.get_by_id(id).is_some_and(|e| e.dictionary))
             .collect();
+        let fsst_attrs: Vec<bool> = attrs
+            .iter()
+            .map(|&id| schema.get_by_id(id).is_some_and(|e| e.fsst))
+            .collect();
         let predicate = compile_predicate(schema, &attrs, filter);
         Some(Self {
             attrs,
             predicate,
             dict_attrs,
+            fsst_attrs,
         })
     }
 
@@ -129,6 +138,7 @@ impl<'a> ColumnFilter<'a> {
         let mut matches = vec![None; rows.len()];
         let mut views: Vec<Option<ColumnBlockView<'_>>> = vec![None; attrs.len()];
         let mut dicts: Vec<Option<Arc<ColumnDict>>> = vec![None; attrs.len()];
+        let mut fssts: Vec<Option<Arc<ColumnFsstTable>>> = vec![None; attrs.len()];
         let mut block_idx = 0usize;
         while block_idx < blocks.len() {
             let (seg, block, _) = blocks[block_idx];
@@ -146,8 +156,13 @@ impl<'a> ColumnFilter<'a> {
                 } else {
                     dicts[ai] = None;
                 }
+                if self.compiled.fsst_attrs[ai] {
+                    fssts[ai] = storage.get_column_fsst(seg, attr, chunk)?;
+                } else {
+                    fssts[ai] = None;
+                }
             }
-            let resolved = self.compiled.predicate.resolve(&dicts);
+            let resolved = self.compiled.predicate.resolve(&dicts, &fssts);
             for (bi, (_, _, indices)) in blocks
                 .iter()
                 .enumerate()
@@ -163,12 +178,13 @@ impl<'a> ColumnFilter<'a> {
                         .transpose()?;
                 }
                 ensure_dicts_present(&views, &dicts)?;
+                ensure_fssts_present(&views, &fssts)?;
                 let mut mask = [0u64; 4];
                 for i in indices.clone() {
                     let s = rows[i].slot() as usize;
                     mask[s >> 6] |= 1u64 << (s & 63);
                 }
-                let matched = resolved.eval_block_mask(&views, mask);
+                let matched = resolved.eval_block_mask(&views, mask)?;
                 for i in indices.clone() {
                     let s = rows[i].slot() as usize;
                     matches[i] = Some(((matched[s >> 6] >> (s & 63)) & 1) != 0);
@@ -224,28 +240,32 @@ impl ColumnPredicate {
     fn resolve<'p, 'd>(
         &'p self,
         dicts: &'d [Option<Arc<ColumnDict>>],
+        fssts: &'d [Option<Arc<ColumnFsstTable>>],
     ) -> ResolvedPredicate<'p, 'd> {
         match self {
             Self::True => ResolvedPredicate::True,
             Self::False => ResolvedPredicate::False,
             Self::And(children) => ResolvedPredicate::And(
-                children.iter().map(|c| c.resolve(dicts)).collect(),
+                children.iter().map(|c| c.resolve(dicts, fssts)).collect(),
             ),
             Self::Or(children) => ResolvedPredicate::Or(
-                children.iter().map(|c| c.resolve(dicts)).collect(),
+                children.iter().map(|c| c.resolve(dicts, fssts)).collect(),
             ),
-            Self::Not(child) => ResolvedPredicate::Not(Box::new(child.resolve(dicts))),
+            Self::Not(child) => ResolvedPredicate::Not(Box::new(child.resolve(dicts, fssts))),
             Self::IsNull(idx) => ResolvedPredicate::IsNull(*idx),
             Self::IsNotNull(idx) => ResolvedPredicate::IsNotNull(*idx),
             Self::Eq(idx, ColRhs::Str(raw)) => {
                 let dict = dict_ref(dicts, *idx);
                 let code = dict.and_then(|d| d.find_eq(raw));
+                let fsst = fsst_ref(fssts, *idx);
                 ResolvedPredicate::EqStr(
                     *idx,
                     StrResolved {
                         raw: raw.as_slice(),
                         code,
                         dict,
+                        fsst,
+                        compressed: fsst.map(|t| t.compress(raw)),
                     },
                 )
             }
@@ -253,26 +273,34 @@ impl ColumnPredicate {
             Self::NotEq(idx, ColRhs::Str(raw)) => {
                 let dict = dict_ref(dicts, *idx);
                 let code = dict.and_then(|d| d.find_eq(raw));
+                let fsst = fsst_ref(fssts, *idx);
                 ResolvedPredicate::NotEqStr(
                     *idx,
                     StrResolved {
                         raw: raw.as_slice(),
                         code,
                         dict,
+                        fsst,
+                        compressed: fsst.map(|t| t.compress(raw)),
                     },
                 )
             }
             Self::NotEq(idx, rhs) => ResolvedPredicate::NotEqPlain(*idx, rhs),
             Self::In(idx, vals) => {
                 if vals.iter().all(|v| matches!(v, ColRhs::Str(_))) {
+                    let raw: Vec<&'p [u8]> = vals
+                        .iter()
+                        .filter_map(|v| match v {
+                            ColRhs::Str(s) => Some(s.as_slice()),
+                            _ => None,
+                        })
+                        .collect();
+                    let fsst = fsst_ref(fssts, *idx);
+                    // Compress each literal once per chunk for FSST equality pushdown.
+                    let compressed: Vec<Vec<u8>> = fsst
+                        .map(|t| raw.iter().map(|r| t.compress(r)).collect())
+                        .unwrap_or_default();
                     if let Some(dict) = dict_ref(dicts, *idx) {
-                        let raw: Vec<&'p [u8]> = vals
-                            .iter()
-                            .filter_map(|v| match v {
-                                ColRhs::Str(s) => Some(s.as_slice()),
-                                _ => None,
-                            })
-                            .collect();
                         let mut codes: Vec<u32> = raw
                             .iter()
                             .filter_map(|r| dict.find_eq(r))
@@ -288,6 +316,21 @@ impl ColumnPredicate {
                                 bitset,
                                 dict: Some(dict),
                                 dict_len: dict.len(),
+                                fsst,
+                                compressed,
+                            },
+                        )
+                    } else if fsst.is_some() {
+                        ResolvedPredicate::InStr(
+                            *idx,
+                            StrInResolved {
+                                raw,
+                                codes: Vec::new(),
+                                bitset: None,
+                                dict: None,
+                                dict_len: 0,
+                                fsst,
+                                compressed,
                             },
                         )
                     } else {
@@ -325,6 +368,7 @@ impl ColumnPredicate {
                         dict,
                         code_mask,
                         dict_len: dict.map_or(0, ColumnDict::len),
+                        fsst: fsst_ref(fssts, *idx),
                     },
                 )
             }
@@ -337,6 +381,10 @@ struct StrResolved<'p, 'd> {
     raw: &'p [u8],
     code: Option<u32>,
     dict: Option<&'d ColumnDict>,
+    /// Chunk FSST table, when the attribute is FSST-enabled.
+    fsst: Option<&'d ColumnFsstTable>,
+    /// `raw` compressed once with `fsst` for zero-decompression equality checks.
+    compressed: Option<Vec<u8>>,
 }
 
 struct StrInResolved<'p, 'd> {
@@ -345,6 +393,10 @@ struct StrInResolved<'p, 'd> {
     bitset: Option<Vec<u64>>,
     dict: Option<&'d ColumnDict>,
     dict_len: usize,
+    /// Chunk FSST table, when the attribute is FSST-enabled.
+    fsst: Option<&'d ColumnFsstTable>,
+    /// Each literal in `raw` compressed once with `fsst` (parallel to `raw`).
+    compressed: Vec<Vec<u8>>,
 }
 
 struct StrCmpResolved<'p, 'd> {
@@ -354,6 +406,8 @@ struct StrCmpResolved<'p, 'd> {
     dict: Option<&'d ColumnDict>,
     code_mask: Option<Vec<u64>>,
     dict_len: usize,
+    /// Chunk FSST table used to decode candidate slots for range comparisons.
+    fsst: Option<&'d ColumnFsstTable>,
 }
 
 enum ResolvedPredicate<'p, 'd> {
@@ -491,6 +545,30 @@ impl ResolvedPredicate<'_, '_> {
         r: &StrResolved<'_, '_>,
         cand: [u64; 4],
     ) -> [u64; 4] {
+        if view.is_fsst() {
+            // Compressed-byte equality: compare the stored slice against the literal
+            // compressed once per chunk — zero decompression.
+            if r.fsst.is_none() {
+                return [0; 4];
+            }
+            let Some(comp) = &r.compressed else {
+                return [0; 4];
+            };
+            let present = view.present_mask();
+            let active = [
+                present[0] & cand[0],
+                present[1] & cand[1],
+                present[2] & cand[2],
+                present[3] & cand[3],
+            ];
+            if active == [0; 4] {
+                return [0; 4];
+            }
+            let view = *view;
+            return eval_slot_mask(active, |slot| {
+                view.fsst_bytes_at(slot) == Some(comp.as_slice())
+            });
+        }
         if view.is_dict() {
             if r.dict.is_none() {
                 return [0; 4];
@@ -513,28 +591,28 @@ impl ResolvedPredicate<'_, '_> {
         &self,
         views: &[Option<ColumnBlockView<'_>>],
         cand: [u64; 4],
-    ) -> [u64; 4] {
+    ) -> Result<[u64; 4]> {
         if cand == [0; 4] {
-            return cand;
+            return Ok(cand);
         }
         match self {
-            Self::True => cand,
-            Self::False => [0; 4],
+            Self::True => Ok(cand),
+            Self::False => Ok([0; 4]),
             Self::And(children) => {
                 let mut out = cand;
                 for child in children {
-                    out = child.eval_block_mask(views, out);
+                    out = child.eval_block_mask(views, out)?;
                     if out == [0; 4] {
                         break;
                     }
                 }
-                out
+                Ok(out)
             }
             Self::Or(children) => {
                 let mut remaining = cand;
                 let mut out = [0u64; 4];
                 for child in children {
-                    let m = child.eval_block_mask(views, remaining);
+                    let m = child.eval_block_mask(views, remaining)?;
                     for i in 0..4 {
                         out[i] |= m[i];
                         remaining[i] &= !m[i];
@@ -543,128 +621,190 @@ impl ResolvedPredicate<'_, '_> {
                         break;
                     }
                 }
-                out
+                Ok(out)
             }
-            Self::Not(child) => mask_not(child.eval_block_mask(views, cand), cand),
+            Self::Not(child) => Ok(mask_not(child.eval_block_mask(views, cand)?, cand)),
             Self::IsNull(idx) => match view_at(views, *idx) {
-                None => cand,
+                None => Ok(cand),
                 Some(view) => {
                     let p = view.present_mask();
-                    [
+                    Ok([
                         !p[0] & cand[0],
                         !p[1] & cand[1],
                         !p[2] & cand[2],
                         !p[3] & cand[3],
-                    ]
+                    ])
                 }
             },
             Self::IsNotNull(idx) => match view_at(views, *idx) {
-                None => [0; 4],
+                None => Ok([0; 4]),
                 Some(view) => {
                     let p = view.present_mask();
-                    [p[0] & cand[0], p[1] & cand[1], p[2] & cand[2], p[3] & cand[3]]
+                    Ok([p[0] & cand[0], p[1] & cand[1], p[2] & cand[2], p[3] & cand[3]])
                 }
             },
             Self::EqPlain(idx, rhs) => {
-                eval_slot_mask(cand, |slot| rhs_eq(views, *idx, slot, rhs))
+                Ok(eval_slot_mask(cand, |slot| rhs_eq(views, *idx, slot, rhs)))
             }
             Self::NotEqPlain(idx, rhs) => {
-                eval_slot_mask(cand, |slot| !rhs_eq(views, *idx, slot, rhs))
+                Ok(eval_slot_mask(cand, |slot| !rhs_eq(views, *idx, slot, rhs)))
             }
-            Self::InPlain(idx, vals) => eval_slot_mask(cand, |slot| {
+            Self::InPlain(idx, vals) => Ok(eval_slot_mask(cand, |slot| {
                 vals.iter().any(|rhs| rhs_eq(views, *idx, slot, rhs))
-            }),
-            Self::CmpPlain(idx, op, rhs) => eval_slot_mask(cand, |slot| {
+            })),
+            Self::CmpPlain(idx, op, rhs) => Ok(eval_slot_mask(cand, |slot| {
                 rhs_cmp(views, *idx, slot, rhs).is_some_and(|ord| cmp_matches(ord, *op))
-            }),
+            })),
             Self::EqStr(idx, r) => {
                 let Some(view) = view_at(views, *idx) else {
-                    return [0; 4];
+                    return Ok([0; 4]);
                 };
-                self.eval_eq_str_mask(view, r, cand)
+                Ok(self.eval_eq_str_mask(view, r, cand))
             }
             Self::NotEqStr(idx, r) => {
                 let Some(view) = view_at(views, *idx) else {
-                    return cand;
+                    return Ok(cand);
                 };
                 let eq = self.eval_eq_str_mask(view, r, cand);
-                mask_not(eq, cand)
+                Ok(mask_not(eq, cand))
             }
             Self::InStr(idx, r) => {
                 let Some(view) = view_at(views, *idx) else {
-                    return [0; 4];
+                    return Ok([0; 4]);
                 };
-                if view.is_dict() {
+                if view.is_fsst() {
+                    if r.fsst.is_none() || r.compressed.is_empty() {
+                        return Ok([0; 4]);
+                    }
+                    let present = view.present_mask();
+                    let active = [
+                        present[0] & cand[0],
+                        present[1] & cand[1],
+                        present[2] & cand[2],
+                        present[3] & cand[3],
+                    ];
+                    if active == [0; 4] {
+                        return Ok([0; 4]);
+                    }
+                    let view = *view;
+                    Ok(eval_slot_mask(active, |slot| {
+                        view.fsst_bytes_at(slot)
+                            .is_some_and(|b| r.compressed.iter().any(|c| c.as_slice() == b))
+                    }))
+                } else if view.is_dict() {
                     if r.dict.is_none() || r.codes.is_empty() {
-                        return [0; 4];
+                        return Ok([0; 4]);
                     }
                     let Some(codes) = view.dict_codes() else {
-                        return [0; 4];
+                        return Ok([0; 4]);
                     };
                     if let Some(bits) = &r.bitset {
-                        eval_dict_codes_mask(codes, view, cand, |code| {
+                        Ok(eval_dict_codes_mask(codes, view, cand, |code| {
                             bit_test(bits, code, r.dict_len)
-                        })
+                        }))
                     } else {
                         let codes_list = &r.codes;
-                        eval_dict_codes_mask(codes, view, cand, |code| {
+                        Ok(eval_dict_codes_mask(codes, view, cand, |code| {
                             codes_list.binary_search(&code).is_ok()
-                        })
+                        }))
                     }
                 } else {
                     let view = *view;
-                    eval_slot_mask(cand, |slot| {
+                    Ok(eval_slot_mask(cand, |slot| {
                         view.get_str(slot)
                             .is_some_and(|value| r.raw.contains(&value))
-                    })
+                    }))
                 }
             }
             Self::CmpStr(idx, r) => {
                 let Some(view) = view_at(views, *idx) else {
-                    return [0; 4];
+                    return Ok([0; 4]);
                 };
                 if view.is_dict() {
                     if r.dict.is_none() {
-                        return [0; 4];
+                        return Ok([0; 4]);
                     }
                     if let Some(range) = &r.range {
                         if range.is_empty() {
-                            return [0; 4];
+                            return Ok([0; 4]);
                         }
                         if range.start == 0 && range.end as usize == r.dict_len {
                             let p = view.present_mask();
-                            return [
+                            return Ok([
                                 p[0] & cand[0],
                                 p[1] & cand[1],
                                 p[2] & cand[2],
                                 p[3] & cand[3],
-                            ];
+                            ]);
                         }
                         let Some(codes) = view.dict_codes() else {
-                            return [0; 4];
+                            return Ok([0; 4]);
                         };
                         let range = range.clone();
-                        return eval_dict_codes_mask(codes, view, cand, |code| {
+                        return Ok(eval_dict_codes_mask(codes, view, cand, |code| {
                             range.contains(&code)
-                        });
+                        }));
                     }
                     let Some(mask) = &r.code_mask else {
-                        return [0; 4];
+                        return Ok([0; 4]);
                     };
                     let Some(codes) = view.dict_codes() else {
-                        return [0; 4];
+                        return Ok([0; 4]);
                     };
-                    eval_dict_codes_mask(codes, view, cand, |code| {
+                    Ok(eval_dict_codes_mask(codes, view, cand, |code| {
                         bit_test(mask, code, r.dict_len)
-                    })
+                    }))
+                } else if view.is_fsst() {
+                    // FSST is not order-preserving, but the compressed form can be
+                    // compared against the literal in registers: walk each active
+                    // candidate's symbols and stop at the first differing byte.
+                    let Some(table) = r.fsst else {
+                        return Ok([0; 4]);
+                    };
+                    let present = view.present_mask();
+                    let active = [
+                        present[0] & cand[0],
+                        present[1] & cand[1],
+                        present[2] & cand[2],
+                        present[3] & cand[3],
+                    ];
+                    if active == [0; 4] {
+                        return Ok([0; 4]);
+                    }
+                    let view = *view;
+                    let op = r.op;
+                    let raw = r.raw;
+                    let mut out = [0u64; 4];
+                    let mut err: Option<TreeError> = None;
+                    for_each_set_bit_256(&active, |slot| {
+                        if err.is_some() {
+                            return;
+                        }
+                        let Some(comp) = view.fsst_bytes_at(slot) else {
+                            return;
+                        };
+                        match table.cmp_compressed_to_bytes(comp, raw) {
+                            Ok(ord) => {
+                                if cmp_matches(ord, op) {
+                                    let ss = slot as usize;
+                                    out[ss >> 6] |= 1u64 << (ss & 63);
+                                }
+                            }
+                            Err(e) => err = Some(e),
+                        }
+                    });
+                    match err {
+                        Some(e) => Err(e),
+                        None => Ok(out),
+                    }
                 } else {
                     let view = *view;
                     let op = r.op;
                     let raw = r.raw;
-                    eval_slot_mask(cand, |slot| {
+                    Ok(eval_slot_mask(cand, |slot| {
                         view.get_str(slot)
                             .is_some_and(|value| cmp_matches(value.cmp(raw), op))
-                    })
+                    }))
                 }
             }
         }
@@ -677,6 +817,14 @@ fn dict_ref(
     idx: usize,
 ) -> Option<&ColumnDict> {
     dicts.get(idx).and_then(|d| d.as_deref())
+}
+
+#[inline]
+fn fsst_ref(
+    fssts: &[Option<Arc<ColumnFsstTable>>],
+    idx: usize,
+) -> Option<&ColumnFsstTable> {
+    fssts.get(idx).and_then(|t| t.as_deref())
 }
 
 #[inline]
@@ -700,6 +848,23 @@ fn ensure_dicts_present(
         {
             return Err(TreeError::CorruptedData(
                 "dictionary-encoded ColumnBlock is missing its chunk dictionary".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_fssts_present(
+    views: &[Option<ColumnBlockView<'_>>],
+    fssts: &[Option<Arc<ColumnFsstTable>>],
+) -> Result<()> {
+    for (idx, view) in views.iter().enumerate() {
+        if let Some(view) = view
+            && view.is_fsst()
+            && fssts.get(idx).is_none_or(|t| t.is_none())
+        {
+            return Err(TreeError::CorruptedData(
+                "FSST-encoded ColumnBlock is missing its chunk FSST table".into(),
             ));
         }
     }
@@ -844,7 +1009,7 @@ fn rhs_eq(views: &[Option<ColumnBlockView<'_>>], idx: usize, slot: u8, rhs: &Col
         ColRhs::Float(r) => view
             .get_f64(slot)
             .is_some_and(|v| !v.is_nan() && !r.is_nan() && v == *r),
-        ColRhs::Str(r) => view.get_str(slot) == Some(r.as_slice()),
+        ColRhs::Str(r) => !view.is_fsst() && view.get_str(slot) == Some(r.as_slice()),
     }
 }
 
@@ -869,7 +1034,13 @@ fn rhs_cmp(
                 Some(vn.total_cmp(&rn))
             }
         }
-        ColRhs::Str(r) => view.get_str(slot).map(|v| v.cmp(r.as_slice())),
+        ColRhs::Str(r) => {
+            if view.is_fsst() {
+                None
+            } else {
+                view.get_str(slot).map(|v| v.cmp(r.as_slice()))
+            }
+        }
         ColRhs::Bool(_) => None,
     }
 }
@@ -989,6 +1160,7 @@ pub(super) fn eval_column_filter_segment(
     let mut out = RoaringBitmap::new();
     let mut views: Vec<Option<ColumnBlockView<'_>>> = vec![None; attrs.len()];
     let mut dicts: Vec<Option<Arc<ColumnDict>>> = vec![None; attrs.len()];
+    let mut fssts: Vec<Option<Arc<ColumnFsstTable>>> = vec![None; attrs.len()];
     let mut block_idx = 0usize;
     while block_idx < by_block.len() {
         let chunk = by_block[block_idx].0 >> 8;
@@ -1002,8 +1174,13 @@ pub(super) fn eval_column_filter_segment(
             } else {
                 dicts[ai] = None;
             }
+            if compiled.fsst_attrs[ai] {
+                fssts[ai] = storage.get_column_fsst(seg, attr, chunk)?;
+            } else {
+                fssts[ai] = None;
+            }
         }
-        let resolved = compiled.predicate.resolve(&dicts);
+        let resolved = compiled.predicate.resolve(&dicts, &fssts);
         for bi in block_idx..chunk_end {
             for (ai, view) in views.iter_mut().enumerate() {
                 let opt_slice = &slices[ai * num_blocks + bi];
@@ -1013,8 +1190,9 @@ pub(super) fn eval_column_filter_segment(
                     .transpose()?;
             }
             ensure_dicts_present(&views, &dicts)?;
+            ensure_fssts_present(&views, &fssts)?;
             let (blk, mask) = by_block[bi];
-            let matched = resolved.eval_block_mask(&views, mask);
+            let matched = resolved.eval_block_mask(&views, mask)?;
             if matched != [0; 4] {
                 append_block_mask(&mut out, blk, matched);
             }

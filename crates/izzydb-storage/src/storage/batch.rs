@@ -210,6 +210,29 @@ impl<'a> StorageBatch<'a> {
         );
     }
 
+    /// Put a chunk FSST symbol-table blob for `(seg, attr_id, chunk)` into `cf_columns`.
+    pub fn put_column_fsst(
+        &mut self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+        bytes: &[u8],
+    ) {
+        self.put_cf(
+            CF_COLUMNS,
+            &crate::codec::column_fsst_key(seg, attr_id, chunk),
+            bytes,
+        );
+    }
+
+    /// Delete a chunk FSST symbol-table blob for `(seg, attr_id, chunk)` from `cf_columns`.
+    pub fn delete_column_fsst(&mut self, seg: SegmentId, attr_id: AttrId, chunk: u32) {
+        self.delete_cf(
+            CF_COLUMNS,
+            &crate::codec::column_fsst_key(seg, attr_id, chunk),
+        );
+    }
+
     fn merge_cf(&mut self, cf_name: &str, key: &[u8], operand: &[u8]) {
         let cf = self.storage.db.cf_handle(cf_name).unwrap();
         self.batch.merge_cf(cf, key, operand);

@@ -10,7 +10,7 @@ use izzydb_core::group_by::{
     AggregateKind, AggregateSpec, AggregateValue, GroupSort, cmp_aggregate_value,
 };
 use izzydb_core::schema::{AttributeType, CollectionSchema, ScalarValue};
-use izzydb_storage::column::{ColumnBlockView, ColumnDict, DictBlockCodes};
+use izzydb_storage::column::{ColumnBlockView, ColumnDict, ColumnFsstTable, DictBlockCodes};
 
 use super::key::canonical_value;
 
@@ -256,6 +256,8 @@ pub(crate) enum AccInput<'a> {
     Str(&'a str),
     /// Dictionary code into the current chunk's dictionary.
     Code(u32),
+    /// FSST-compressed bytes into the current chunk's FSST symbol table.
+    Fsst(&'a [u8]),
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +266,9 @@ enum ChunkScalar {
     Int(i64),
     Uint(u64),
     Float(f64),
+    /// Decoded string winner. FSST extrema are stored decoded (once but only when
+    /// they win) so later rows compare in compressed space via
+    /// `ColumnFsstTable::cmp_compressed_to_bytes` instead of decompressing both sides.
     Str(String),
     Code(u32),
 }
@@ -297,6 +302,8 @@ pub(crate) struct PlanAttrBlock<'a> {
     needs_value: bool,
     /// Chunk dictionary, when this attribute is dictionary-enabled.
     dict: Option<&'a ColumnDict>,
+    /// Chunk FSST symbol table, when this attribute is FSST-enabled.
+    fsst: Option<&'a ColumnFsstTable>,
     /// Hoisted dictionary-code slice view for dictionary-coded blocks.
     dict_codes: Option<DictBlockCodes<'a>>,
 }
@@ -308,6 +315,7 @@ impl<'a> PlanAttrBlock<'a> {
         attr_type: AttributeType,
         needs_value: bool,
         dict: Option<&'a ColumnDict>,
+        fsst: Option<&'a ColumnFsstTable>,
     ) -> Self {
         let dict_codes = view
             .filter(|v| v.is_dict())
@@ -317,6 +325,7 @@ impl<'a> PlanAttrBlock<'a> {
             attr_type,
             needs_value,
             dict,
+            fsst,
             dict_codes,
         }
     }
@@ -352,6 +361,19 @@ impl<'a> PlanAttrBlock<'a> {
             AttributeType::Uint => AccInput::Uint(view.get_u64(slot).unwrap()),
             AttributeType::Float => AccInput::Float(view.get_f64(slot).unwrap()),
             AttributeType::String => {
+                if view.is_fsst() {
+                    let _ = self.fsst.ok_or_else(|| {
+                        TreeError::CorruptedData(
+                            "FSST-encoded ColumnBlock requires a ColumnFsstTable".into(),
+                        )
+                    })?;
+                    let comp = view.fsst_bytes_at(slot).ok_or_else(|| {
+                        TreeError::CorruptedData(
+                            "FSST-encoded ColumnBlock present slot missing bytes".into(),
+                        )
+                    })?;
+                    return Ok(AccInput::Fsst(comp));
+                }
                 let bytes = view.get_str(slot).expect("present string slot has bytes");
                 let s = std::str::from_utf8(bytes).map_err(|e| {
                     TreeError::CorruptedData(format!("column string utf8: {e}"))
@@ -380,6 +402,8 @@ pub(crate) struct ChunkAcc {
     rows: u64,
     /// One chunk-local state per aggregation.
     states: Vec<ChunkState>,
+    /// Reusable FSST decode scratch, used only when an FSST value becomes the winner.
+    scratch_a: Vec<u8>,
 }
 
 fn chunk_code_bytes(dict: Option<&ColumnDict>, code: u32) -> Result<&[u8]> {
@@ -403,11 +427,18 @@ fn input_as_f64(input: AccInput<'_>) -> Option<f64> {
     }
 }
 
+fn fsst_table_or_err(fsst: Option<&ColumnFsstTable>) -> Result<&ColumnFsstTable> {
+    fsst.ok_or_else(|| {
+        TreeError::CorruptedData("FSST-encoded ColumnBlock requires a ColumnFsstTable".into())
+    })
+}
+
 #[inline]
 fn cmp_existing_with_input(
     existing: &ChunkScalar,
     input: AccInput<'_>,
     dict: Option<&ColumnDict>,
+    fsst: Option<&ColumnFsstTable>,
 ) -> Result<Ordering> {
     Ok(match input {
         AccInput::Absent | AccInput::Present => Ordering::Equal,
@@ -438,6 +469,24 @@ fn cmp_existing_with_input(
             }
             _ => Ordering::Equal,
         },
+        AccInput::Fsst(comp) => {
+            let table = fsst_table_or_err(fsst)?;
+            match existing {
+                // `cmp_compressed_to_bytes` orders the incoming (compressed) value
+                // against the stored winner; reverse it to order existing vs input.
+                // Losing rows never decompress anything.
+                ChunkScalar::Str(e) => {
+                    table.cmp_compressed_to_bytes(comp, e.as_bytes())?.reverse()
+                }
+                ChunkScalar::Code(code) => {
+                    let dict_bytes = chunk_code_bytes(dict, *code)?;
+                    table
+                        .cmp_compressed_to_bytes(comp, dict_bytes)?
+                        .reverse()
+                }
+                _ => Ordering::Equal,
+            }
+        }
         AccInput::Code(code) => {
             let dict = dict.ok_or_else(|| {
                 TreeError::CorruptedData(
@@ -477,6 +526,8 @@ fn cmp_existing_with_input(
 fn input_to_chunk_scalar(
     input: AccInput<'_>,
     dict: Option<&ColumnDict>,
+    fsst: Option<&ColumnFsstTable>,
+    scratch: &mut Vec<u8>,
 ) -> Result<Option<ChunkScalar>> {
     Ok(match input {
         AccInput::Absent | AccInput::Present => None,
@@ -499,28 +550,46 @@ fn input_to_chunk_scalar(
             }
             Some(ChunkScalar::Code(code))
         }
+        // FSST winners are stored decoded so later rows compare in compressed space.
+        AccInput::Fsst(comp) => {
+            let table = fsst_table_or_err(fsst)?;
+            let decoded = table.decompress_into(comp, scratch)?;
+            Some(ChunkScalar::Str(decoded.to_owned()))
+        }
     })
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn update_extreme(
     cur: &mut Option<ChunkScalar>,
     input: AccInput<'_>,
     dict: Option<&ColumnDict>,
+    fsst: Option<&ColumnFsstTable>,
+    scratch_a: &mut Vec<u8>,
     want_max: bool,
 ) -> Result<()> {
     if matches!(input, AccInput::Absent | AccInput::Present) {
         return Ok(());
     }
     if let Some(existing) = cur.as_ref() {
-        let ord = cmp_existing_with_input(existing, input, dict)?;
-        if (want_max && ord == Ordering::Less)
-            || (!want_max && ord == Ordering::Greater)
-        {
-            *cur = input_to_chunk_scalar(input, dict)?;
+        let ord = cmp_existing_with_input(existing, input, dict, fsst)?;
+        if (want_max && ord == Ordering::Less) || (!want_max && ord == Ordering::Greater) {
+            // An FSST winner replaces a decoded string winner in place, reusing its
+            // allocation; only the winning value is ever decompressed.
+            if let AccInput::Fsst(comp) = input
+                && let Some(ChunkScalar::Str(s)) = cur.as_mut()
+            {
+                let table = fsst_table_or_err(fsst)?;
+                let decoded = table.decompress_into(comp, scratch_a)?;
+                s.clear();
+                s.push_str(decoded);
+            } else {
+                *cur = input_to_chunk_scalar(input, dict, fsst, scratch_a)?;
+            }
         }
     } else {
-        *cur = input_to_chunk_scalar(input, dict)?;
+        *cur = input_to_chunk_scalar(input, dict, fsst, scratch_a)?;
     }
     Ok(())
 }
@@ -540,7 +609,11 @@ impl ChunkAcc {
                 AggregateKind::Max(_) => ChunkState::Max(None),
             })
             .collect();
-        Self { rows: 0, states }
+        Self {
+            rows: 0,
+            states,
+            scratch_a: Vec::new(),
+        }
     }
 
     /// Add one row, pulling each aggregate's input lazily from `input(plan_attr_idx)`.
@@ -555,6 +628,7 @@ impl ChunkAcc {
         slot: u8,
     ) -> Result<()> {
         self.rows += 1;
+        let mut scratch_a = std::mem::take(&mut self.scratch_a);
         for (state, slot_idx) in self.states.iter_mut().zip(&plan.slots) {
             match state {
                 ChunkState::Count(n) => *n += 1,
@@ -582,16 +656,31 @@ impl ChunkAcc {
                 }
                 ChunkState::Min(cur) => {
                     if let Some(s) = *slot_idx {
-                        update_extreme(cur, blocks[s].extract(slot)?, blocks[s].dict, false)?;
+                        update_extreme(
+                            cur,
+                            blocks[s].extract(slot)?,
+                            blocks[s].dict,
+                            blocks[s].fsst,
+                            &mut scratch_a,
+                            false,
+                        )?;
                     }
                 }
                 ChunkState::Max(cur) => {
                     if let Some(s) = *slot_idx {
-                        update_extreme(cur, blocks[s].extract(slot)?, blocks[s].dict, true)?;
+                        update_extreme(
+                            cur,
+                            blocks[s].extract(slot)?,
+                            blocks[s].dict,
+                            blocks[s].fsst,
+                            &mut scratch_a,
+                            true,
+                        )?;
                     }
                 }
             }
         }
+        self.scratch_a = scratch_a;
         Ok(())
     }
 
@@ -600,6 +689,7 @@ impl ChunkAcc {
         self,
         plan: &AggPlan,
         dicts: &[Option<&ColumnDict>],
+        _fssts: &[Option<&ColumnFsstTable>],
     ) -> Result<GroupAcc> {
         let mut states = Vec::with_capacity(self.states.len());
         for (idx, state) in self.states.into_iter().enumerate() {

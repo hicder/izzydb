@@ -6,6 +6,7 @@
 //! [mode: u8]          // 0 = Patch (overlay listed slots), 1 = Replace (unlisted slots -> Null)
 //! [attr_type: u8]     // AttributeType::as_u8()
 //! [flags: u8]         // 0x01 = values are u32 LE Dictionary codes (String blocks)
+//!                     // 0x02 = values are FSST-compressed bytes (String blocks)
 //! [count: u16 LE]     // number of slot updates (0..=256), strictly sorted by slot ascending
 //! [slots: count * u8]
 //! [present_bits: ceil(count / 8) bytes]  // bit i == 1 -> non-null value follows; 0 -> clear slot
@@ -25,6 +26,9 @@ pub const COLUMN_BLOCK_PATCH_MODE_PATCH: u8 = 0;
 pub const COLUMN_BLOCK_PATCH_MODE_REPLACE: u8 = 1;
 /// Patch flags byte bit: non-null `String` entries are `u32 LE` dictionary codes.
 pub const COLUMN_BLOCK_PATCH_FLAG_DICT_CODE: u8 = 0x01;
+/// Patch flags byte bit: non-null `String` entries are FSST-compressed byte slices
+/// (mutually exclusive with [`COLUMN_BLOCK_PATCH_FLAG_DICT_CODE`]).
+pub const COLUMN_BLOCK_PATCH_FLAG_FSST: u8 = 0x02;
 
 /// One decoded `ColumnBlockPatch` operand.
 ///
@@ -43,6 +47,13 @@ pub struct ColumnBlockPatch {
     /// `true` when non-null `String` entries carry dense dictionary codes encoded as
     /// `AttributeValue::Uint(code)` rather than raw string bytes.
     pub dict_codes: bool,
+    /// `true` when non-null `String` entries carry FSST-compressed bytes in
+    /// `fsst_entries` rather than raw string bytes (mutually exclusive with `dict_codes`).
+    pub fsst_codes: bool,
+    /// `(slot, compressed_bytes)` updates for FSST operands, sorted by slot; `None`
+    /// clears the slot. Empty unless `fsst_codes` is set. Compressed bytes are opaque
+    /// here (not valid UTF-8 in general), which is why they do not reuse `entries`.
+    pub fsst_entries: Vec<(u8, Option<Vec<u8>>)>,
 }
 
 impl ColumnBlockPatch {
@@ -64,6 +75,8 @@ impl ColumnBlockPatch {
             attr_type,
             entries: map.into_iter().collect(),
             dict_codes: false,
+            fsst_codes: false,
+            fsst_entries: Vec::new(),
         }
     }
 
@@ -89,6 +102,8 @@ impl ColumnBlockPatch {
             attr_type: AttributeType::String,
             entries: map.into_iter().collect(),
             dict_codes: true,
+            fsst_codes: false,
+            fsst_entries: Vec::new(),
         }
     }
 
@@ -99,8 +114,33 @@ impl ColumnBlockPatch {
         p
     }
 
+    /// Build a Patch-mode `String` operand carrying FSST-compressed byte slices
+    /// (`None` clears slot). The slices must come from the chunk's `ColumnFsstTable`;
+    /// the merge operator overlays them without ever reading the table.
+    pub fn fsst_patch(updates: &[(u8, Option<Vec<u8>>)]) -> Self {
+        let mut map: BTreeMap<u8, Option<Vec<u8>>> = BTreeMap::new();
+        for (slot, bytes) in updates {
+            map.insert(*slot, bytes.clone());
+        }
+        Self {
+            mode_replace: false,
+            attr_type: AttributeType::String,
+            entries: Vec::new(),
+            dict_codes: false,
+            fsst_codes: true,
+            fsst_entries: map.into_iter().collect(),
+        }
+    }
+
+    /// Build a Replace-mode `String` operand carrying FSST-compressed byte slices.
+    pub fn fsst_replace(updates: &[(u8, Option<Vec<u8>>)]) -> Self {
+        let mut p = Self::fsst_patch(updates);
+        p.mode_replace = true;
+        p
+    }
+
     pub fn is_empty(&self) -> bool {
-        !self.mode_replace && self.entries.is_empty()
+        !self.mode_replace && self.entries.is_empty() && self.fsst_entries.is_empty()
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -110,15 +150,41 @@ impl ColumnBlockPatch {
                 reason: "ColumnBlockPatch dictionary codes require AttributeType::String".into(),
             });
         }
-        let count = self.entries.len();
+        if self.fsst_codes && self.dict_codes {
+            return Err(TreeError::InvalidAttribute {
+                name: String::new(),
+                reason: "ColumnBlockPatch FSST and dictionary-code flags are mutually exclusive"
+                    .into(),
+            });
+        }
+        if self.fsst_codes && self.attr_type != AttributeType::String {
+            return Err(TreeError::InvalidAttribute {
+                name: String::new(),
+                reason: "ColumnBlockPatch FSST bytes require AttributeType::String".into(),
+            });
+        }
+        let count = if self.fsst_codes {
+            self.fsst_entries.len()
+        } else {
+            self.entries.len()
+        };
         let present_bytes = count.div_ceil(8);
         let mut values = Vec::new();
-        for (_, val) in &self.entries {
-            if let Some(v) = val {
-                if self.dict_codes {
-                    encode_dict_code_value(v, &mut values)?;
-                } else {
-                    encode_typed_value(self.attr_type, v, &mut values)?;
+        if self.fsst_codes {
+            for (_, val) in &self.fsst_entries {
+                if let Some(bytes) = val {
+                    values.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    values.extend_from_slice(bytes);
+                }
+            }
+        } else {
+            for (_, val) in &self.entries {
+                if let Some(v) = val {
+                    if self.dict_codes {
+                        encode_dict_code_value(v, &mut values)?;
+                    } else {
+                        encode_typed_value(self.attr_type, v, &mut values)?;
+                    }
                 }
             }
         }
@@ -132,17 +198,33 @@ impl ColumnBlockPatch {
         buf.push(self.attr_type.as_u8());
         buf.push(if self.dict_codes {
             COLUMN_BLOCK_PATCH_FLAG_DICT_CODE
+        } else if self.fsst_codes {
+            COLUMN_BLOCK_PATCH_FLAG_FSST
         } else {
             0
         });
         buf.extend_from_slice(&(count as u16).to_le_bytes());
-        for &(slot, _) in &self.entries {
-            buf.push(slot);
+        if self.fsst_codes {
+            for &(slot, _) in &self.fsst_entries {
+                buf.push(slot);
+            }
+        } else {
+            for &(slot, _) in &self.entries {
+                buf.push(slot);
+            }
         }
         let mut present = vec![0u8; present_bytes];
-        for (i, (_, val)) in self.entries.iter().enumerate() {
-            if val.is_some() {
-                present[i >> 3] |= 1 << (i & 7);
+        if self.fsst_codes {
+            for (i, (_, val)) in self.fsst_entries.iter().enumerate() {
+                if val.is_some() {
+                    present[i >> 3] |= 1 << (i & 7);
+                }
+            }
+        } else {
+            for (i, (_, val)) in self.entries.iter().enumerate() {
+                if val.is_some() {
+                    present[i >> 3] |= 1 << (i & 7);
+                }
             }
         }
         buf.extend_from_slice(&present);
@@ -173,15 +255,26 @@ impl ColumnBlockPatch {
         };
         let attr_type = AttributeType::from_u8(bytes[2])?;
         let flags = bytes[3];
-        if flags & !COLUMN_BLOCK_PATCH_FLAG_DICT_CODE != 0 {
+        if flags & !(COLUMN_BLOCK_PATCH_FLAG_DICT_CODE | COLUMN_BLOCK_PATCH_FLAG_FSST) != 0 {
             return Err(TreeError::CorruptedData(format!(
                 "unknown ColumnBlockPatch flags: {flags:#04x}"
             )));
         }
         let dict_codes = (flags & COLUMN_BLOCK_PATCH_FLAG_DICT_CODE) != 0;
+        let fsst_codes = (flags & COLUMN_BLOCK_PATCH_FLAG_FSST) != 0;
+        if dict_codes && fsst_codes {
+            return Err(TreeError::CorruptedData(
+                "ColumnBlockPatch FSST and dictionary-code flags are mutually exclusive".into(),
+            ));
+        }
         if dict_codes && attr_type != AttributeType::String {
             return Err(TreeError::CorruptedData(
                 "ColumnBlockPatch dictionary code flag on non-String attr_type".into(),
+            ));
+        }
+        if fsst_codes && attr_type != AttributeType::String {
+            return Err(TreeError::CorruptedData(
+                "ColumnBlockPatch FSST flag on non-String attr_type".into(),
             ));
         }
         let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
@@ -215,8 +308,28 @@ impl ColumnBlockPatch {
         let present = &bytes[slots_end..present_end];
         let mut off = present_end;
         let mut entries = Vec::with_capacity(count);
+        let mut fsst_entries: Vec<(u8, Option<Vec<u8>>)> = Vec::new();
         for (i, slot) in slots.into_iter().enumerate() {
-            if (present[i >> 3] >> (i & 7)) & 1 == 1 {
+            if fsst_codes {
+                if (present[i >> 3] >> (i & 7)) & 1 == 1 {
+                    if off + 4 > bytes.len() {
+                        return Err(TreeError::CorruptedData(
+                            "ColumnBlockPatch FSST value length truncated".into(),
+                        ));
+                    }
+                    let len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+                    off += 4;
+                    if off + len > bytes.len() {
+                        return Err(TreeError::CorruptedData(
+                            "ColumnBlockPatch FSST value truncated".into(),
+                        ));
+                    }
+                    fsst_entries.push((slot, Some(bytes[off..off + len].to_vec())));
+                    off += len;
+                } else {
+                    fsst_entries.push((slot, None));
+                }
+            } else if (present[i >> 3] >> (i & 7)) & 1 == 1 {
                 let val = if dict_codes {
                     decode_dict_code_value(bytes, &mut off)?
                 } else {
@@ -237,6 +350,8 @@ impl ColumnBlockPatch {
             attr_type,
             entries,
             dict_codes,
+            fsst_codes,
+            fsst_entries,
         })
     }
 }
@@ -404,6 +519,7 @@ fn decode_typed_value(attr_type: AttributeType, bytes: &[u8], off: &mut usize) -
 enum PatchEncoding {
     Raw,
     Dict,
+    Fsst,
 }
 
 impl PatchEncoding {
@@ -411,6 +527,8 @@ impl PatchEncoding {
     fn of_patch(patch: &ColumnBlockPatch) -> Self {
         if patch.dict_codes {
             Self::Dict
+        } else if patch.fsst_codes {
+            Self::Fsst
         } else {
             Self::Raw
         }
@@ -457,6 +575,8 @@ pub fn merge_column_operands(existing: Option<&[u8]>, operands: &[&[u8]]) -> Res
         Some(view) => {
             if view.is_dict() {
                 PatchEncoding::Dict
+            } else if view.is_fsst() {
+                PatchEncoding::Fsst
             } else {
                 PatchEncoding::Raw
             }
@@ -467,19 +587,28 @@ pub fn merge_column_operands(existing: Option<&[u8]>, operands: &[&[u8]]) -> Res
     // None = inherit (from existing when keep_existing), Some(None) = cleared, Some(Some(v)) = set.
     let mut overlay: [Option<Option<AttributeValue>>; ROW_BLOCK_SIZE] =
         std::array::from_fn(|_| None);
+    let mut overlay_fsst: [Option<Option<Vec<u8>>>; ROW_BLOCK_SIZE] =
+        std::array::from_fn(|_| None);
     for patch in &patches {
         let encoding = PatchEncoding::of_patch(patch);
         if patch.mode_replace {
             mode = encoding;
             keep_existing = false;
             overlay = std::array::from_fn(|_| None);
+            overlay_fsst = std::array::from_fn(|_| None);
         } else if encoding != mode {
             return Err(TreeError::CorruptedData(
                 "ColumnBlockPatch encoding mismatch with existing block".into(),
             ));
         }
-        for &(slot, ref val) in &patch.entries {
-            overlay[slot as usize] = Some(val.clone());
+        if patch.fsst_codes {
+            for &(slot, ref val) in &patch.fsst_entries {
+                overlay_fsst[slot as usize] = Some(val.clone());
+            }
+        } else {
+            for &(slot, ref val) in &patch.entries {
+                overlay[slot as usize] = Some(val.clone());
+            }
         }
     }
 
@@ -549,6 +678,61 @@ pub fn merge_column_operands(existing: Option<&[u8]>, operands: &[&[u8]]) -> Res
             }
             Ok(super::encode_dict_block(present, present_count, &codes))
         }
+        PatchEncoding::Fsst => {
+            if attr_type != AttributeType::String {
+                return Err(TreeError::CorruptedData(
+                    "FSST ColumnBlockPatch requires String attr_type".into(),
+                ));
+            }
+            let mut present = [0u64; 4];
+            let mut present_count = 0u16;
+            let mut slots: [Option<Vec<u8>>; ROW_BLOCK_SIZE] = std::array::from_fn(|_| None);
+            if keep_existing {
+                let Some(view) = &existing_view else {
+                    return Err(TreeError::CorruptedData("FSST merge lost existing block".into()));
+                };
+                if !view.is_fsst() {
+                    return Err(TreeError::CorruptedData(
+                        "FSST merge over non-FSST existing block".into(),
+                    ));
+                }
+                for slot_idx in 0..ROW_BLOCK_SIZE {
+                    let slot = slot_idx as u8;
+                    if view.is_present(slot) {
+                        let bytes = view.fsst_bytes_at(slot).ok_or_else(|| {
+                            TreeError::CorruptedData(
+                                "FSST-encoded ColumnBlock present slot missing bytes".into(),
+                            )
+                        })?;
+                        present[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
+                        present_count += 1;
+                        slots[slot_idx] = Some(bytes.to_vec());
+                    }
+                }
+            }
+            for (slot_idx, entry) in overlay_fsst.iter().enumerate() {
+                let word = slot_idx >> 6;
+                let bit = 1u64 << (slot_idx & 63);
+                match entry {
+                    Some(Some(bytes)) => {
+                        if (present[word] & bit) == 0 {
+                            present[word] |= bit;
+                            present_count += 1;
+                        }
+                        slots[slot_idx] = Some(bytes.clone());
+                    }
+                    Some(None) => {
+                        if (present[word] & bit) != 0 {
+                            present[word] &= !bit;
+                            present_count -= 1;
+                        }
+                        slots[slot_idx] = None;
+                    }
+                    None => {}
+                }
+            }
+            Ok(super::encode_fsst_block(present, present_count, &slots))
+        }
         PatchEncoding::Raw => {
             let mut builder = ColumnBlockBuilder::new(attr_type);
             for (slot_idx, entry) in overlay.iter().enumerate() {
@@ -588,7 +772,9 @@ pub fn partial_merge_column_operands(operands: &[&[u8]]) -> Result<Vec<u8>> {
     let attr_type = patches[0].attr_type;
     let mut mode_replace = false;
     let mut dict_codes = patches[0].dict_codes;
+    let mut fsst_codes = patches[0].fsst_codes;
     let mut map: BTreeMap<u8, Option<AttributeValue>> = BTreeMap::new();
+    let mut fsst_map: BTreeMap<u8, Option<Vec<u8>>> = BTreeMap::new();
     for (idx, patch) in patches.into_iter().enumerate() {
         if patch.attr_type != attr_type {
             return Err(TreeError::CorruptedData(
@@ -598,17 +784,26 @@ pub fn partial_merge_column_operands(operands: &[&[u8]]) -> Result<Vec<u8>> {
         if idx == 0 {
             mode_replace = patch.mode_replace;
             dict_codes = patch.dict_codes;
+            fsst_codes = patch.fsst_codes;
         } else if patch.mode_replace {
             map.clear();
+            fsst_map.clear();
             mode_replace = true;
             dict_codes = patch.dict_codes;
-        } else if patch.dict_codes != dict_codes {
+            fsst_codes = patch.fsst_codes;
+        } else if patch.dict_codes != dict_codes || patch.fsst_codes != fsst_codes {
             return Err(TreeError::CorruptedData(
                 "ColumnBlockPatch encoding mismatch across operands".into(),
             ));
         }
-        for (slot, val) in patch.entries {
-            map.insert(slot, val);
+        if patch.fsst_codes {
+            for (slot, val) in patch.fsst_entries {
+                fsst_map.insert(slot, val);
+            }
+        } else {
+            for (slot, val) in patch.entries {
+                map.insert(slot, val);
+            }
         }
     }
     ColumnBlockPatch {
@@ -616,6 +811,8 @@ pub fn partial_merge_column_operands(operands: &[&[u8]]) -> Result<Vec<u8>> {
         attr_type,
         entries: map.into_iter().collect(),
         dict_codes,
+        fsst_codes,
+        fsst_entries: fsst_map.into_iter().collect(),
     }
     .encode()
 }
@@ -768,6 +965,8 @@ mod tests {
             attr_type: AttributeType::String,
             entries: vec![(0, Some(AttributeValue::Int(7)))],
             dict_codes: false,
+            fsst_codes: false,
+            fsst_entries: Vec::new(),
         };
         assert!(mismatched_direct.encode().is_err());
         // Some(Null) is not a typed value; clears use None entries.
@@ -776,6 +975,8 @@ mod tests {
             attr_type: AttributeType::Int,
             entries: vec![(0, Some(AttributeValue::Null))],
             dict_codes: false,
+            fsst_codes: false,
+            fsst_entries: Vec::new(),
         };
         assert!(null_value.encode().is_err());
     }
@@ -868,5 +1069,93 @@ mod tests {
         assert!(rp.dict_codes && rp.mode_replace);
         let via = merge_column_operands(Some(&raw_base), &[&reset]).unwrap();
         assert_eq!(via, to_dict);
+    }
+
+    #[test]
+    fn column_patch_fsst_merge_replace_and_mismatch() {
+        // Compressed bytes are opaque to the merge operator (not valid UTF-8 in general).
+        let p1 = ColumnBlockPatch::fsst_patch(&[
+            (1, Some(vec![1, 2, 3])),
+            (3, Some(vec![9, 9, 9, 9])),
+            (4, None),
+        ]);
+        let p1_bytes = p1.encode().unwrap();
+        assert_eq!(ColumnBlockPatch::decode(&p1_bytes).unwrap(), p1);
+        assert!(!p1.is_empty());
+        assert!(ColumnBlockPatch::fsst_patch(&[]).is_empty());
+
+        let fsst_block = merge_column_operands(None, &[&p1_bytes]).unwrap();
+        let view = ColumnBlockView::parse(&fsst_block).unwrap();
+        assert!(view.is_fsst());
+        assert!(!view.is_dict());
+        assert_eq!(view.present_count, 2);
+        assert_eq!(view.fsst_bytes_at(1), Some(vec![1, 2, 3].as_slice()));
+        assert_eq!(view.fsst_bytes_at(3), Some(vec![9, 9, 9, 9].as_slice()));
+        assert_eq!(view.fsst_bytes_at(4), None);
+
+        let p2 = ColumnBlockPatch::fsst_patch(&[(1, None), (2, Some(vec![7]))]);
+        let p2_bytes = p2.encode().unwrap();
+        let merged = merge_column_operands(Some(&fsst_block), &[&p2_bytes]).unwrap();
+        let v2 = ColumnBlockView::parse(&merged).unwrap();
+        assert!(v2.is_fsst());
+        assert_eq!(v2.present_count, 2);
+        assert_eq!(v2.fsst_bytes_at(1), None);
+        assert_eq!(v2.fsst_bytes_at(2), Some(vec![7].as_slice()));
+        assert_eq!(v2.fsst_bytes_at(3), Some(vec![9, 9, 9, 9].as_slice()));
+
+        // Clearing every slot yields a valid empty FSST block.
+        let clear = ColumnBlockPatch::fsst_patch(&[(2, None), (3, None)])
+            .encode()
+            .unwrap();
+        let empty = merge_column_operands(Some(&merged), &[&clear]).unwrap();
+        let ev = ColumnBlockView::parse(&empty).unwrap();
+        assert!(ev.is_fsst());
+        assert_eq!(ev.present_count, 0);
+
+        // Partial merge preserves FSST encoding; encoding transitions need Replace.
+        let combined = partial_merge_column_operands(&[&p1_bytes, &p2_bytes]).unwrap();
+        let cp = ColumnBlockPatch::decode(&combined).unwrap();
+        assert!(cp.fsst_codes && !cp.mode_replace);
+        let via = merge_column_operands(Some(&fsst_block), &[&combined]).unwrap();
+        assert_eq!(via, merged);
+
+        let raw_base = block_with(
+            AttributeType::String,
+            &[(1, AttributeValue::String("x".into()))],
+        )
+        .unwrap();
+        let raw_patch = ColumnBlockPatch::patch(
+            AttributeType::String,
+            &[(1, AttributeValue::String("z".into()))],
+        )
+        .encode()
+        .unwrap();
+        assert!(merge_column_operands(Some(&fsst_block), &[&raw_patch]).is_err());
+        assert!(merge_column_operands(Some(&raw_base), &[&p1_bytes]).is_err());
+        assert!(partial_merge_column_operands(&[&p1_bytes, &raw_patch]).is_err());
+
+        // Replace switches FSST <-> raw cleanly in both directions.
+        let fsst_replace = ColumnBlockPatch::fsst_replace(&[(5, Some(vec![5, 5]))])
+            .encode()
+            .unwrap();
+        let to_fsst = merge_column_operands(Some(&raw_base), &[&fsst_replace]).unwrap();
+        let fv = ColumnBlockView::parse(&to_fsst).unwrap();
+        assert!(fv.is_fsst());
+        assert_eq!(fv.present_count, 1);
+        assert_eq!(fv.fsst_bytes_at(5), Some(vec![5, 5].as_slice()));
+
+        let raw_replace = ColumnBlockPatch::replace(
+            AttributeType::String,
+            &[(6, AttributeValue::String("y".into()))],
+        )
+        .encode()
+        .unwrap();
+        let to_raw = merge_column_operands(Some(&fsst_block), &[&raw_replace]).unwrap();
+        let rv = ColumnBlockView::parse(&to_raw).unwrap();
+        assert!(!rv.is_fsst());
+        assert_eq!(
+            rv.decode_attr_value(6).unwrap(),
+            AttributeValue::String("y".into())
+        );
     }
 }

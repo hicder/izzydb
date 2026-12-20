@@ -303,4 +303,37 @@ pub fn decode_column_dict_key(key: &[u8]) -> Result<(SegmentId, AttrId, u32)> {
     Ok((seg, attr, chunk))
 }
 
+/// Build a 10-byte `cf_columns` chunk FSST symbol-table key:
+/// `seg (u32 BE) || attr_id (u16 BE) || (COLUMN_FSST_KEY_BIT | chunk) (u32 BE)`.
+///
+/// FSST keys share the 10-byte data-block layout with bit 30 of the block field set, so segment
+/// range deletes and leading-segment compaction filters reclaim them automatically. They sort
+/// strictly after data blocks (`0..4095`) and before chunk dictionary keys for the same
+/// `(seg, attr_id)`.
+#[inline]
+pub fn column_fsst_key(seg: SegmentId, attr: AttrId, chunk: u32) -> [u8; 10] {
+    column_key(seg, attr, COLUMN_FSST_KEY_BIT | chunk)
+}
+
+/// Returns `true` if `key` is a 10-byte `cf_columns` chunk FSST symbol-table key.
+#[inline]
+pub fn is_column_fsst_key(key: &[u8]) -> bool {
+    key.len() == 10 && (key[6] & 0xC0) == 0x40
+}
+
+/// Decode a `cf_columns` chunk FSST symbol-table key into `(seg, attr_id, chunk)`.
+#[inline]
+pub fn decode_column_fsst_key(key: &[u8]) -> Result<(SegmentId, AttrId, u32)> {
+    if !is_column_fsst_key(key) {
+        return Err(TreeError::CorruptedData(format!(
+            "column_fsst_key invalid key ({} bytes)",
+            key.len()
+        )));
+    }
+    let seg = SegmentId::from_be_bytes(key[0..4].try_into().unwrap());
+    let attr = u16::from_be_bytes([key[4], key[5]]);
+    let chunk = u32::from_be_bytes(key[6..10].try_into().unwrap()) & !COLUMN_FSST_KEY_BIT;
+    Ok((seg, attr, chunk))
+}
+
 // ---------------------------------------------------------------------------

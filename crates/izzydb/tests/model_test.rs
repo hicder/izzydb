@@ -44,6 +44,11 @@ fn build_model_config(with_vectors: bool, seal_rows: u32) -> CollectionConfig {
             AttributeConfig::new("badge", AttributeType::String)
                 .filterable(true)
                 .with_dictionary(true),
+        )
+        .with_attribute_config(
+            AttributeConfig::new("url", AttributeType::String)
+                .filterable(true)
+                .with_fsst(true),
         );
     cfg
 }
@@ -57,6 +62,12 @@ fn rand_attrs(rng: &mut SmallRng, include_pop: bool) -> Attributes {
     let vocab = ["rust", "vector", "segment", "index", "search", "column", "compaction"];
     let tags = ["t1", "t2", "t3", "t4"];
     let badges = ["gold", "silver", "bronze"];
+    let urls = [
+        "https://example.com/users/alpha/documents/archive/2026/01/15/report-final-version-42.pdf?campaign=shared-launch",
+        "https://example.com/users/beta/documents/archive/2026/01/15/report-final-version-42.pdf?campaign=shared-launch",
+        "https://example.com/users/gamma/documents/archive/2026/02/20/report-final-version-77.pdf?campaign=shared-launch",
+        "https://example.com/users/delta/documents/archive/2026/02/20/report-final-version-78.pdf?campaign=shared-launch",
+    ];
 
     let mut m = Attributes::new();
     if rng.random_bool(0.8) {
@@ -81,6 +92,9 @@ fn rand_attrs(rng: &mut SmallRng, include_pop: bool) -> Attributes {
         let k = rng.random_range(1..=4);
         let words: Vec<&str> = (0..k).map(|_| vocab[rng.random_range(0..vocab.len())]).collect();
         m.insert("body".into(), words.join(" ").into());
+    }
+    if rng.random_bool(0.8) {
+        m.insert("url".into(), urls[rng.random_range(0..urls.len())].into());
     }
     if include_pop {
         if rng.random_bool(0.5) {
@@ -115,6 +129,7 @@ fn eval_filter_oracle(doc: &Document, f: &Filter) -> bool {
             _ => false,
         },
         Filter::Gte(attr, target) => match (doc.attributes.get(attr), target) {
+            (Some(AttributeValue::String(s)), ScalarValue::String(t)) => s >= t,
             (Some(AttributeValue::Float(v)), ScalarValue::Float(t)) => v >= t,
             (Some(AttributeValue::Int(v)), ScalarValue::Int(t)) => v >= t,
             _ => false,
@@ -152,6 +167,15 @@ fn check_queries_parity(
         Filter::Contains("tags".into(), "t2".into()),
         Filter::IsNull("cat".into()),
         Filter::Eq("badge".into(), "gold".into()),
+        Filter::Eq(
+            "url".into(),
+            "https://example.com/users/alpha/documents/archive/2026/01/15/report-final-version-42.pdf?campaign=shared-launch".into(),
+        ),
+        Filter::Gte(
+            "url".into(),
+            "https://example.com/users/beta/documents/archive/2026/01/15/report-final-version-42.pdf?campaign=shared-launch".into(),
+        ),
+        Filter::IsNull("url".into()),
         Filter::Gte("pop".into(), 30i64.into()),
         Filter::And(vec![
             Filter::Eq("flag".into(), true.into()),
@@ -172,11 +196,13 @@ fn check_queries_parity(
     let specs = vec![
         FacetSpec::terms("cat").with_limit(10),
         FacetSpec::terms("badge").with_limit(10),
+        FacetSpec::terms("url").with_limit(10),
         FacetSpec::stats("pop"),
     ];
     let f_actual = col.facet(None, &specs).unwrap();
     let mut cat_counts: HashMap<String, u64> = HashMap::new();
     let mut badge_counts: HashMap<String, u64> = HashMap::new();
+    let mut url_counts: HashMap<String, u64> = HashMap::new();
     let mut pop_min: Option<i64> = None;
     let mut pop_max: Option<i64> = None;
     let mut pop_sum = 0.0f64;
@@ -187,6 +213,9 @@ fn check_queries_parity(
         }
         if let Some(AttributeValue::String(b)) = d.attributes.get("badge") {
             *badge_counts.entry(b.clone()).or_default() += 1;
+        }
+        if let Some(AttributeValue::String(u)) = d.attributes.get("url") {
+            *url_counts.entry(u.clone()).or_default() += 1;
         }
         if let Some(AttributeValue::Int(p)) = d.attributes.get("pop") {
             pop_min = Some(pop_min.map_or(*p, |m| m.min(*p)));
@@ -217,6 +246,17 @@ fn check_queries_parity(
         })
         .collect();
     assert_eq!(badge_buckets, badge_counts);
+    let url_buckets: HashMap<String, u64> = f_actual
+        .terms("url")
+        .unwrap()
+        .buckets
+        .iter()
+        .map(|b| match &b.value {
+            ScalarValue::String(s) => (s.clone(), b.count),
+            other => panic!("expected string bucket, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(url_buckets, url_counts);
     let pop_stats = f_actual.stats("pop").unwrap();
     assert_eq!(pop_stats.count, pop_cnt);
     if pop_cnt > 0 {
@@ -281,10 +321,21 @@ fn check_queries_parity(
         let opts = SearchOptions::new(5, 8).with_exact_scan_threshold(oracle.len() + 10);
         let mut trace = izzydb::FilterPlanTrace::default();
         let actual = col.search_with_trace(&q, opts, Some(&filt), &mut trace).unwrap();
-        assert_eq!(
-            trace.regime,
-            Some(izzydb::FilteredSearchRegime::ExactScan)
-        );
+        let any_matching = oracle.values().any(|d| eval_filter_oracle(d, &filt));
+        if any_matching {
+            assert_eq!(
+                trace.regime,
+                Some(izzydb::FilteredSearchRegime::ExactScan)
+            );
+        } else {
+            // No live `flag = true` documents: the planner may legitimately prove
+            // the filtered population empty instead of exact-scanning it.
+            assert!(matches!(
+                trace.regime,
+                Some(izzydb::FilteredSearchRegime::Empty)
+                    | Some(izzydb::FilteredSearchRegime::ExactScan)
+            ));
+        }
         let mut expected: Vec<(DocId, f32)> = oracle
             .iter()
             .filter(|(_, d)| eval_filter_oracle(d, &filt))
@@ -350,6 +401,12 @@ fn run_model_fuzz(seed: u64, with_vectors: bool, seal_rows: u32, steps: usize) {
                     if rng.random_bool(0.5) {
                         patch = patch.with_attribute("pop", rng.random_range(-5i64..80).into());
                     }
+                    if rng.random_bool(0.4) {
+                        patch = patch.with_attribute(
+                            "url",
+                            "https://patched.example.com/users/omega/documents/archive/2026/03/01/report-final-version-99.pdf?campaign=patched".into(),
+                        );
+                    }
                     col.patch(id, patch.clone()).unwrap();
                     apply_patch_to_oracle(oracle.get_mut(&id).unwrap(), &patch);
                 }
@@ -371,6 +428,12 @@ fn run_model_fuzz(seed: u64, with_vectors: bool, seal_rows: u32, steps: usize) {
                     }
                     if rng.random_bool(0.6) {
                         det.insert("badge".into(), "gold".into());
+                    }
+                    if rng.random_bool(0.4) {
+                        det.insert(
+                            "url".into(),
+                            "https://example.com/users/zeta/documents/archive/2026/01/15/report-final-version-42.pdf?campaign=shared-launch".into(),
+                        );
                     }
                     col.set_columns_batch(&[(id, det.clone())]).unwrap();
                     let doc = oracle.get_mut(&id).unwrap();

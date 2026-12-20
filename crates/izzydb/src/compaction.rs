@@ -23,7 +23,7 @@ use izzydb_storage::codec::{
     TAG_FLOAT, TAG_INT, TAG_STRING, TAG_UINT, ZoneEntry, decode_row_entries,
     encode_fts_term_key, extract_index_keys_from_entries, make_posting_key,
 };
-use izzydb_storage::column::{ColumnBlockBuilder, DictChunkColumnBuilder};
+use izzydb_storage::column::{ColumnBlockBuilder, StringChunkColumnBuilder};
 use izzydb_storage::bsi::{BSI_CHUNK_ROWS, BsiChunkBuilder, ordered_value};
 use izzydb_storage::node::decode_f32_into;
 use izzydb_storage::{
@@ -292,7 +292,11 @@ where
     }
     let is_dict_col: Vec<bool> = col_attrs
         .iter()
-        .map(|&(id, _)| schema.get_by_id(id).is_some_and(|e| e.dictionary))
+        .map(|&(id, _)| {
+            schema
+                .get_by_id(id)
+                .is_some_and(|e| e.dictionary || e.fsst)
+        })
         .collect();
 
     let bsi_specs: Vec<(AttrId, izzydb_core::schema::AttributeType)> = if coll.config.bit_sliced_index
@@ -342,7 +346,7 @@ where
         .iter()
         .map(|&(_, ty)| ColumnBlockBuilder::new(ty))
         .collect();
-    let mut dict_builders: Vec<Option<DictChunkColumnBuilder>> =
+    let mut dict_builders: Vec<Option<StringChunkColumnBuilder>> =
         (0..col_attrs.len()).map(|_| None).collect();
     let mut dl_blocks: Vec<(DocLenBlock, bool)> =
         vec![(DocLenBlock::default(), false); fts_entries.len()];
@@ -583,19 +587,26 @@ where
                                 .is_none_or(|b| b.chunk() != chunk);
                             if need_new {
                                 if let Some(mut old) = dict_builders[pos].take() {
-                                    let (dict_opt, blocks) = old.finish_chunk()?;
-                                    for (b, bytes) in blocks {
+                                    let finished = old.finish_chunk()?;
+                                    for (b, bytes) in finished.blocks {
                                         stage_batch.put_column_block(
                                             &izzydb_storage::codec::column_key(target_seg, aid, b),
                                             &bytes,
                                         );
                                     }
-                                    if let Some((c, dbytes)) = dict_opt {
+                                    if let Some((c, dbytes)) = finished.dict {
                                         stage_batch.put_column_dict(target_seg, aid, c, &dbytes);
                                     }
+                                    if let Some((c, fbytes)) = finished.fsst {
+                                        stage_batch.put_column_fsst(target_seg, aid, c, &fbytes);
+                                    }
                                 }
-                                dict_builders[pos] =
-                                    Some(DictChunkColumnBuilder::new(chunk));
+                                let entry = schema.get_by_id(aid);
+                                dict_builders[pos] = Some(StringChunkColumnBuilder::new(
+                                    chunk,
+                                    entry.is_some_and(|e| e.dictionary),
+                                    entry.is_some_and(|e| e.fsst),
+                                ));
                             }
                             dict_builders[pos]
                                 .as_mut()
@@ -663,15 +674,18 @@ where
     for (pos, opt) in dict_builders.iter_mut().enumerate() {
         if let Some(mut old) = opt.take() {
             let aid = col_attrs[pos].0;
-            let (dict_opt, blocks) = old.finish_chunk()?;
-            for (b, bytes) in blocks {
+            let finished = old.finish_chunk()?;
+            for (b, bytes) in finished.blocks {
                 stage_batch.put_column_block(
                     &izzydb_storage::codec::column_key(target_seg, aid, b),
                     &bytes,
                 );
             }
-            if let Some((c, dbytes)) = dict_opt {
+            if let Some((c, dbytes)) = finished.dict {
                 stage_batch.put_column_dict(target_seg, aid, c, &dbytes);
+            }
+            if let Some((c, fbytes)) = finished.fsst {
+                stage_batch.put_column_fsst(target_seg, aid, c, &fbytes);
             }
         }
     }

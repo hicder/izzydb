@@ -46,5 +46,9 @@ pub const SEG_FLAG_HAS_VECTORS: u8 = 0x02;
 pub const COLUMN_DICT_CHUNK_BLOCKS: u32 = 256;
 /// High-bit sentinel in the 4-byte `block` field marking a chunk dictionary key.
 pub const COLUMN_DICT_KEY_BIT: u32 = 0x8000_0000;
+/// Number of 256-row `cf_columns` blocks covered by one chunk FSST symbol table (65,536 rows).
+pub const COLUMN_FSST_CHUNK_BLOCKS: u32 = 256;
+/// Bit-30 sentinel in the 4-byte `block` field marking a chunk FSST symbol-table key.
+pub const COLUMN_FSST_KEY_BIT: u32 = 0x4000_0000;
 
 // ---------------------------------------------------------------------------

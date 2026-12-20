@@ -7,6 +7,7 @@ use izzydb_core::schema::AttributeType;
 use izzydb_storage::codec::{RowFieldRef, encode_str_ordered};
 use izzydb_storage::column::DictBlockCodes;
 use crate::attr_reader::{AttrReader, ColumnReader, RowStoreReader};
+use crate::group_by::key::FastHashMap;
 
 use super::*;
 
@@ -30,6 +31,7 @@ impl AttrAccs {
         let mut row_store_attrs = vec![false; self.accs.len()];
         let mut dense_counts: Vec<u64> = Vec::new();
         let mut sparse_counts: HashMap<u32, u64> = HashMap::new();
+        let mut scratch: Vec<u8> = Vec::new();
 
         for (ai, acc) in self.accs.iter_mut().enumerate() {
             let mut col_row_ids: Vec<RowId> = Vec::new();
@@ -65,10 +67,20 @@ impl AttrAccs {
                 .schema
                 .get_by_id(acc.attr_id)
                 .is_some_and(|e| e.dictionary);
+            let is_fsst_attr = env
+                .schema
+                .get_by_id(acc.attr_id)
+                .is_some_and(|e| e.fsst);
 
             for chunk in &chunks {
                 let views = chunk.views()?;
-                if is_dict_attr && !collect_elems {
+                // A dict+fsst chunk that fell back to FSST (no dictionary, FSST table
+                // present) belongs to the compressed-slice path below, not the
+                // dictionary path's per-row decode fallback.
+                if is_dict_attr
+                    && !collect_elems
+                    && (chunk.dict().is_some() || !is_fsst_attr || chunk.fsst().is_none())
+                {
                     let dict = chunk.dict();
                     let dict_len = dict.map_or(0, |d| d.len());
                     let use_dense = dict.is_some_and(|d| {
@@ -206,9 +218,10 @@ impl AttrAccs {
                                     continue;
                                 }
                                 acc.present += 1;
-                                view.for_each_encoded_value_with_dict(
+                                view.for_each_encoded_value_with_dict_fsst(
                                     slot,
                                     dict,
+                                    chunk.fsst(),
                                     &mut key_buf,
                                     |enc| {
                                         bump(&mut acc.values, enc, 1);
@@ -250,6 +263,65 @@ impl AttrAccs {
                     continue;
                 }
 
+                if is_fsst_attr && !collect_elems {
+                    // Count within the chunk by borrowed compressed slices (a bijection
+                    // under the chunk table), decompressing only distinct buckets at
+                    // chunk end — zero per-row allocations.
+                    let fsst = chunk.fsst();
+                    let mut compressed_counts: FastHashMap<&[u8], u64> = FastHashMap::default();
+                    for (bi, opt_view) in views.iter().enumerate() {
+                        let Some(view) = *opt_view else {
+                            continue;
+                        };
+                        for ri in chunk.row_range(bi) {
+                            let slot = col_row_ids[ri].slot();
+                            if !view.is_present(slot) {
+                                continue;
+                            }
+                            acc.present += 1;
+                            if !acc.need_values {
+                                continue;
+                            }
+                            if view.is_fsst() {
+                                let _ = fsst.ok_or_else(|| {
+                                    TreeError::CorruptedData(
+                                        "FSST-encoded ColumnBlock missing chunk FSST table"
+                                            .into(),
+                                    )
+                                })?;
+                                let comp = view.fsst_bytes_at(slot).ok_or_else(|| {
+                                    TreeError::CorruptedData(
+                                        "FSST-encoded ColumnBlock present slot missing bytes"
+                                            .into(),
+                                    )
+                                })?;
+                                *compressed_counts.entry(comp).or_insert(0) += 1;
+                            } else {
+                                view.for_each_encoded_value_with_dict_fsst(
+                                    slot,
+                                    chunk.dict(),
+                                    fsst,
+                                    &mut key_buf,
+                                    |enc| {
+                                        bump(&mut acc.values, enc, 1);
+                                    },
+                                )?;
+                            }
+                        }
+                    }
+                    if acc.need_values
+                        && let Some(table) = fsst
+                    {
+                        for (comp, count) in compressed_counts {
+                            let decoded = table.decompress_bytes_into(comp, &mut scratch)?;
+                            key_buf.clear();
+                            encode_str_ordered(decoded, &mut key_buf);
+                            bump(&mut acc.values, &key_buf, count);
+                        }
+                    }
+                    continue;
+                }
+
                 for (bi, opt_view) in views.iter().enumerate() {
                     let Some(view) = *opt_view else {
                         continue;
@@ -262,16 +334,28 @@ impl AttrAccs {
                         acc.present += 1;
                         if !collect_elems {
                             if acc.need_values {
-                                view.for_each_encoded_value(slot, &mut key_buf, |enc| {
-                                    bump(&mut acc.values, enc, 1);
-                                })?;
+                                view.for_each_encoded_value_with_dict_fsst(
+                                    slot,
+                                    chunk.dict(),
+                                    chunk.fsst(),
+                                    &mut key_buf,
+                                    |enc| {
+                                        bump(&mut acc.values, enc, 1);
+                                    },
+                                )?;
                             }
                             continue;
                         }
                         elems.clear();
-                        view.for_each_encoded_value(slot, &mut key_buf, |enc| {
-                            elems.push(enc.to_vec());
-                        })?;
+                        view.for_each_encoded_value_with_dict_fsst(
+                            slot,
+                            chunk.dict(),
+                            chunk.fsst(),
+                            &mut key_buf,
+                            |enc| {
+                                elems.push(enc.to_vec());
+                            },
+                        )?;
                         for ar in &mut acc.array_ranges {
                             for (b, r) in ar.ranges.iter().enumerate() {
                                 if elems.iter().any(|e| r.contains(e)) {

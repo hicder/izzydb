@@ -9,7 +9,8 @@ use roaring::RoaringBitmap;
 use izzydb::bsi_codec::{BSI_CHUNK_ROWS, BsiChunkBuilder, bsi_key, ordered_value};
 use izzydb::codec::{
     RowView, SEG_FLAG_HAS_COLUMNS, SEG_FLAG_HAS_VECTORS, SegPosting, SegmentMeta, SegmentState,
-    TAG_BOOL, TAG_PRESENT, ZoneEntry, column_dict_key, column_key, decode_row_entries,
+    TAG_BOOL, TAG_PRESENT, ZoneEntry, column_dict_key, column_fsst_key, column_key,
+    decode_row_entries,
     doc_id_block_key, encode_doc_id_block, extract_index_keys_from_entries, make_posting_key,
     rabitq_chunk_key, row_key, vector_chunk_key,
 };
@@ -28,7 +29,7 @@ use izzydb::storage::{
     CF_VECTOR_CHUNKS, cf_options_for, default_sst_block_cache, doc_key,
 };
 use izzydb_storage::{RabitqChunkBuilder, VectorChunkBuilder};
-use izzydb_storage::column::{ColumnBlockBuilder, DictChunkColumnBuilder};
+use izzydb_storage::column::{ColumnBlockBuilder, StringChunkColumnBuilder};
 
 use crate::common::parquet_reader::{MappedFile, StagedData, decode_staged_doc, read_doc_id_at};
 use crate::common::sorter::{ExternalSorter, KvItem};
@@ -103,7 +104,11 @@ pub fn emit_segment_range_ssts(
     col_attrs.sort_unstable_by_key(|&(id, _)| id);
     let is_dict_col: Vec<bool> = col_attrs
         .iter()
-        .map(|&(id, _)| schema.get_by_id(id).is_some_and(|e| e.dictionary))
+        .map(|&(id, _)| {
+            schema
+                .get_by_id(id)
+                .is_some_and(|e| e.dictionary || e.fsst)
+        })
         .collect();
 
     let mut fts_attrs: Vec<(AttrId, &FullTextSearchConfig)> = schema
@@ -299,7 +304,9 @@ pub fn emit_segment_range_ssts(
                         vec![Vec::new(); col_attrs.len()];
                     let mut seg_col_dicts: Vec<Vec<(u32, Vec<u8>)>> =
                         vec![Vec::new(); col_attrs.len()];
-                    let mut dict_builders: Vec<Option<DictChunkColumnBuilder>> =
+                    let mut seg_col_fssts: Vec<Vec<(u32, Vec<u8>)>> =
+                        vec![Vec::new(); col_attrs.len()];
+                    let mut dict_builders: Vec<Option<StringChunkColumnBuilder>> =
                         (0..col_attrs.len()).map(|_| None).collect();
 
                     let mut cur_blk = u32::MAX;
@@ -475,16 +482,23 @@ pub fn emit_segment_range_ssts(
                                             .is_none_or(|b| b.chunk() != chunk);
                                         if need_new {
                                             if let Some(mut old) = dict_builders[pos].take() {
-                                                let (dict_opt, blocks) = old.finish_chunk()?;
-                                                for (b, bytes) in blocks {
+                                                let finished = old.finish_chunk()?;
+                                                for (b, bytes) in finished.blocks {
                                                     seg_col_blocks[pos].push((b, bytes));
                                                 }
-                                                if let Some((c, dbytes)) = dict_opt {
+                                                if let Some((c, dbytes)) = finished.dict {
                                                     seg_col_dicts[pos].push((c, dbytes));
                                                 }
+                                                if let Some((c, fbytes)) = finished.fsst {
+                                                    seg_col_fssts[pos].push((c, fbytes));
+                                                }
                                             }
-                                            dict_builders[pos] =
-                                                Some(DictChunkColumnBuilder::new(chunk));
+                                            let entry = schema.get_by_id(aid);
+                                            dict_builders[pos] = Some(StringChunkColumnBuilder::new(
+                                                chunk,
+                                                entry.is_some_and(|e| e.dictionary),
+                                                entry.is_some_and(|e| e.fsst),
+                                            ));
                                         }
                                         dict_builders[pos]
                                             .as_mut()
@@ -578,12 +592,15 @@ pub fn emit_segment_range_ssts(
                     )?;
                     for (pos, opt) in dict_builders.iter_mut().enumerate() {
                         if let Some(mut old) = opt.take() {
-                            let (dict_opt, blocks) = old.finish_chunk()?;
-                            for (b, bytes) in blocks {
+                            let finished = old.finish_chunk()?;
+                            for (b, bytes) in finished.blocks {
                                 seg_col_blocks[pos].push((b, bytes));
                             }
-                            if let Some((c, dbytes)) = dict_opt {
+                            if let Some((c, dbytes)) = finished.dict {
                                 seg_col_dicts[pos].push((c, dbytes));
+                            }
+                            if let Some((c, fbytes)) = finished.fsst {
+                                seg_col_fssts[pos].push((c, fbytes));
                             }
                         }
                     }
@@ -601,6 +618,11 @@ pub fn emit_segment_range_ssts(
                             blocks.sort_unstable_by_key(|(blk, _)| *blk);
                             for (blk, bytes) in blocks.iter() {
                                 sink.put(&column_key(seg, aid, *blk), bytes)?;
+                            }
+                            let fssts = &mut seg_col_fssts[c_idx];
+                            fssts.sort_unstable_by_key(|(chunk, _)| *chunk);
+                            for (chunk, bytes) in fssts.iter() {
+                                sink.put(&column_fsst_key(seg, aid, *chunk), bytes)?;
                             }
                             let dicts = &mut seg_col_dicts[c_idx];
                             dicts.sort_unstable_by_key(|(chunk, _)| *chunk);

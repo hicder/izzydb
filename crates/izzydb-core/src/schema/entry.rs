@@ -16,6 +16,7 @@ pub struct SchemaEntry {
     pub full_text_search: Option<FullTextSearchConfig>,
     pub column: bool,
     pub dictionary: bool,
+    pub fsst: bool,
 }
 
 impl SchemaEntry {
@@ -26,6 +27,7 @@ impl SchemaEntry {
         self.filterable
             || self.column
             || self.dictionary
+            || self.fsst
             || matches!(
                 self.attr_type,
                 AttributeType::Bool
@@ -82,6 +84,7 @@ impl CollectionSchema {
             full_text_search: attr.full_text_search.clone(),
             column: attr.column,
             dictionary: attr.dictionary,
+            fsst: attr.fsst,
         });
         self.by_name.insert(attr.name.clone(), idx);
         self.by_id.insert(id, idx);
@@ -129,6 +132,13 @@ impl CollectionSchema {
                         field: "attribute_dictionary",
                         expected: format!("{}:{}", existing.name, existing.dictionary),
                         actual: format!("{}:{}", attr.name, attr.dictionary),
+                    });
+                }
+                if existing.fsst != attr.fsst {
+                    return Err(TreeError::ConfigMismatch {
+                        field: "attribute_fsst",
+                        expected: format!("{}:{}", existing.name, existing.fsst),
+                        actual: format!("{}:{}", attr.name, attr.fsst),
                     });
                 }
                 if existing.full_text_search != attr.full_text_search {
@@ -230,10 +240,10 @@ impl CollectionSchema {
         Ok(())
     }
 
-    /// Encode schema for persistence in `default[\x01schema]` (version 6).
+    /// Encode schema for persistence in `default[\x01schema]` (version 7).
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::new();
-        buf.push(6u8); // version
+        buf.push(7u8); // version
         buf.push(u8::from(self.has_vectors));
         buf.extend_from_slice(&self.next_attr_id.to_le_bytes());
         buf.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
@@ -243,7 +253,8 @@ impl CollectionSchema {
             buf.push(
                 u8::from(entry.filterable)
                     | (u8::from(entry.column) << 1)
-                    | (u8::from(entry.dictionary) << 2),
+                    | (u8::from(entry.dictionary) << 2)
+                    | (u8::from(entry.fsst) << 3),
             );
             match &entry.full_text_search {
                 Some(fts) => {
@@ -259,7 +270,8 @@ impl CollectionSchema {
         buf
     }
 
-    /// Decode schema from `default[\x01schema]` (versions 5 and 6; v5 decodes `dictionary = false`).
+    /// Decode schema from `default[\x01schema]` (versions 5, 6, and 7; v5 decodes
+    /// `dictionary = false, fsst = false`, v6 decodes `fsst = false`).
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 8 {
             return Err(TreeError::CorruptedData(
@@ -267,7 +279,7 @@ impl CollectionSchema {
             ));
         }
         let version = bytes[0];
-        if version != 5 && version != 6 {
+        if version != 5 && version != 6 && version != 7 {
             return Err(TreeError::CorruptedData(format!(
                 "unsupported CollectionSchema version: {version}"
             )));
@@ -290,7 +302,11 @@ impl CollectionSchema {
             let id = u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap());
             let attr_type = AttributeType::from_u8(bytes[off + 2])?;
             let flag_byte = bytes[off + 3];
-            let max_flag = if version == 5 { 3 } else { 7 };
+            let max_flag = match version {
+                5 => 3,
+                6 => 7,
+                _ => 15,
+            };
             if flag_byte > max_flag {
                 return Err(TreeError::CorruptedData(format!(
                     "invalid schema attribute flags: {flag_byte}"
@@ -299,9 +315,16 @@ impl CollectionSchema {
             let filterable = (flag_byte & 1) != 0;
             let column = (flag_byte & 2) != 0;
             let dictionary = version >= 6 && (flag_byte & 4) != 0;
+            let fsst = version >= 7 && (flag_byte & 8) != 0;
             if dictionary && attr_type != AttributeType::String {
                 return Err(TreeError::CorruptedData(format!(
                     "dictionary flag set on non-String attribute type {:?}",
+                    attr_type
+                )));
+            }
+            if fsst && attr_type != AttributeType::String {
+                return Err(TreeError::CorruptedData(format!(
+                    "fsst flag set on non-String attribute type {:?}",
                     attr_type
                 )));
             }
@@ -347,6 +370,7 @@ impl CollectionSchema {
                 full_text_search,
                 column,
                 dictionary,
+                fsst,
             });
         }
         if off != bytes.len() {
@@ -374,14 +398,16 @@ mod tests {
         let cfg = CollectionConfig::without_vectors().with_attribute_config(
             AttributeConfig::new("cat", AttributeType::String)
                 .filterable(true)
-                .with_dictionary(true),
+                .with_dictionary(true)
+                .with_fsst(true),
         );
         let schema = CollectionSchema::from_config(&cfg).unwrap();
         let bytes = schema.encode();
-        assert_eq!(bytes[0], 6);
+        assert_eq!(bytes[0], 7);
         let decoded = CollectionSchema::decode(&bytes).unwrap();
         assert_eq!(decoded, schema);
         assert!(decoded.get_by_name("cat").unwrap().dictionary);
+        assert!(decoded.get_by_name("cat").unwrap().fsst);
         assert!(decoded.get_by_name("cat").unwrap().is_columnar());
 
         // Hand-build a version-5 schema payload (no dictionary bit).
@@ -400,6 +426,24 @@ mod tests {
         let entry = decoded_v5.get_by_name("cat").unwrap();
         assert!(entry.filterable && entry.column);
         assert!(!entry.dictionary);
+        assert!(!entry.fsst);
+
+        // Hand-build a version-6 schema payload (dictionary bit, no fsst bit).
+        let mut v6 = Vec::new();
+        v6.push(6u8);
+        v6.push(0u8);
+        v6.extend_from_slice(&1u16.to_le_bytes());
+        v6.extend_from_slice(&1u32.to_le_bytes());
+        v6.extend_from_slice(&0u16.to_le_bytes());
+        v6.push(AttributeType::String.as_u8());
+        v6.push(0b101);
+        v6.push(0);
+        v6.extend_from_slice(&3u32.to_le_bytes());
+        v6.extend_from_slice(b"cat");
+        let decoded_v6 = CollectionSchema::decode(&v6).unwrap();
+        let entry6 = decoded_v6.get_by_name("cat").unwrap();
+        assert!(entry6.dictionary);
+        assert!(!entry6.fsst);
     }
 
     #[test]
@@ -419,5 +463,21 @@ mod tests {
             schema.reconcile(&without_dict),
             Err(TreeError::ConfigMismatch { field: "attribute_dictionary", .. })
         ));
+
+        let bad_fsst = CollectionConfig::without_vectors().with_attribute_config(
+            AttributeConfig::new("n", AttributeType::Int).with_fsst(true),
+        );
+        assert!(matches!(bad_fsst.validate(), Err(TreeError::InvalidSchema(_))));
+        let with_fsst = CollectionConfig::without_vectors().with_attribute_config(
+            AttributeConfig::new("cat", AttributeType::String).with_fsst(true),
+        );
+        let mut schema2 = CollectionSchema::from_config(&with_fsst).unwrap();
+        let without_fsst = CollectionConfig::without_vectors()
+            .with_attribute_config(AttributeConfig::new("cat", AttributeType::String));
+        assert!(matches!(
+            schema2.reconcile(&without_fsst),
+            Err(TreeError::ConfigMismatch { field: "attribute_fsst", .. })
+        ));
+        let _ = &mut schema2;
     }
 }

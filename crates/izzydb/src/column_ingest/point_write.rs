@@ -73,6 +73,23 @@ fn read_old_value(
                         TreeError::CorruptedData(format!("column dictionary utf8: {e}"))
                     })?;
                     Ok(AttributeValue::String(text))
+                } else if view.is_fsst() {
+                    let chunk = row.block_idx() >> 8;
+                    let table = tx
+                        .column_fsst_table(row.seg(), entry.id, chunk)?
+                        .ok_or_else(|| {
+                            TreeError::CorruptedData(format!(
+                                "missing chunk FSST table for FSST-encoded block at seg {} attr {} chunk {chunk}",
+                                row.seg(),
+                                entry.id
+                            ))
+                        })?;
+                    let comp = view.fsst_bytes_at(row.slot()).ok_or_else(|| {
+                        TreeError::CorruptedData(
+                            "FSST-encoded ColumnBlock present slot missing bytes".into(),
+                        )
+                    })?;
+                    Ok(AttributeValue::String(table.decompress_string(comp)?))
                 } else {
                     view.decode_attr_value(row.slot())
                 }
@@ -87,6 +104,63 @@ fn read_old_value(
             Ok(view.decode_field(entry.id)?.unwrap_or(AttributeValue::Null))
         }
         None => Ok(AttributeValue::Null),
+    }
+}
+
+/// Stage one FSST-enabled `String` column cell update against the chunk's immutable
+/// symbol table. Unseen strings compress through escape codes, so the table is never
+/// modified and no cache invalidation is needed. Falls back to a raw patch when the
+/// effective block is not FSST-coded and the chunk has no FSST table (raw fallback).
+fn stage_fsst_column_change(
+    tx: &mut TxContext<'_>,
+    entry: &SchemaEntry,
+    row: RowId,
+    new_val: &AttributeValue,
+    _ctx: &mut CellChangeCtx,
+) -> Result<()> {
+    let seg = row.seg();
+    let attr_id = entry.id;
+    let block = row.block_idx();
+    let slot = row.slot();
+    let chunk = block >> 8;
+    let effective_bytes = tx.get_column_block_bytes(seg, attr_id, block)?;
+    let effective_view = match &effective_bytes {
+        Some(bytes) => Some(izzydb_storage::ColumnBlockView::parse(bytes)?),
+        None => None,
+    };
+    let fsst_path = match &effective_view {
+        Some(view) => view.is_fsst(),
+        None => tx.column_fsst_exists(seg, attr_id, chunk)?,
+    };
+    if !fsst_path {
+        tx.stage_column_patch(seg, attr_id, block, entry.attr_type, slot, new_val.clone());
+        return Ok(());
+    }
+    let table = tx.column_fsst_table(seg, attr_id, chunk)?.ok_or_else(|| {
+        TreeError::CorruptedData(format!(
+            "missing chunk FSST table for seg {seg} attr {attr_id} chunk {chunk}"
+        ))
+    })?;
+    match new_val {
+        AttributeValue::Null => {
+            tx.stage_column_fsst_patch(seg, attr_id, block, entry.attr_type, slot, None);
+            Ok(())
+        }
+        AttributeValue::String(s) => {
+            tx.stage_column_fsst_patch(
+                seg,
+                attr_id,
+                block,
+                entry.attr_type,
+                slot,
+                Some(table.compress(s.as_bytes())),
+            );
+            Ok(())
+        }
+        _ => Err(TreeError::InvalidAttribute {
+            name: entry.name.clone(),
+            reason: "FSST-encoded String column received a non-string value".into(),
+        }),
     }
 }
 
@@ -109,6 +183,18 @@ fn stage_dictionary_column_change(
         Some(bytes) => Some(izzydb_storage::ColumnBlockView::parse(bytes)?),
         None => None,
     };
+    // An FSST block in a dictionary+FSST chunk is updated through its immutable
+    // FSST table, never through the dictionary or raw encodings. Writing to an
+    // all-null block (`effective_view` is `None`) of a chunk that fell back to
+    // FSST likewise stages an FSST patch, keeping the chunk uniformly FSST-coded
+    // instead of creating a mixed raw block.
+    if effective_view.as_ref().is_some_and(|v| v.is_fsst())
+        || (effective_view.is_none()
+            && entry.fsst
+            && tx.column_fsst_exists(seg, attr_id, chunk)?)
+    {
+        return stage_fsst_column_change(tx, entry, row, new_val, ctx);
+    }
     let dict_path = match &effective_view {
         Some(view) => view.is_dict(),
         None => {
@@ -208,7 +294,23 @@ fn materialize_dict_block_raw(
         if let Some(view) = &effective_view
             && view.is_present(s)
         {
-            let bytes: &[u8] = if view.is_dict() {
+            let owned: Vec<u8>;
+            let bytes: &[u8] = if view.is_fsst() {
+                let table = tx
+                    .column_fsst_table(seg, attr_id, chunk)?
+                    .ok_or_else(|| {
+                        TreeError::CorruptedData(format!(
+                            "missing chunk FSST table for FSST-encoded block at seg {seg} attr {attr_id} block {block}"
+                        ))
+                    })?;
+                let comp = view.fsst_bytes_at(s).ok_or_else(|| {
+                    TreeError::CorruptedData(
+                        "FSST-encoded ColumnBlock present slot missing bytes".into(),
+                    )
+                })?;
+                owned = table.decompress_to_vec(comp)?;
+                &owned
+            } else if view.is_dict() {
                 let dict = dict.as_ref().ok_or_else(|| {
                     TreeError::CorruptedData(format!(
                         "missing chunk dictionary for dictionary-encoded block at seg {seg} attr {attr_id} block {block}"
@@ -300,6 +402,8 @@ pub(crate) fn apply_cell_changes_in_tx(
         if from_columns && entry.is_columnar() {
             if entry.dictionary {
                 stage_dictionary_column_change(tx, entry, row, new_val, ctx)?;
+            } else if entry.fsst {
+                stage_fsst_column_change(tx, entry, row, new_val, ctx)?;
             } else {
                 tx.stage_column_patch(
                     row.seg(),

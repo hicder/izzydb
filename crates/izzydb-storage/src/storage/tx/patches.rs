@@ -9,7 +9,9 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{AttributeType, AttributeValue};
 
 use crate::codec::{column_key, encode_row_patch, SegPostingPatch};
-use crate::column::{ColumnBlockPatch, ColumnDict, MAX_DICT_BYTES, MAX_DICT_ENTRIES};
+use crate::column::{
+    ColumnBlockPatch, ColumnDict, ColumnFsstTable, MAX_DICT_BYTES, MAX_DICT_ENTRIES,
+};
 
 use super::*;
 
@@ -39,13 +41,44 @@ impl<'a> TxContext<'a> {
             .or_insert_with(|| StagedColumnPatch {
                 attr_type,
                 dict_codes: false,
+                fsst_codes: false,
                 slots: BTreeMap::new(),
+                fsst_slots: BTreeMap::new(),
             });
         debug_assert!(
-            !entry.dict_codes,
-            "raw column patch staged on a dictionary-code patch block"
+            !entry.dict_codes && !entry.fsst_codes,
+            "raw column patch staged on a coded patch block"
         );
         entry.slots.insert(slot, val);
+    }
+
+    /// Stage one FSST `ColumnBlockPatch` slot update for `(seg, attr_id, block)`.
+    /// `compressed = None` clears the slot to `Null`.
+    pub fn stage_column_fsst_patch(
+        &mut self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        block: u32,
+        attr_type: AttributeType,
+        slot: u8,
+        compressed: Option<Vec<u8>>,
+    ) {
+        let key = column_key(seg, attr_id, block);
+        let entry = self
+            .dirty_column_patches
+            .entry(key)
+            .or_insert_with(|| StagedColumnPatch {
+                attr_type,
+                dict_codes: false,
+                fsst_codes: true,
+                slots: BTreeMap::new(),
+                fsst_slots: BTreeMap::new(),
+            });
+        debug_assert!(
+            entry.fsst_codes,
+            "FSST column patch staged on a non-FSST patch block"
+        );
+        entry.fsst_slots.insert(slot, compressed);
     }
 
     /// Stage one dictionary-code `ColumnBlockPatch` slot update for `(seg, attr_id, block)`.
@@ -66,7 +99,9 @@ impl<'a> TxContext<'a> {
             .or_insert_with(|| StagedColumnPatch {
                 attr_type,
                 dict_codes: true,
+                fsst_codes: false,
                 slots: BTreeMap::new(),
+                fsst_slots: BTreeMap::new(),
             });
         debug_assert!(
             entry.dict_codes,
@@ -101,6 +136,55 @@ impl<'a> TxContext<'a> {
         let dict = ColumnDict::parse(bytes)?;
         self.put_column_dict(seg, attr_id, chunk, dict);
         Ok(())
+    }
+
+    /// Stage a fully built chunk FSST symbol table for `(seg, attr_id, chunk)`.
+    pub fn put_column_fsst(&mut self, seg: SegmentId, attr_id: AttrId, chunk: u32, bytes: Vec<u8>) {
+        self.dirty_column_fssts
+            .insert((seg, attr_id, chunk), Some(bytes));
+    }
+
+    /// Parse and stage an encoded chunk FSST symbol-table blob.
+    pub fn put_column_fsst_encoded(
+        &mut self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        ColumnFsstTable::parse(bytes)?;
+        self.put_column_fsst(seg, attr_id, chunk, bytes.to_vec());
+        Ok(())
+    }
+
+    /// Stage deletion of a chunk FSST symbol table (chunk fell back to raw).
+    pub fn delete_column_fsst(&mut self, seg: SegmentId, attr_id: AttrId, chunk: u32) {
+        self.dirty_column_fssts.insert((seg, attr_id, chunk), None);
+    }
+
+    /// Resolve the effective chunk FSST table inside this transaction, overlaying staged
+    /// dirty tables (and staged deletions) on committed storage.
+    pub fn column_fsst_table(
+        &self,
+        seg: SegmentId,
+        attr_id: AttrId,
+        chunk: u32,
+    ) -> Result<Option<Arc<ColumnFsstTable>>> {
+        if let Some(staged) = self.dirty_column_fssts.get(&(seg, attr_id, chunk)) {
+            return match staged {
+                Some(bytes) => Ok(Some(Arc::new(ColumnFsstTable::parse(bytes)?))),
+                None => Ok(None),
+            };
+        }
+        self.storage.get_column_fsst(seg, attr_id, chunk)
+    }
+
+    /// Whether an effective chunk FSST symbol table exists (dirty or committed).
+    pub fn column_fsst_exists(&self, seg: SegmentId, attr_id: AttrId, chunk: u32) -> Result<bool> {
+        if let Some(staged) = self.dirty_column_fssts.get(&(seg, attr_id, chunk)) {
+            return Ok(staged.is_some());
+        }
+        Ok(self.storage.get_column_fsst(seg, attr_id, chunk)?.is_some())
     }
 
     /// Resolve an owned snapshot of the effective chunk dictionary inside this transaction,
@@ -230,10 +314,17 @@ impl<'a> TxContext<'a> {
         let Some(entry) = self.dirty_column_patches.get(&column_key(seg, attr_id, block)) else {
             return Ok(None);
         };
-        if entry.slots.is_empty() {
+        if entry.slots.is_empty() && entry.fsst_slots.is_empty() {
             return Ok(None);
         }
-        if entry.dict_codes {
+        if entry.fsst_codes {
+            let updates: Vec<(u8, Option<Vec<u8>>)> = entry
+                .fsst_slots
+                .iter()
+                .map(|(&slot, v)| (slot, v.clone()))
+                .collect();
+            Ok(Some(ColumnBlockPatch::fsst_patch(&updates).encode()?))
+        } else if entry.dict_codes {
             let mut updates: Vec<(u8, Option<u32>)> = Vec::with_capacity(entry.slots.len());
             for (&slot, val) in &entry.slots {
                 let code = match val {

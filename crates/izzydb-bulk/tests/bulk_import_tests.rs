@@ -1494,3 +1494,177 @@ fn test_dictionary_encoded_column_bulk_import_and_append() {
         vec![5]
     );
 }
+
+#[test]
+fn test_fsst_encoded_column_bulk_import_and_append() {
+    use std::collections::HashMap;
+    use izzydb::codec::is_column_fsst_key;
+    use izzydb::{AttributeConfig, SegmentConfig};
+
+    let dir = TempDir::new().unwrap();
+    let cfg = CollectionConfig::without_vectors()
+        .with_segment_config(SegmentConfig {
+            seal_rows: 128,
+            defer_column_build: false,
+        })
+        .with_attribute_config(
+            AttributeConfig::new("page_url", AttributeType::String)
+                .filterable(true)
+                .with_fsst(true),
+        )
+        .with_attribute("rank", AttributeType::Int, true);
+
+    let url_for = |id: u64| -> String {
+        format!(
+            "https://example.com/users/{}/documents/report-final-{}.pdf",
+            id % 97,
+            id % 13
+        )
+    };
+
+    let write_file = |path: &Path, rows: &[(u64, String, i64)]| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::UInt64, false),
+            Field::new("page_url", DataType::Utf8, true),
+            Field::new("rank", DataType::Int64, true),
+        ]));
+        let mut id_b = UInt64Builder::new();
+        let mut url_b = StringBuilder::new();
+        let mut rank_b = Int64Builder::new();
+        for (id, url, rank) in rows {
+            id_b.append_value(*id);
+            url_b.append_value(url);
+            rank_b.append_value(*rank);
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(id_b.finish()),
+                Arc::new(url_b.finish()),
+                Arc::new(rank_b.finish()),
+            ],
+        )
+        .unwrap();
+        let mut w = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    };
+
+    // 256 imported + 128 appended rows at seal_rows=128: each full chunk crosses
+    // the FSST raw-bytes threshold and emits a symbol table.
+    let imported: Vec<(u64, String, i64)> = (1..=256u64)
+        .map(|id| (id, url_for(id), (id as i64 * 37) % 100))
+        .collect();
+    let appended: Vec<(u64, String, i64)> = (257..=384u64)
+        .map(|id| (id, url_for(id), (id as i64 * 37) % 100))
+        .collect();
+    let pq1 = dir.path().join("fsst1.parquet");
+    let pq2 = dir.path().join("fsst2.parquet");
+    write_file(&pq1, &imported);
+    write_file(&pq2, &appended);
+
+    let target = dir.path().join("fsst_db");
+    let rep = bulk_import(
+        &target,
+        &[pq1],
+        BulkImportConfig::new_vectorless(cfg.clone(), "id", dir.path().join("w1"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep.docs_imported, 256);
+    let app = bulk_append(
+        &target,
+        &[pq2],
+        BulkImportConfig::new_vectorless(cfg.clone(), "id", dir.path().join("w2"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    assert_eq!(app.docs_appended, 128);
+
+    let mut col = Collection::open(&target, cfg.clone()).unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(col.len(), 384);
+    let mut fsst_keys = 0usize;
+    let mut fsst_blocks = 0usize;
+    col.storage()
+        .visit_cf_raw("cf_columns", |k, v| {
+            if is_column_fsst_key(k) {
+                fsst_keys += 1;
+            } else {
+                let view = izzydb_storage::column::ColumnBlockView::parse(v)?;
+                if view.is_fsst() {
+                    fsst_blocks += 1;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(fsst_keys >= 2, "expected FSST tables for full chunks, got {fsst_keys}");
+    assert!(fsst_blocks > 0, "expected FSST-coded blocks from bulk import");
+
+    let all_rows = [imported.clone(), appended.clone()].concat();
+    let expected_ids = |url: &str| -> Vec<u64> {
+        all_rows
+            .iter()
+            .filter(|(_, u, _)| u == url)
+            .map(|(id, _, _)| *id)
+            .collect()
+    };
+    for id in [1u64, 42, 97, 256, 384] {
+        let url = url_for(id);
+        assert_eq!(
+            col.resolve_filter_doc_ids(&Filter::Eq("page_url".into(), url.clone().into()))
+                .unwrap(),
+            expected_ids(&url),
+            "bulk FSST Eq parity for {url}"
+        );
+    }
+    let facet = col
+        .facet(None, &[FacetSpec::terms("page_url").with_limit(1000)])
+        .unwrap();
+    let got: HashMap<String, u64> = facet
+        .terms("page_url")
+        .unwrap()
+        .buckets
+        .iter()
+        .map(|b| match &b.value {
+            izzydb::ScalarValue::String(s) => (s.clone(), b.count),
+            other => panic!("unexpected bucket {other:?}"),
+        })
+        .collect();
+    let mut want = HashMap::new();
+    for (_, url, _) in &all_rows {
+        *want.entry(url.clone()).or_insert(0u64) += 1;
+    }
+    assert_eq!(got, want);
+
+    // Point update with an unseen string and reopen preserve FSST-encoded segments.
+    col.set_columns(5, {
+        let mut a = Attributes::new();
+        a.insert("page_url".into(), "https://fresh-bulk.example.org/ω/unseen".into());
+        a
+    })
+    .unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Eq(
+            "page_url".into(),
+            "https://fresh-bulk.example.org/ω/unseen".into()
+        ))
+        .unwrap(),
+        vec![5]
+    );
+    drop(col);
+    let col = Collection::open(&target, cfg).unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Eq(
+            "page_url".into(),
+            "https://fresh-bulk.example.org/ω/unseen".into()
+        ))
+        .unwrap(),
+        vec![5]
+    );
+}

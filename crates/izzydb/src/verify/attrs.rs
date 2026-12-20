@@ -10,12 +10,14 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_core::rowset::Liveness;
 use izzydb_core::schema::{AttributeType, CollectionSchema};
 use izzydb_storage::codec::{
-    ATTR_COUNT_TAG, COLUMN_DICT_CHUNK_BLOCKS,
+    ATTR_COUNT_TAG, COLUMN_DICT_CHUNK_BLOCKS, COLUMN_FSST_CHUNK_BLOCKS,
     SEG_FLAG_HAS_COLUMNS, SegPosting, TAG_BOOL,
-    TAG_PRESENT, ZoneEntry, decode_column_dict_key, decode_row_entries,
-    extract_index_keys_from_entries, is_column_dict_key, make_posting_key, split_posting_key, RowView,
+    TAG_PRESENT, ZoneEntry, decode_column_dict_key, decode_column_fsst_key,
+    decode_row_entries,
+    extract_index_keys_from_entries, is_column_dict_key, is_column_fsst_key,
+    make_posting_key, split_posting_key, RowView,
 };
-use izzydb_storage::column::{ColumnBlockView, ColumnDict};
+use izzydb_storage::column::{ColumnBlockView, ColumnDict, ColumnFsstTable};
 use izzydb_storage::leaf_attrs::{
     LeafAttrSpec, LeafAttrValue, LeafAttrView, NodeSummary,
 };
@@ -128,8 +130,16 @@ pub(super) fn verify_inline_attributes_and_columns(
             .filter(|e| e.dictionary)
             .map(|e| e.id)
             .collect();
+        let fsst_attr_ids: std::collections::HashSet<AttrId> = schema
+            .entries()
+            .iter()
+            .filter(|e| e.fsst)
+            .map(|e| e.id)
+            .collect();
         let mut col_blocks: HashMap<(SegmentId, AttrId, u32), Vec<u8>> = HashMap::new();
         let mut col_dicts: HashMap<(SegmentId, AttrId, u32), Arc<ColumnDict>> = HashMap::new();
+        let mut col_fssts: HashMap<(SegmentId, AttrId, u32), Arc<ColumnFsstTable>> =
+            HashMap::new();
         storage.visit_cf_raw(CF_COLUMNS, |k, v| {
             if k.len() != 10 {
                 return Err(TreeError::InvariantViolation(
@@ -146,7 +156,29 @@ pub(super) fn verify_inline_attributes_and_columns(
                 )));
             };
             if entry.is_visible() {
-                if is_column_dict_key(k) {
+                if is_column_fsst_key(k) {
+                    let (_, aid, chunk) = decode_column_fsst_key(k)?;
+                    if !fsst_attr_ids.contains(&aid) {
+                        return Err(TreeError::InvariantViolation(format!(
+                            "cf_columns FSST key for non-FSST attribute {aid} in segment {seg}"
+                        )));
+                    }
+                    let chunk_rows = COLUMN_FSST_CHUNK_BLOCKS * ROW_BLOCK_SIZE as u32;
+                    let row_count = entry.meta.row_count;
+                    if row_count == 0
+                        || chunk >= row_count.div_ceil(chunk_rows)
+                    {
+                        return Err(TreeError::InvariantViolation(format!(
+                            "cf_columns FSST chunk {chunk} out of range for seg {seg} with {row_count} rows"
+                        )));
+                    }
+                    let table = ColumnFsstTable::parse(v).map_err(|e| {
+                        TreeError::InvariantViolation(format!(
+                            "invalid cf_columns FSST table at seg {seg} attr {aid} chunk {chunk}: {e}"
+                        ))
+                    })?;
+                    col_fssts.insert((seg, aid, chunk), Arc::new(table));
+                } else if is_column_dict_key(k) {
                     let (_, aid, chunk) = decode_column_dict_key(k)?;
                     if !dict_attr_ids.contains(&aid) {
                         return Err(TreeError::InvariantViolation(format!(
@@ -187,6 +219,19 @@ pub(super) fn verify_inline_attributes_and_columns(
                 continue;
             }
             let bv = ColumnBlockView::parse(bytes)?;
+            if bv.is_fsst() {
+                if !fsst_attr_ids.contains(&aid) {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "FSST-encoded cf_columns block for non-FSST attribute {aid} at seg {seg} block {blk}"
+                    )));
+                }
+                if !col_fssts.contains_key(&(seg, aid, blk >> 8)) {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "FSST-encoded cf_columns block at seg {seg} attr {aid} block {blk} missing chunk FSST table"
+                    )));
+                }
+                continue;
+            }
             if !bv.is_dict() {
                 continue;
             }
@@ -242,6 +287,17 @@ pub(super) fn verify_inline_attributes_and_columns(
                             ))
                         })?;
                         Some(bv.decode_attr_value_with_dict(slot, Some(dict.as_ref()))?)
+                    } else if bv.is_fsst() {
+                        let table = col_fssts.get(&(row.seg(), aid, blk >> 8)).ok_or_else(|| {
+                            TreeError::InvariantViolation(format!(
+                                "FSST-encoded cf_columns block at {row:?} attr_id={aid} missing chunk FSST table"
+                            ))
+                        })?;
+                        Some(bv.decode_attr_value_with_dict_fsst(
+                            slot,
+                            None,
+                            Some(table.as_ref()),
+                        )?)
                     } else {
                         Some(bv.decode_attr_value(slot)?)
                     }
