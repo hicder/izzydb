@@ -83,7 +83,7 @@ Per-CF options live in [`crates/izzydb-storage/src/storage/cf_options.rs`](../..
 | `0x06 \|\| attr_id` BE \|\| `tag` \|\| `encoded_val` | `doc_count: u64` LE (8 B) | Exact **live-doc** count per value (including `TAG_PRESENT = 0x00`; deleted at `0`) |
 | `0x10 \|\| seg` BE (5 B) | `RoaringBitmap<LocalId>` | Deleted `LocalId` tombstones in segment `seg` (absent = no deletions) |
 | `0x11 \|\| seg` BE (5 B) | `SegmentMeta` (§4.7) | One per non-dropped segment (`Open`, `Sealed`, `Building`, `Forwarding`, `Retired`) |
-| `0x12 \|\| seg` BE \|\| `attr_id` BE \|\| `tag` (8 B) | `ZoneEntry { min_len, max_len, min, max }` | Per-segment min/max of ordered scalars (widen-only on insert) |
+| `0x12 \|\| seg` BE \|\| `attr_id` BE \|\| `tag` (8 B) | `ZoneEntry`: `[min_len: u16 LE][max_len: u16 LE][min][max]` | Per-segment min/max of ordered scalars (widen-only on insert) |
 
 ---
 
@@ -136,7 +136,7 @@ Opt-in dictionary encoding for `String` attributes uses chunk-scoped dictionarie
 
 - **Dictionary key (10 B):** `seg (u32 BE) || attr_id (u16 BE) || (0x8000_0000 | chunk: u32 BE)`, where `chunk = block >> 8` (`COLUMN_DICT_CHUNK_BLOCKS = 256`). Bit 31 of the block field marks dictionary keys: they share the segment prefix for range deletes and `LeadingSeg` orphan compaction filters, and sort strictly after all data blocks (`0..4095`) for the same `(seg, attr_id)`.
 - **`ColumnDict` binary format (version 1):** `[version: u8 = 1][flags: u8][reserved: u16 = 0][entry_count: u32 LE][offsets: (N + 1) × u32 LE][data: bytes]`. `flags & 0x01` = entries are in strict ascending byte order; offsets are monotonic with `offsets[0] == 0` and `offsets[N] == data.len()`. Sorted dictionaries support binary-search equality and contiguous `Lt`/`Lte`/`Gt`/`Gte` code ranges; unsorted dictionaries build an equality hash index lazily on first lookup, and UTF-8 validity is checked once when the dictionary is parsed or appended.
-- **Builder fallback:** `DictChunkColumnBuilder` emits sorted dictionaries with minimal per-block code width and automatically falls back to raw inline `ColumnBlock`s when a chunk has `> 16` distinct entries and `distinct × 2 > present_rows` (average reuse `< 2×`), when entries exceed `MAX_DICT_ENTRIES` (`65,536`) or `MAX_DICT_BYTES` (`2 MiB`), or when a chunk has no present values. In-place appends beyond the limits materialize only the affected block as raw while sibling blocks keep using the dictionary.
+- **Builder fallback:** `DictChunkColumnBuilder` emits sorted dictionaries with minimal per-block code width and automatically falls back to raw inline `ColumnBlock`s when a chunk has `> 16` distinct entries and `distinct × 2 > present_rows` (average reuse `< 2×`), when entries exceed `MAX_DICT_ENTRIES` (`65,536`) or `MAX_DICT_BYTES` (`2 MiB`), or when a chunk has no present values. Raw fallback writes no dictionary key. In-place appends beyond the limits materialize only the affected block as raw while sibling blocks keep using the dictionary.
 - **Cache:** `Storage` keeps a bounded read-mostly FIFO `ColumnDictCache` (32 MiB default) mapping `(seg, attr_id, chunk)` to `Option<Arc<ColumnDict>>` (negative lookups cached too), invalidated on dictionary writes and segment retirement. Cache hits take a shared lock only.
 
 ### 4.5 `TermRecord` v4 (`cf_fts_terms`) & `FtsChunk` v4 (`cf_fts_skips`)

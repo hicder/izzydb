@@ -173,7 +173,7 @@ pub struct Storage {
     pub(super) routing_ref: RwLock<Option<Arc<Vec<f32>>>>,
     /// Bounded resident cache of sealed-segment `cf_rabitq_codes` blobs.
     pub(super) rabitq_code_cache: RwLock<rabitq_cache::RabitqCodeCache>,
-    /// Bounded resident LRU cache of decoded `cf_columns` chunk dictionaries.
+    /// Bounded resident FIFO cache of decoded `cf_columns` chunk dictionaries.
     pub(super) column_dict_cache: RwLock<column_dict_cache::ColumnDictCache>,
 }
 

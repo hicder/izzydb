@@ -100,9 +100,11 @@ Rank `Filter` leaves keep a row set up to `1 << 20` rows and are otherwise evalu
 |---|---|---|
 | `GlobalCounts` | no filter, one `filterable` key, aggregates are `Count` or `CountPresent`/`Min`/`Max` of the key | Live value counts (`default[0x06]`) through the facet engine; no rows read |
 | `PostingIntersect` | same aggregates, filter matching `> group_forward_max` (`2_048`) rows | Each value's postings intersected with the materialized `RowSet`, again via the facet engine |
-| `HashAggregate` | everything else | `RowSet` streamed in `1_024`-row batches through `ColumnReader`; one hash entry per group |
+| `HashAggregate` | everything else | `RowSet` streamed in `(segment, chunk)`-aligned batches (up to 65,536 rows) through `ColumnReader`; one hash entry per group |
 
 A filter that turns out to match every live row runs the unfiltered plan; an empty one returns nothing.
+
+`HashAggregate` reuses one cached `ColumnDict` and parsed block views per `(segment, chunk)`. For dictionary-encoded `String` attributes, a single string key groups directly into dense or sparse code maps and string `MIN`/`MAX` accumulators stay as codes until chunk end, then merge into the global group table via `GroupAcc::merge`.
 
 **Grouped search** wraps the inner plan of the underlying query in `PlanNode::GroupBy { inner, group, aggregates }`. Every strategy feeds hits in rank order to a `GroupCollector` through a `GroupFeeder` that reads group keys in 256-row chunks, so once the first `max_groups` groups hold `group_size` hits no later hit can change the answer and the source stops:
 
