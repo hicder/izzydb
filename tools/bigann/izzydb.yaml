@@ -1,0 +1,17 @@
+any:
+  izzydb:
+    docker-tag: izzydb
+    module: benchmark.algorithms.izzydb_ann
+    constructor: IzzydbANN
+    base-args: ["@metric"]
+    run-groups:
+      base:
+        args: |
+          [{}]
+        query-args: |
+          [{"beam_width": 4, "rerank": 50},
+           {"beam_width": 8, "rerank": 100},
+           {"beam_width": 16, "rerank": 200},
+           {"beam_width": 32, "rerank": 200},
+           {"beam_width": 8, "rerank": 10},
+           {"beam_width": 16, "rerank": 400}]

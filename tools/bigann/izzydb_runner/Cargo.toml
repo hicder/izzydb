@@ -1,0 +1,13 @@
+[package]
+name = "izzydb_runner"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+arrow-array = "55.2"
+arrow-schema = "55.2"
+izzydb = { path = "../../../crates/izzydb" }
+izzydb-bulk = { path = "../../../crates/izzydb-bulk" }
+parquet = { version = "55.2", default-features = false, features = ["arrow", "zstd"] }
