@@ -55,7 +55,7 @@ Access paths are chosen per **segment class** (`open` or `sealed`, with or witho
 | Decision | Paths | Rule |
 |---|---|---|
 | Range | `Bsi`, `Postings`, `ZonePruned` | `Bsi` for sealed classes of numeric attributes when the range covers at least 1,024 distinct values. Segment metadata does not record BSI presence, so a segment without planes falls back to postings at run time. |
-| Residual | `ColumnBlocks`, `RowView`, `PostingMembership` | Scalar-only filters read `cf_columns` on columnized segments (dictionary-enabled `String` attributes resolve predicates to dictionary codes/ranges per chunk); everything else reads rows (`RowView`, with merge operands folded transparently by RocksDB). Vector post-filtering prefers posting membership for a single equality or its negation. |
+| Residual | `ColumnBlocks`, `RowView`, `PostingMembership` | Scalar-only filters read `cf_columns` on columnized segments (dictionary-enabled `String` attributes resolve predicates to dictionary codes/ranges per chunk; FSST-enabled strings compare compressed equality literals and compressed-vs-literal ranges); everything else reads rows (`RowView`, with merge operands folded transparently by RocksDB). Vector post-filtering prefers posting membership for a single equality or its negation. |
 
 Executing a source yields a `RowOutcome`: `All`, `Empty`, `Rows`, or `Lazy { residual, seed, estimate }`.
 
@@ -104,7 +104,7 @@ Rank `Filter` leaves keep a row set up to `1 << 20` rows and are otherwise evalu
 
 A filter that turns out to match every live row runs the unfiltered plan; an empty one returns nothing.
 
-`HashAggregate` reuses one cached `ColumnDict` and parsed block views per `(segment, chunk)`. For dictionary-encoded `String` attributes, a single string key groups directly into dense or sparse code maps and string `MIN`/`MAX` accumulators stay as codes until chunk end, then merge into the global group table via `GroupAcc::merge`.
+`HashAggregate` reuses one cached `ColumnDict`/`ColumnFsstTable` and parsed block views per `(segment, chunk)`. For dictionary-encoded `String` attributes, a single string key groups directly into dense or sparse code maps and string `MIN`/`MAX` accumulators stay as codes until chunk end, then merge into the global group table via `GroupAcc::merge`. For FSST attributes, a single string key over a pure FSST chunk groups on compressed byte slices and decompresses each distinct key once at merge; string `MIN`/`MAX` compare incoming compressed values against the decoded winner in registers and decompress only new winners. Mixed or composite FSST key chunks fall back to the scalar `ColumnReader` path.
 
 **Grouped search** wraps the inner plan of the underlying query in `PlanNode::GroupBy { inner, group, aggregates }`. Every strategy feeds hits in rank order to a `GroupCollector` through a `GroupFeeder` that reads group keys in 256-row chunks, so once the first `max_groups` groups hold `group_size` hits no later hit can change the answer and the source stops:
 

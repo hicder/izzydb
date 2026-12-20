@@ -34,7 +34,7 @@ New to IzzyDB? Read 1 → 3, then jump to whichever search mode you need.
 
 - A **`Collection`** is a directory on disk. You open it with a `CollectionConfig` that optionally declares a vector index (`TreeConfig` or `CollectionConfig::without_vectors()`) and a typed **schema** of attributes.
 - Documents append into **segments** (`RowId = (SegmentId, LocalId)`), keyed by `DocId: u64`. Attributes live in row/columnar segment storage, with in-place updates patched via RocksDB merge operators.
-- Attributes can be **filterable** (indexed per segment for `Filter`, `order_by`, and facets) and/or **full-text** (indexed for BM25 and token predicates); `String` attributes may separately opt into chunk-scoped dictionary encoding in sealed `cf_columns` blocks (see [Collections & Schema](02-collections-and-schema.md)).
+- Attributes can be **filterable** (indexed per segment for `Filter`, `order_by`, and facets) and/or **full-text** (indexed for BM25 and token predicates); `String` attributes may separately opt into chunk-scoped dictionary encoding or FSST compression in sealed `cf_columns` blocks (see [Collections & Schema](02-collections-and-schema.md)).
 - Every single-call write (`upsert`, `patch`, `delete`, `set_columns`, …) commits in **one atomic RocksDB write batch**; the `*_by_filter` mutations apply bounded atomic chunks. There is no "refresh" step: after a write returns, the next query sees it.
 - Writes take `&mut Collection`; searches (and the build phase of `column_ingest`) take `&self`.
 

@@ -26,7 +26,7 @@ SkipChunk:    (SegmentId, chunk = block >> 8)   // 256 blocks = 65,536 rows
 - **`SegmentId`s are strictly monotonic** (`Manifest.next_segment_id`) and **never reused**.
 - **`LocalId`s are dense and append-only** inside a segment (`0..row_count`, max `MAX_SEGMENT_ROWS = 1 << 20`).
 
-Because every `RowId` is immutable until compaction retires its segment, sealed-segment inverted postings (`cf_attr_postings`), FTS chunks (`cf_fts_skips`), and columnar data blocks (`cf_columns`) are **write-once** for sealed rows (in-place column updates land as merge operands folded on read/compaction — see [column-ingest.md](column-ingest.md)). Chunk dictionaries (`cf_columns` high-bit keys) are rewritten atomically in the same transaction when an in-place append adds unseen strings for a dictionary-enabled `String` attribute.
+Because every `RowId` is immutable until compaction retires its segment, sealed-segment inverted postings (`cf_attr_postings`), FTS chunks (`cf_fts_skips`), and columnar data blocks (`cf_columns`) are **write-once** for sealed rows (in-place column updates land as merge operands folded on read/compaction — see [column-ingest.md](column-ingest.md)). Chunk dictionaries (`cf_columns` high-bit keys) are rewritten atomically in the same transaction when an in-place append adds unseen strings for a dictionary-enabled `String` attribute; chunk FSST symbol tables (bit-30 keys) are immutable and in-place updates compress through escape codes instead of rewriting them.
 
 ---
 
@@ -54,7 +54,7 @@ Every non-dropped segment has a `SegmentMeta` record under `default[0x11 || seg 
 | State | Code | Visible to Queries? | Mutable? | Purpose |
 |---|---:|---|---|---|
 | `Open` | `0` | Yes | Append, tombstone, in-place column patches | Active write tail (`<= SegmentConfig.seal_rows`, default `65,536`) |
-| `Sealed` | `1` | Yes | Tombstone + in-place column patches | Immutable rows + per-segment `cf_columns` (merge operands and dictionary updates fold on read/compaction) |
+| `Sealed` | `1` | Yes | Tombstone + in-place column patches | Immutable rows + per-segment `cf_columns` (merge operands and chunk-dictionary updates fold on read/compaction; FSST tables are immutable and patched via compressed slices) |
 | `Building` | `2` | **No** | Compaction output only | Crash-safe compaction target prior to Step B commit |
 | `Forwarding` | `3` | **No** | Tombstone redirects | Holds rank-based `LocalId -> target LocalId` mapping for stale ANN leaf entries |
 | `Retired` | `4` | **No** | Tombstone removed | Recorded in `dropped_segments`; keys reclaimed asynchronously by compaction filter |
@@ -71,7 +71,7 @@ A row `(seg, local)` is live iff:
 
 ## 3. In-Place Updates & Copy-on-Write (`upsert`, `patch`, `delete`)
 
-Every mutation (`upsert`, `patch`, `delete`, and `*_batch`) executes inside one `TxContext` atomic `WriteBatch`. Document attribute updates stay in place — no tombstone, no new row, no ANN stale entry — when the vector is unchanged and no FTS attribute actually changes: `apply_cell_changes_in_tx` stages merge operands on `cf_rows` (and `cf_columns` for sealed segments with columns, alongside atomic chunk-dictionary updates for dictionary-enabled strings), diffs `cf_attr_postings` membership and `0x06` counts, widens `0x12` zones, and records affected BSI chunks / leaves to refresh before commit (see [column-ingest.md](column-ingest.md)). This covers `patch`, `patch_batch`, `update_by_filter`, and existing-document `upsert`/`upsert_batch` with a bitwise-equal vector and no changed FTS attribute (omitted attributes are cleared to `Null` on `upsert`). A changed vector or changed FTS attribute takes the copy-on-write path:
+Every mutation (`upsert`, `patch`, `delete`, and `*_batch`) executes inside one `TxContext` atomic `WriteBatch`. Document attribute updates stay in place — no tombstone, no new row, no ANN stale entry — when the vector is unchanged and no FTS attribute actually changes: `apply_cell_changes_in_tx` stages merge operands on `cf_rows` (and `cf_columns` for sealed segments with columns, alongside atomic chunk-dictionary updates for dictionary-enabled strings and compressed-slice patches against immutable FSST tables), diffs `cf_attr_postings` membership and `0x06` counts, widens `0x12` zones, and records affected BSI chunks / leaves to refresh before commit (see [column-ingest.md](column-ingest.md)). This covers `patch`, `patch_batch`, `update_by_filter`, and existing-document `upsert`/`upsert_batch` with a bitwise-equal vector and no changed FTS attribute (omitted attributes are cleared to `Null` on `upsert`). A changed vector or changed FTS attribute takes the copy-on-write path:
 
 - **Tombstone old row (on `delete` or CoW `upsert`/`patch`):**
   1. Adds `old_row.local()` to `default[0x10 || old_seg]` (incrementing `SegmentMeta.deleted_count` and decrementing `Manifest.live_rows`).
@@ -92,7 +92,7 @@ Over time, tombstones accumulate in sealed segments and sparse deletions leave u
 
 1. **Pre-flight & Recovery:** Any leftover `Building` segment from a crashed prior compaction run is deleted via `drop_segments` before starting.
 2. **Step A (Build target segment — invisible):**
-   - Allocates one target segment (`SegmentState::Building`), copying all live rows (`cf_rows` — iterator folds any merge operands into base values — `cf_vector_chunks`, `cf_rabitq_codes`, `cf_columns` rebuilt per 256-row block or per 65,536-row dictionary chunk for dictionary-enabled `String` attributes, `cf_bsi` when enabled), live `cf_attr_postings` / `0x12` zones, and FTS blocks into dense `0..M` locals.
+   - Allocates one target segment (`SegmentState::Building`), copying all live rows (`cf_rows` — iterator folds any merge operands into base values — `cf_vector_chunks`, `cf_rabitq_codes`, `cf_columns` rebuilt per 256-row block or per 65,536-row chunk for dictionary- and/or FSST-enabled `String` attributes, `cf_bsi` when enabled), live `cf_attr_postings` / `0x12` zones, and FTS blocks into dense `0..M` locals.
    - Commits Step A so `Building` rows exist durably while source segments are still live.
 3. **Step B (Atomic cutover):**
    - Atomically switches `target` from `Building -> Sealed`, updates `cf_id_map` for every moved `DocId`, and marks source segments as `SegmentState::Forwarding { forward_target, forward_base, forwarded_at_epoch }`. Their `0x10` tombstones stay intact because rank-based forwarding still needs them; after the pass, `retire_eligible_forwarding_segments` retires eligible sources (immediately for vectorless collections, otherwise once `vacuum_epoch` advances) and range-deletes their keys.

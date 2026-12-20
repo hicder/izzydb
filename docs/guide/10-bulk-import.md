@@ -28,7 +28,7 @@ One or more Parquet files with:
 | `IntArray` | `List`/`LargeList`/`FixedSizeList` of `Int8/16/32/64` |
 | `UintArray` | `List`/`LargeList`/`FixedSizeList` of `UInt8/16/32/64` |
 
-Null attribute values become missing attributes (`Null`). Dictionary-enabled `String` attributes are encoded with the same chunk-scoped dictionaries and adaptive raw fallback as online seals, and those dictionaries are included in the emitted `cf_columns` SSTs.
+Null attribute values become missing attributes (`Null`). Dictionary- and FSST-enabled `String` attributes are encoded with the same chunk-scoped builders and adaptive raw fallback as online seals, and those chunk dictionaries and FSST symbol tables are included in the emitted `cf_columns` SSTs (FSST tables before dictionaries in key order).
 
 ---
 
