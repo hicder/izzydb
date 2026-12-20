@@ -98,9 +98,12 @@ class IzzydbANN(BaseANN):
             key = key[-120:]
         if not key:
             key = "default"
-        return os.path.join(
-            os.getcwd(), "data", "indices", "izzydb", ds.short_name(), key
-        )
+        root = os.environ.get("IZZYDB_INDEX_DIR")
+        if root:
+            root = os.path.abspath(os.path.expanduser(root))
+        else:
+            root = os.path.join(os.getcwd(), "data", "indices", "izzydb")
+        return os.path.join(root, ds.short_name(), key)
 
     def _dim(self, dataset):
         return DATASETS[dataset]().d
