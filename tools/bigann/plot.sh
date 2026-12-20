@@ -5,7 +5,11 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIGANN_DIR="${BIGANN_DIR:-/home/hieu/data/bigann}"
+BIGANN_DIR="${BIGANN_DIR:-}"
+if [ -z "$BIGANN_DIR" ]; then
+  echo "BIGANN_DIR is not set; point it at your Big ANN Benchmarks checkout" >&2
+  exit 2
+fi
 PYTHON="${BIGANN_PYTHON:-$BIGANN_DIR/.venv/bin/python}"
 
 if [ $# -lt 1 ]; then

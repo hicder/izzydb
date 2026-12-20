@@ -21,31 +21,30 @@ harness against IzzyDB without Docker.
   dataset, and runs `run.py --nodocker`.
 - `plot.sh` — plots recall/QPS and copies the adapter/YAML into the checkout.
 
-The benchmark checkout is expected at `/home/hieu/data/bigann` (override with
-`BIGANN_DIR`). `run.sh` copies `izzydb_ann.py` and `izzydb.yaml` into that
-checkout before each run, so the files in this directory remain canonical.
+The benchmark checkout is provided via `BIGANN_DIR` (required). `run.sh`
+copies `izzydb_ann.py` and `izzydb.yaml` into that checkout before each run, so
+the files in this directory remain canonical.
 
 ## One-time setup
 
 ```bash
-# 1. Benchmark checkout (already present at /home/hieu/data/bigann)
-git clone --depth 1 https://github.com/harsha-simhadri/big-ann-benchmarks.git /home/hieu/data/bigann
+# 1. Clone the benchmark checkout
+git clone --depth 1 https://github.com/harsha-simhadri/big-ann-benchmarks.git /path/to/big-ann-benchmarks
 
 # 2. Python environment for the harness
-cd /home/hieu/data/bigann
+cd /path/to/big-ann-benchmarks
 uv venv --python 3.11 .venv
 uv pip install --python .venv/bin/python \
   numpy scipy scikit-learn h5py pyyaml psutil ansicolors docker pandas matplotlib jinja2
 
-# 3. Build the Rust runner
-cd /home/hieu/code/izzydb
+# 3. Build the Rust runner from the IzzyDB repo root
 tools/bigann/build_runner.sh
 ```
 
 ## Run
 
 ```bash
-cd /home/hieu/code/izzydb
+export BIGANN_DIR=/path/to/big-ann-benchmarks
 
 # Smoke test on a generated dataset (10k vectors, 20 dims)
 tools/bigann/run.sh random-xs --runs 2
@@ -65,14 +64,14 @@ Plot results:
 
 ```bash
 tools/bigann/plot.sh random-xs
-# Writes /home/hieu/data/bigann/izzydb_random-xs.png
+# Writes $BIGANN_DIR/izzydb_random-xs.png
 ```
 
 Or run the harness directly (after `run.sh` has copied the adapter once):
 
 ```bash
-cd /home/hieu/data/bigann
-IZZYDB_RUNNER_BIN=/home/hieu/code/izzydb/target/release/izzydb_runner \
+cd "$BIGANN_DIR"
+IZZYDB_RUNNER_BIN=/path/to/izzydb/target/release/izzydb_runner \
   .venv/bin/python run.py --dataset random-xs --algorithm izzydb \
   --definitions izzydb.yaml --nodocker --force
 ```
