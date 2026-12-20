@@ -7,8 +7,11 @@
 #   tools/bigann/run.sh deep-10M
 #
 # Environment:
-#   BIGANN_DIR     Big ANN Benchmarks checkout (required)
-#   BIGANN_PYTHON  Python with benchmark deps (default: $BIGANN_DIR/.venv/bin/python)
+#   BIGANN_DIR        Big ANN Benchmarks checkout (required)
+#   BIGANN_PYTHON     Python with benchmark deps (default: $BIGANN_DIR/.venv/bin/python)
+#   IZZYDB_INDEX_DIR  Directory for IzzyDB collections and build temp files
+#                     (default: $BIGANN_DIR/data/indices/izzydb)
+#   IZZYDB_RUNNER_BIN Prebuilt izzydb_runner binary (default: target/release/izzydb_runner)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

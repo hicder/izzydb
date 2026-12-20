@@ -25,6 +25,11 @@ The benchmark checkout is provided via `BIGANN_DIR` (required). `run.sh`
 copies `izzydb_ann.py` and `izzydb.yaml` into that checkout before each run, so
 the files in this directory remain canonical.
 
+By default built collections live under `$BIGANN_DIR/data/indices/izzydb/`.
+Set `IZZYDB_INDEX_DIR` to store them elsewhere, for example on a larger disk
+for 1B datasets. The Parquet input and bulk-import staging files are written
+next to the collection, so they also use that disk.
+
 ## One-time setup
 
 ```bash
@@ -46,6 +51,9 @@ tools/bigann/build_runner.sh
 ```bash
 export BIGANN_DIR=/path/to/big-ann-benchmarks
 
+# Optional: store collections and build temp files on another disk
+export IZZYDB_INDEX_DIR=/path/to/izzydb-indices
+
 # Smoke test on a generated dataset (10k vectors, 20 dims)
 tools/bigann/run.sh random-xs --runs 2
 
@@ -57,8 +65,8 @@ tools/bigann/run.sh deep-10M
 ```
 
 Pass extra `run.py` flags through, for example `--force`, `--rebuild`, or
-`--runs 1`. Existing built collections are reused from
-`$BIGANN_DIR/data/indices/izzydb/`.
+`--runs 1`. Existing built collections are reused from `IZZYDB_INDEX_DIR` when
+set, otherwise from `$BIGANN_DIR/data/indices/izzydb/`.
 
 Plot results:
 
@@ -72,6 +80,7 @@ Or run the harness directly (after `run.sh` has copied the adapter once):
 ```bash
 cd "$BIGANN_DIR"
 IZZYDB_RUNNER_BIN=/path/to/izzydb/target/release/izzydb_runner \
+IZZYDB_INDEX_DIR=/path/to/izzydb-indices \
   .venv/bin/python run.py --dataset random-xs --algorithm izzydb \
   --definitions izzydb.yaml --nodocker --force
 ```
