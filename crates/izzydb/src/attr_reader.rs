@@ -8,7 +8,7 @@ use izzydb_core::config::{AttrId, RowId, SegmentId};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{CollectionSchema, ScalarValue};
 use izzydb_storage::codec::{RowView, SEG_FLAG_HAS_COLUMNS, SegmentState};
-use izzydb_storage::column::{ColumnBlockView, ColumnDict};
+use izzydb_storage::column::{ColumnBlockView, ColumnDict, ColumnFsstTable};
 use izzydb_storage::{SegmentTableSnapshot, Storage};
 
 use crate::columns::force_row_fallback_enabled;
@@ -177,6 +177,10 @@ impl<'a> ColumnReader<'a> {
             .schema
             .get_by_id(attr)
             .is_some_and(|entry| entry.dictionary);
+        let is_fsst_attr = self
+            .schema
+            .get_by_id(attr)
+            .is_some_and(|entry| entry.fsst);
         let mut specs: Vec<ChunkLoadSpec> = Vec::new();
         let mut coords: Vec<(SegmentId, u32)> = Vec::new();
         let mut fallback_indices = Vec::new();
@@ -226,8 +230,14 @@ impl<'a> ColumnReader<'a> {
             } else {
                 None
             };
+            let fsst = if is_fsst_attr {
+                self.storage.get_column_fsst(seg, attr, chunk)?
+            } else {
+                None
+            };
             chunks.push(LoadedColumnChunk {
                 dict,
+                fsst,
                 row_ranges,
                 slices: chunk_slices,
             });
@@ -258,6 +268,8 @@ type ChunkLoadSpec = (SegmentId, u32, Vec<BlockLoadSpec>);
 pub(crate) struct LoadedColumnChunk<'a> {
     /// Decoded dictionary shared by dictionary-coded blocks, or `None` when absent/not requested.
     dict: Option<Arc<ColumnDict>>,
+    /// Decoded FSST symbol table shared by FSST-coded blocks, or `None` when absent.
+    fsst: Option<Arc<ColumnFsstTable>>,
     /// Range of input row indices for each block, in ascending block order.
     row_ranges: Vec<Range<usize>>,
     /// Pinned encoded block bytes, parallel to `row_ranges`.
@@ -276,6 +288,13 @@ impl LoadedColumnChunk<'_> {
     pub(crate) fn dict_arc(&self) -> Option<&Arc<ColumnDict>> {
         self.dict.as_ref()
     }
+
+    /// Chunk FSST symbol table (possibly cached negative for raw-fallback chunks).
+    #[inline]
+    pub(crate) fn fsst(&self) -> Option<&ColumnFsstTable> {
+        self.fsst.as_deref()
+    }
+
 
     /// Number of data blocks in this chunk.
     #[inline]
@@ -324,16 +343,37 @@ impl AttrReader for ColumnReader<'_> {
             return self.row_fallback.read_scalars(attr, rows, out);
         }
         out.resize(rows.len(), None);
+        let mut scratch: Vec<u8> = Vec::new();
         for chunk in &chunks {
             let views = chunk.views()?;
             let dict = chunk.dict();
+            let fsst = chunk.fsst();
             for (bi, opt_view) in views.iter().enumerate() {
                 let Some(view) = *opt_view else {
                     continue;
                 };
                 for ri in chunk.row_range(bi) {
                     let slot = rows[ri].slot();
-                    let v = view.get_scalar_with_dict(slot, dict)?;
+                    let v = if view.is_fsst() {
+                        if !view.is_present(slot) {
+                            ScalarValue::Null
+                        } else {
+                            let table = fsst.ok_or_else(|| {
+                                TreeError::CorruptedData(
+                                    "FSST-encoded ColumnBlock requires a ColumnFsstTable".into(),
+                                )
+                            })?;
+                            let comp = view.fsst_bytes_at(slot).ok_or_else(|| {
+                                TreeError::CorruptedData(
+                                    "FSST-encoded ColumnBlock present slot missing bytes".into(),
+                                )
+                            })?;
+                            let decoded = table.decompress_into(comp, &mut scratch)?;
+                            ScalarValue::String(decoded.to_owned())
+                        }
+                    } else {
+                        view.get_scalar_with_dict(slot, dict)?
+                    };
                     if !matches!(v, ScalarValue::Null) {
                         out[ri] = Some(v);
                     }

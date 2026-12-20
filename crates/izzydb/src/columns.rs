@@ -7,7 +7,7 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{AttributeType, CollectionSchema};
 use izzydb_storage::TxContext;
 use izzydb_storage::codec::{RowView, SEG_FLAG_HAS_COLUMNS, SegmentState};
-use izzydb_storage::column::{ColumnBlockBuilder, DictChunkColumnBuilder};
+use izzydb_storage::column::{ColumnBlockBuilder, StringChunkColumnBuilder};
 
 static FORCE_ROW_FALLBACK: AtomicBool = AtomicBool::new(false);
 
@@ -60,7 +60,11 @@ pub(crate) fn build_segment_columns_in_tx(
         let attr_idx_map = hashbrown_or_vec::AttrSlotMap::new(&col_attrs);
         let is_dict_attr: Vec<bool> = col_attrs
             .iter()
-            .map(|&(id, _)| schema.get_by_id(id).is_some_and(|e| e.dictionary))
+            .map(|&(id, _)| {
+                schema
+                    .get_by_id(id)
+                    .is_some_and(|e| e.dictionary || e.fsst)
+            })
             .collect();
 
         let mut cur_block: Option<u32> = None;
@@ -68,10 +72,11 @@ pub(crate) fn build_segment_columns_in_tx(
             .iter()
             .map(|&(_, ty)| ColumnBlockBuilder::new(ty))
             .collect();
-        let mut dict_builders: Vec<Option<DictChunkColumnBuilder>> =
+        let mut dict_builders: Vec<Option<StringChunkColumnBuilder>> =
             (0..col_attrs.len()).map(|_| None).collect();
         let mut staged_blocks: Vec<(AttrId, u32, Vec<u8>)> = Vec::new();
         let mut staged_dicts: Vec<(AttrId, u32, Vec<u8>)> = Vec::new();
+        let mut staged_fssts: Vec<(AttrId, u32, Vec<u8>)> = Vec::new();
 
         let flush_raw_block = |block: u32,
                                builders: &mut Vec<ColumnBlockBuilder>,
@@ -112,15 +117,23 @@ pub(crate) fn build_segment_columns_in_tx(
                             .is_none_or(|b| b.chunk() != chunk);
                         if need_new {
                             if let Some(mut old) = dict_builders[pos].take() {
-                                let (dict_opt, blocks) = old.finish_chunk()?;
-                                for (blk, block_bytes) in blocks {
+                                let finished = old.finish_chunk()?;
+                                for (blk, block_bytes) in finished.blocks {
                                     staged_blocks.push((attr_id, blk, block_bytes));
                                 }
-                                if let Some((dict_chunk, dict_bytes)) = dict_opt {
+                                if let Some((dict_chunk, dict_bytes)) = finished.dict {
                                     staged_dicts.push((attr_id, dict_chunk, dict_bytes));
                                 }
+                                if let Some((fsst_chunk, fsst_bytes)) = finished.fsst {
+                                    staged_fssts.push((attr_id, fsst_chunk, fsst_bytes));
+                                }
                             }
-                            dict_builders[pos] = Some(DictChunkColumnBuilder::new(chunk));
+                            let entry = schema.get_by_id(attr_id);
+                            dict_builders[pos] = Some(StringChunkColumnBuilder::new(
+                                chunk,
+                                entry.is_some_and(|e| e.dictionary),
+                                entry.is_some_and(|e| e.fsst),
+                            ));
                         }
                         dict_builders[pos]
                             .as_mut()
@@ -140,12 +153,15 @@ pub(crate) fn build_segment_columns_in_tx(
         for (pos, opt) in dict_builders.iter_mut().enumerate() {
             if let Some(mut old) = opt.take() {
                 let attr_id = col_attrs[pos].0;
-                let (dict_opt, blocks) = old.finish_chunk()?;
-                for (blk, block_bytes) in blocks {
+                let finished = old.finish_chunk()?;
+                for (blk, block_bytes) in finished.blocks {
                     staged_blocks.push((attr_id, blk, block_bytes));
                 }
-                if let Some((dict_chunk, dict_bytes)) = dict_opt {
+                if let Some((dict_chunk, dict_bytes)) = finished.dict {
                     staged_dicts.push((attr_id, dict_chunk, dict_bytes));
+                }
+                if let Some((fsst_chunk, fsst_bytes)) = finished.fsst {
+                    staged_fssts.push((attr_id, fsst_chunk, fsst_bytes));
                 }
             }
         }
@@ -156,6 +172,9 @@ pub(crate) fn build_segment_columns_in_tx(
         }
         for (attr_id, chunk, dict_bytes) in staged_dicts {
             tx.put_column_dict_encoded(seg, attr_id, chunk, &dict_bytes)?;
+        }
+        for (attr_id, chunk, fsst_bytes) in staged_fssts {
+            tx.put_column_fsst_encoded(seg, attr_id, chunk, &fsst_bytes)?;
         }
     }
 

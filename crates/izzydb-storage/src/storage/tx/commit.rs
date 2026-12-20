@@ -502,6 +502,12 @@ impl<'a> TxContext<'a> {
         for (&(seg, attr_id, chunk), dict) in &self.dirty_column_dicts {
             batch.put_column_dict(seg, attr_id, chunk, &dict.encode());
         }
+        for (&(seg, attr_id, chunk), opt) in &self.dirty_column_fssts {
+            match opt {
+                Some(bytes) => batch.put_column_fsst(seg, attr_id, chunk, bytes),
+                None => batch.delete_column_fsst(seg, attr_id, chunk),
+            }
+        }
     }
 
     fn stage_merge_patches(&self, batch: &mut StorageBatch<'_>) -> Result<()> {
@@ -515,10 +521,19 @@ impl<'a> TxContext<'a> {
             batch.merge_row(row, &operand);
         }
         for (key, entry) in &self.dirty_column_patches {
-            if entry.slots.is_empty() {
+            if entry.slots.is_empty() && entry.fsst_slots.is_empty() {
                 continue;
             }
-            if entry.dict_codes {
+            if entry.fsst_codes {
+                let updates: Vec<(u8, Option<Vec<u8>>)> = entry
+                    .fsst_slots
+                    .iter()
+                    .map(|(&slot, v)| (slot, v.clone()))
+                    .collect();
+                let operand =
+                    crate::column::ColumnBlockPatch::fsst_patch(&updates).encode()?;
+                batch.merge_column_block(key, &operand);
+            } else if entry.dict_codes {
                 let mut updates: Vec<(u8, Option<u32>)> =
                     Vec::with_capacity(entry.slots.len());
                 for (&slot, val) in &entry.slots {
@@ -599,6 +614,9 @@ impl<'a> TxContext<'a> {
     fn flush_caches_after_commit(&mut self) {
         for &(seg, attr_id, chunk) in self.dirty_column_dicts.keys() {
             self.storage.invalidate_column_dict(seg, attr_id, chunk);
+        }
+        for &(seg, attr_id, chunk) in self.dirty_column_fssts.keys() {
+            self.storage.invalidate_column_fsst(seg, attr_id, chunk);
         }
         if let Some(dropped) = self.dirty_dropped_segments.take() {
             *self
@@ -692,6 +710,7 @@ impl<'a> TxContext<'a> {
                 }
                 for &seg in &retired_segs {
                     self.storage.invalidate_segment_column_dicts(seg);
+                    self.storage.invalidate_segment_column_fssts(seg);
                 }
                 let mut rabitq_cache = self
                     .storage

@@ -17,6 +17,8 @@ pub struct AttributeConfig {
     pub column: bool,
     /// Opt a `String` attribute into chunk-scoped dictionary encoding in `cf_columns`.
     pub dictionary: bool,
+    /// Opt a `String` attribute into chunk-scoped FSST compression in `cf_columns`.
+    pub fsst: bool,
 }
 
 impl AttributeConfig {
@@ -29,6 +31,7 @@ impl AttributeConfig {
             full_text_search: None,
             column: false,
             dictionary: false,
+            fsst: false,
         }
     }
 
@@ -53,6 +56,12 @@ impl AttributeConfig {
     /// Enable opt-in chunk-scoped dictionary encoding for a `String` attribute in `cf_columns`.
     pub fn with_dictionary(mut self, dictionary: bool) -> Self {
         self.dictionary = dictionary;
+        self
+    }
+
+    /// Enable opt-in chunk-scoped FSST compression for a `String` attribute in `cf_columns`.
+    pub fn with_fsst(mut self, fsst: bool) -> Self {
+        self.fsst = fsst;
         self
     }
 }
@@ -164,6 +173,7 @@ impl CollectionConfig {
             full_text_search: None,
             column: false,
             dictionary: false,
+            fsst: false,
         });
         self
     }
@@ -182,6 +192,7 @@ impl CollectionConfig {
             full_text_search: None,
             column,
             dictionary: false,
+            fsst: false,
         });
         self
     }
@@ -206,6 +217,7 @@ impl CollectionConfig {
             full_text_search: Some(fts),
             column: false,
             dictionary: false,
+            fsst: false,
         });
         self
     }
@@ -241,6 +253,12 @@ impl CollectionConfig {
             if attr.dictionary && attr.attr_type != AttributeType::String {
                 return Err(TreeError::InvalidSchema(format!(
                     "attribute '{}' enables dictionary encoding but is not a String attribute",
+                    attr.name
+                )));
+            }
+            if attr.fsst && attr.attr_type != AttributeType::String {
+                return Err(TreeError::InvalidSchema(format!(
+                    "attribute '{}' enables FSST compression but is not a String attribute",
                     attr.name
                 )));
             }

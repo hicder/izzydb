@@ -91,6 +91,12 @@ let config = CollectionConfig::new(TreeConfig::new(128, DistanceMetric::Cosine))
         AttributeConfig::new("status", AttributeType::String)
             .filterable(true)
             .with_dictionary(true),
+    )
+    // Opt a high-cardinality String column into FSST compression in sealed cf_columns blocks
+    .with_attribute_config(
+        AttributeConfig::new("page_url", AttributeType::String)
+            .filterable(true)
+            .with_fsst(true),
     );
 ```
 
@@ -103,12 +109,13 @@ Each attribute has two independent indexing switches plus an opt-in storage enco
 | `filterable = true` | `Filter::Eq/In/Lt/…/Contains/IsNull` predicates **and** facets on this attribute. | An inverted index entry per value plus per-value counters. |
 | full-text config (`FullTextSearchConfig`) | `RankBy::bm25`, and `ContainsAllTokens` / `ContainsAnyToken` / `ContainsTokenSequence` filters. Only valid on `String` / `StringArray`. | A BM25 inverted index (postings, optional positions). |
 | `with_dictionary(true)` | Chunk-scoped dictionary encoding (65,536 rows / 256 blocks per dictionary) for sealed-segment `cf_columns` blocks of a `String` attribute; also opts non-filterable strings into `cf_columns`. | Low-cardinality strings compress strongly and use code-based filter/facet pushdown and dictionary-aware `ORDER BY`/`GROUP BY`; chunks fall back automatically to raw inline blocks when they exceed 65,536 entries or 2 MiB, or have more than 16 distinct entries with average reuse < 2×. Rejected for non-`String` types. |
+| `with_fsst(true)` | Chunk-scoped FSST compression (65,536 rows / 256 blocks per immutable symbol table) for sealed-segment `cf_columns` blocks of a `String` attribute; also opts non-filterable strings into `cf_columns`. | High-cardinality strings with shared substrings (URLs, paths, titles, SKUs, JSON snippets) compress ~2–4× with O(1) per-slot decode; equality filters run on compressed bytes with zero decompression. Chunks fall back automatically to raw inline blocks when they hold < 4 KiB of raw strings or would compress to more than 85% of raw. With both `with_dictionary(true)` and `with_fsst(true)`, the dictionary runs first and FSST catches chunks that fall back to raw. Rejected for non-`String` types. |
 
 An attribute with **neither** indexing switch (`filterable` or full-text) is just stored: you get it back from `Collection::get`, but you cannot filter, facet, or rank by it. That is fine for payload such as a URL or a JSON blob.
 
 > **Index only what you query.** Every filterable/full-text attribute adds write cost and disk space. A `String` description that you only ever BM25-search should be `filterable = false`.
 
-Constraints checked at open: attribute names must be non-empty and unique, and `with_dictionary(true)` is accepted only on `String` attributes.
+Constraints checked at open: attribute names must be non-empty and unique, and `with_dictionary(true)` / `with_fsst(true)` are accepted only on `String` attributes.
 
 ## Opening, re-opening, and schema evolution
 
@@ -118,12 +125,12 @@ let mut col = Collection::open("./my_collection", config)?;
 
 - **Path does not exist:** it is created and the schema is stored in the database.
 - **Path exists:** the stored schema is compared with your `CollectionConfig`:
-  - every attribute you declare that already exists must have the **same type, `filterable` flag, `column` flag, `dictionary` flag, and full-text config**, otherwise `Collection::open` fails with `TreeError::ConfigMismatch { field, expected, actual }`;
+  - every attribute you declare that already exists must have the **same type, `filterable` flag, `column` flag, `dictionary` flag, `fsst` flag, and full-text config**, otherwise `Collection::open` fails with `TreeError::ConfigMismatch { field, expected, actual }`;
   - **new attributes are added.** Old documents simply read as missing (`Null`) for them until values are written via `upsert`, `patch`, `set_columns`, or `column_ingest`; a newly declared full-text attribute indexes values written from then on.
 - Attributes that are in the database but **not** in your config are kept as-is. Still, pass your complete schema every time so the config in your code stays the source of truth.
 - Vector `dim` and `metric` (and `has_vectors`) must match the stored values.
 
-Things you **cannot** do in place: change an attribute's type, toggle `filterable`, change its `column` or `dictionary` flag, change its full-text settings, or change `dim`/`metric`. You **can** add a brand-new attribute in place (see [Column Ingest](12-column-ingest.md)). To make such a change, create a new collection and re-ingest (see [Bulk Import](10-bulk-import.md)). Collections created by older versions with `CollectionSchema` v5 reopen transparently with `dictionary = false`.
+Things you **cannot** do in place: change an attribute's type, toggle `filterable`, change its `column`, `dictionary`, or `fsst` flag, change its full-text settings, or change `dim`/`metric`. You **can** add a brand-new attribute in place (see [Column Ingest](12-column-ingest.md)). To make such a change, create a new collection and re-ingest (see [Bulk Import](10-bulk-import.md)). Collections created by older versions with `CollectionSchema` v5 reopen transparently with `dictionary = false, fsst = false`, and v6 schemas reopen with `fsst = false`.
 
 ## Inspecting a collection
 

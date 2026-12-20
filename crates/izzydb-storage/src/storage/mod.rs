@@ -2,6 +2,7 @@ mod attr_postings;
 pub mod batch;
 mod cf_options;
 mod column_dict_cache;
+mod column_fsst_cache;
 mod compaction_filter;
 mod fts;
 pub mod fts_cursors;
@@ -41,6 +42,7 @@ pub use cf_options::{
     DEFAULT_BLOCK_CACHE_BYTES, cf_options_for, default_sst_block_cache, sst_block_cache,
 };
 pub use column_dict_cache::{ColumnDictCache, DEFAULT_COLUMN_DICT_CACHE_BYTES};
+pub use column_fsst_cache::{ColumnFsstCache, DEFAULT_COLUMN_FSST_CACHE_BYTES};
 pub use fts_cursors::{RocksDocLenCursor, RocksSkipCursor};
 pub use rabitq_cache::{DEFAULT_RABITQ_CACHE_BYTES, RabitqCodeCache};
 pub use segments::{SegmentEntry, SegmentTable, SegmentTableSnapshot};
@@ -175,6 +177,8 @@ pub struct Storage {
     pub(super) rabitq_code_cache: RwLock<rabitq_cache::RabitqCodeCache>,
     /// Bounded resident FIFO cache of decoded `cf_columns` chunk dictionaries.
     pub(super) column_dict_cache: RwLock<column_dict_cache::ColumnDictCache>,
+    /// Bounded resident FIFO cache of decoded `cf_columns` chunk FSST symbol tables.
+    pub(super) column_fsst_cache: RwLock<column_fsst_cache::ColumnFsstCache>,
 }
 
 /// Dense `NodeId`-indexed cache of leaf/internal filter summaries.
@@ -386,6 +390,9 @@ impl Storage {
             )),
             column_dict_cache: RwLock::new(column_dict_cache::ColumnDictCache::new(
                 column_dict_cache::DEFAULT_COLUMN_DICT_CACHE_BYTES,
+            )),
+            column_fsst_cache: RwLock::new(column_fsst_cache::ColumnFsstCache::new(
+                column_fsst_cache::DEFAULT_COLUMN_FSST_CACHE_BYTES,
             )),
         };
         storage.load_node_summaries()?;

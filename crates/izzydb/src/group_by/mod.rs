@@ -17,7 +17,7 @@
 mod accum;
 mod aggregate;
 mod collector;
-mod key;
+pub(crate) mod key;
 mod order_by;
 mod rank;
 mod vector;

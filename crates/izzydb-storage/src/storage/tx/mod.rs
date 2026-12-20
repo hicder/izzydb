@@ -49,8 +49,12 @@ pub(super) struct StagedColumnPatch {
     pub(super) attr_type: AttributeType,
     /// `true` when non-null String values are `u32` dictionary codes stored as `Uint`.
     pub(super) dict_codes: bool,
+    /// `true` when non-null String values are FSST-compressed bytes in `fsst_slots`.
+    pub(super) fsst_codes: bool,
     /// Pending slot updates; `AttributeValue::Null` clears the slot.
     pub(super) slots: BTreeMap<u8, izzydb_core::schema::AttributeValue>,
+    /// Pending FSST slot updates (`None` clears the slot); used only when `fsst_codes`.
+    pub(super) fsst_slots: BTreeMap<u8, Option<Vec<u8>>>,
 }
 
 /// Read-your-own-writes transaction overlay across segment store, id map, ANN tree,
@@ -91,6 +95,7 @@ pub struct TxContext<'a> {
     dirty_fts_doc_lens: BTreeMap<(AttrId, RowBlock), Option<Vec<u8>>>,
     dirty_columns: BTreeMap<[u8; 10], Vec<u8>>,
     dirty_column_dicts: BTreeMap<(SegmentId, AttrId, u32), ColumnDict>,
+    dirty_column_fssts: BTreeMap<(SegmentId, AttrId, u32), Option<Vec<u8>>>,
     dirty_bsi: BTreeMap<(AttrId, SegmentId, u32, u8), Option<Vec<u8>>>,
     dirty_row_patches: BTreeMap<RowId, BTreeMap<AttrId, izzydb_core::schema::AttributeValue>>,
     dirty_column_patches: BTreeMap<[u8; 10], StagedColumnPatch>,
@@ -142,6 +147,7 @@ impl<'a> TxContext<'a> {
             dirty_fts_doc_lens: BTreeMap::new(),
             dirty_columns: BTreeMap::new(),
             dirty_column_dicts: BTreeMap::new(),
+            dirty_column_fssts: BTreeMap::new(),
             dirty_bsi: BTreeMap::new(),
             dirty_row_patches: BTreeMap::new(),
             dirty_column_patches: BTreeMap::new(),

@@ -561,6 +561,7 @@ fn read_dict_sort_column(
     let mut vals: Vec<Option<DictSortVal>> = vec![None; rows.len()];
     let mut dicts: Vec<Arc<ColumnDict>> = Vec::new();
     let mut raw: Vec<String> = Vec::new();
+    let mut scratch: Vec<u8> = Vec::new();
     for chunk in &chunks {
         let views = chunk.views()?;
         let chunk_idx = match chunk.dict_arc().cloned() {
@@ -608,6 +609,34 @@ fn read_dict_sort_column(
                         chunk_idx: dict_idx,
                         code,
                     });
+                }
+            } else if view.is_fsst() {
+                // Dictionary+FSST chunk that fell back to FSST: decode candidate slots
+                // into the scratch buffer and pool each distinct row's string once.
+                let table = chunk.fsst().ok_or_else(|| {
+                    TreeError::CorruptedData(
+                        "FSST-encoded ColumnBlock requires a ColumnFsstTable".into(),
+                    )
+                })?;
+                for ri in row_range {
+                    let slot = rows[ri].slot();
+                    if !view.is_present(slot) {
+                        continue;
+                    }
+                    let comp = view.fsst_bytes_at(slot).ok_or_else(|| {
+                        TreeError::CorruptedData(
+                            "FSST-encoded ColumnBlock present slot missing bytes".into(),
+                        )
+                    })?;
+                    let text = {
+                        let decoded = table.decompress_into(comp, &mut scratch)?;
+                        decoded.to_owned()
+                    };
+                    let idx = u32::try_from(raw.len()).map_err(|_| {
+                        TreeError::InvariantViolation("too many raw strings in ORDER BY batch".into())
+                    })?;
+                    raw.push(text);
+                    vals[ri] = Some(DictSortVal::Raw(idx));
                 }
             } else {
                 for ri in row_range {

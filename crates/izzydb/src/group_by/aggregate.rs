@@ -13,7 +13,7 @@ use izzydb_core::group_by::{
 };
 use izzydb_core::rowset::RowSet;
 use izzydb_core::schema::{AttributeType, ScalarValue};
-use izzydb_storage::column::{ColumnBlockView, ColumnDict};
+use izzydb_storage::column::{ColumnBlockView, ColumnDict, ColumnFsstTable};
 
 use super::accum::{
     AggPlan, ChunkAcc, FinishedGroup, GroupAcc, PlanAttrBlock, sort_groups,
@@ -268,7 +268,13 @@ fn extract_key_input<'a>(
         AttributeType::Uint => KeyInput::Uint(view.get_u64(slot).unwrap()),
         AttributeType::Float => KeyInput::Float(view.get_f64(slot).unwrap()),
         AttributeType::String => {
-            if view.is_dict() {
+            if view.is_fsst() {
+                // Pure FSST chunks use chunk-local compressed grouping; mixed chunks
+                // fall back to the scalar reader before reaching this helper.
+                return Err(TreeError::CorruptedData(
+                    "FSST-encoded group key reached the generic key extractor".into(),
+                ));
+            } else if view.is_dict() {
                 let dict = dict.ok_or_else(dict_missing_error)?;
                 let codes = view.dict_codes().ok_or_else(|| {
                     TreeError::CorruptedData(
@@ -300,9 +306,11 @@ fn extract_key_input<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_chunk_acc(
     plan: &AggPlan,
     plan_dicts: &[Option<&ColumnDict>],
+    plan_fssts: &[Option<&ColumnFsstTable>],
     key: Vec<ScalarValue>,
     id: GroupKeyId,
     acc: ChunkAcc,
@@ -317,7 +325,7 @@ fn merge_chunk_acc(
         index.insert(id, slot);
         slot
     };
-    let other = acc.into_group_acc(plan, plan_dicts)?;
+    let other = acc.into_group_acc(plan, plan_dicts, plan_fssts)?;
     groups[slot].1.merge(plan, &other);
     Ok(())
 }
@@ -399,6 +407,10 @@ fn hash_aggregate(
         .schema
         .get_by_id(key_ids[0])
         .is_some_and(|e| e.dictionary && e.attr_type == AttributeType::String);
+    let key_is_fsst_string = ctx
+        .schema
+        .get_by_id(key_ids[0])
+        .is_some_and(|e| e.fsst && e.attr_type == AttributeType::String);
     let reader = ColumnReader::new(ctx);
     let mut encoder = KeyEncoder::new(ctx.schema, &spec.attrs)?;
     let mut index: FastHashMap<GroupKeyId, usize> = FastHashMap::default();
@@ -454,6 +466,10 @@ fn hash_aggregate(
             loaded.iter().map(|chunk_data| chunk_data.dict()).collect();
         let plan_dicts: Vec<Option<&ColumnDict>> =
             positions.iter().map(|&r| dicts[r]).collect();
+        let fssts: Vec<Option<&ColumnFsstTable>> =
+            loaded.iter().map(|chunk_data| chunk_data.fsst()).collect();
+        let plan_fssts: Vec<Option<&ColumnFsstTable>> =
+            positions.iter().map(|&r| fssts[r]).collect();
         let block_count = loaded[0].block_count();
         let single_dict_key = nkeys == 1
             && key_is_dict_string
@@ -491,6 +507,7 @@ fn hash_aggregate(
                         read_types[read_i],
                         plan_needs_value[p],
                         dicts[read_i],
+                        fssts[read_i],
                     ));
                 }
                 let key_view = views[0][bi];
@@ -547,6 +564,7 @@ fn hash_aggregate(
                         merge_chunk_acc(
                             &plan,
                             &plan_dicts,
+                            &plan_fssts,
                             vec![ScalarValue::String(key_str)],
                             id,
                             acc,
@@ -562,6 +580,7 @@ fn hash_aggregate(
                         merge_chunk_acc(
                             &plan,
                             &plan_dicts,
+                            &plan_fssts,
                             vec![ScalarValue::String(key_str)],
                             id,
                             acc,
@@ -576,6 +595,7 @@ fn hash_aggregate(
                 merge_chunk_acc(
                     &plan,
                     &plan_dicts,
+                    &plan_fssts,
                     vec![ScalarValue::Null],
                     id,
                     acc,
@@ -599,6 +619,7 @@ fn hash_aggregate(
                         read_types[read_i],
                         plan_needs_value[p],
                         dicts[read_i],
+                        fssts[read_i],
                     ));
                 }
                 let key_view = views[0][bi];
@@ -653,11 +674,115 @@ fn hash_aggregate(
             }
             for group_slot in touched {
                 if let Some(acc) = chunk_accs[group_slot].take() {
-                    let other = acc.into_group_acc(&plan, &plan_dicts)?;
+                    let other = acc.into_group_acc(&plan, &plan_dicts, &plan_fssts)?;
                     groups[group_slot].1.merge(&plan, &other);
                 }
             }
             return Ok(());
+        }
+
+        // Single FSST string key over a pure FSST chunk: group on the compressed
+        // byte slices (a bijection under the chunk table) and decompress each
+        // distinct key once when merging into the global group map.
+        let single_fsst_key = nkeys == 1
+            && key_is_fsst_string
+            && loaded[0].fsst().is_some()
+            && views[0]
+                .iter()
+                .all(|view| view.as_ref().is_none_or(|v| v.is_fsst()));
+        if single_fsst_key {
+            let table = loaded[0]
+                .fsst()
+                .expect("single_fsst_key requires a chunk FSST table");
+            let mut sparse: FastHashMap<&[u8], ChunkAcc> = FastHashMap::default();
+            let mut null_acc: Option<ChunkAcc> = None;
+            for bi in 0..block_count {
+                let row_range = loaded[0].row_range(bi);
+                plan_blocks.clear();
+                for (p, &read_i) in positions.iter().enumerate() {
+                    plan_blocks.push(PlanAttrBlock::new(
+                        views[read_i][bi],
+                        read_types[read_i],
+                        plan_needs_value[p],
+                        dicts[read_i],
+                        fssts[read_i],
+                    ));
+                }
+                let key_view = views[0][bi];
+                for ri in row_range {
+                    let slot = chunk[ri].slot();
+                    let present = key_view.is_some_and(|v| v.is_present(slot));
+                    if !present {
+                        if spec.null_policy == GroupNullPolicy::Exclude {
+                            continue;
+                        }
+                        let acc = null_acc.get_or_insert_with(|| ChunkAcc::new(&plan));
+                        acc.add_row(&plan, &plan_blocks, slot)?;
+                        continue;
+                    }
+                    let comp = key_view
+                        .and_then(|v| v.fsst_bytes_at(slot))
+                        .ok_or_else(|| {
+                            TreeError::CorruptedData(
+                                "FSST-encoded ColumnBlock present slot missing bytes".into(),
+                            )
+                        })?;
+                    let acc = sparse
+                        .entry(comp)
+                        .or_insert_with(|| ChunkAcc::new(&plan));
+                    acc.add_row(&plan, &plan_blocks, slot)?;
+                }
+            }
+            let mut scratch = Vec::new();
+            for (comp, acc) in sparse {
+                let key_str = table.decompress_into(comp, &mut scratch)?.to_owned();
+                let id = encoder.encode_single_string(&key_str);
+                merge_chunk_acc(
+                    &plan,
+                    &plan_dicts,
+                    &plan_fssts,
+                    vec![ScalarValue::String(key_str)],
+                    id,
+                    acc,
+                    &mut index,
+                    &mut groups,
+                )?;
+            }
+            if let Some(acc) = null_acc {
+                let id = encoder.encode_single_null();
+                merge_chunk_acc(
+                    &plan,
+                    &plan_dicts,
+                    &plan_fssts,
+                    vec![ScalarValue::Null],
+                    id,
+                    acc,
+                    &mut index,
+                    &mut groups,
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Any remaining FSST key block (mixed raw/FSST chunk or composite keys) goes
+        // through the scalar column reader, which decodes FSST slots correctly.
+        if (0..nkeys).any(|ki| {
+            views[ki]
+                .iter()
+                .any(|v| v.as_ref().is_some_and(|v| v.is_fsst()))
+        }) {
+            return fold_scalar_chunk(
+                &reader,
+                &read,
+                nkeys,
+                &positions,
+                &plan,
+                spec.null_policy,
+                &mut encoder,
+                &mut index,
+                &mut groups,
+                chunk,
+            );
         }
 
         for bi in 0..block_count {
@@ -669,6 +794,7 @@ fn hash_aggregate(
                     read_types[read_i],
                     plan_needs_value[p],
                     dicts[read_i],
+                    fssts[read_i],
                 ));
             }
             for ri in row_range {
@@ -710,7 +836,7 @@ fn hash_aggregate(
         }
         for group_slot in touched {
             if let Some(acc) = chunk_accs[group_slot].take() {
-                let other = acc.into_group_acc(&plan, &plan_dicts)?;
+                let other = acc.into_group_acc(&plan, &plan_dicts, &plan_fssts)?;
                 groups[group_slot].1.merge(&plan, &other);
             }
         }

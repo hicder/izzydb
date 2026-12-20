@@ -133,9 +133,25 @@ impl<'a> ColumnBlockView<'a> {
     ) -> Result<()> {
         let is_for = (flags & COL_FLAG_FOR) != 0;
         let is_dict = (flags & COL_FLAG_DICT) != 0;
+        let is_fsst = (flags & COL_FLAG_FSST) != 0;
         if is_dict && attr_type != AttributeType::String {
             return Err(TreeError::CorruptedData(format!(
                 "COL_FLAG_DICT set on non-String ColumnBlock kind {attr_type:?}"
+            )));
+        }
+        if is_fsst && attr_type != AttributeType::String {
+            return Err(TreeError::CorruptedData(format!(
+                "COL_FLAG_FSST set on non-String ColumnBlock kind {attr_type:?}"
+            )));
+        }
+        if is_dict && is_fsst {
+            return Err(TreeError::CorruptedData(
+                "COL_FLAG_DICT and COL_FLAG_FSST are mutually exclusive".into(),
+            ));
+        }
+        if is_fsst && width != 0 {
+            return Err(TreeError::CorruptedData(format!(
+                "FSST ColumnBlock width must be 0, got {width}"
             )));
         }
         let expect_len = match attr_type {
@@ -352,6 +368,32 @@ impl<'a> ColumnBlockView<'a> {
         self.attr_type == AttributeType::String && (self.flags & COL_FLAG_DICT) != 0
     }
 
+    /// Whether this block uses FSST-compressed `String` payloads.
+    #[inline]
+    pub fn is_fsst(&self) -> bool {
+        self.attr_type == AttributeType::String && (self.flags & COL_FLAG_FSST) != 0
+    }
+
+    /// Compressed FSST byte slice for a present `slot` on an FSST block, in O(1).
+    ///
+    /// Returns `None` for absent slots and for non-FSST blocks. Equality filters compare
+    /// these slices directly against `ColumnFsstTable::compress(literal)` output.
+    #[inline]
+    pub fn fsst_bytes_at(&self, slot: u8) -> Option<&'a [u8]> {
+        if !self.is_fsst() || !self.is_present(slot) {
+            return None;
+        }
+        self.raw_str_slice(slot)
+    }
+
+    fn fsst_table_or_err(fsst: Option<&ColumnFsstTable>) -> Result<&ColumnFsstTable> {
+        fsst.ok_or_else(|| {
+            TreeError::CorruptedData(
+                "FSST-encoded ColumnBlock requires a ColumnFsstTable".into(),
+            )
+        })
+    }
+
     /// Expose the block's dictionary codes as a width-specialized slice view.
     ///
     /// Returns `None` for non-dictionary blocks. Query operators call this once per block, then
@@ -430,6 +472,9 @@ impl<'a> ColumnBlockView<'a> {
         if self.is_dict() {
             panic!("ColumnBlockView::get_str called on a dictionary-encoded block without a ColumnDict");
         }
+        if self.is_fsst() {
+            panic!("ColumnBlockView::get_str called on an FSST-encoded block without a ColumnFsstTable");
+        }
         self.raw_str_slice(slot)
     }
 
@@ -444,6 +489,12 @@ impl<'a> ColumnBlockView<'a> {
     ) -> Result<Option<&'b [u8]>> {
         if !self.is_present(slot) || self.attr_type != AttributeType::String {
             return Ok(None);
+        }
+        if self.is_fsst() {
+            return Err(TreeError::CorruptedData(
+                "FSST-encoded ColumnBlock requires a ColumnFsstTable (decode the slot instead of borrowing its bytes)"
+                    .into(),
+            ));
         }
         if self.is_dict() {
             let dict = dict.ok_or_else(|| {
@@ -491,6 +542,11 @@ impl<'a> ColumnBlockView<'a> {
             AttributeType::String => {
                 if self.is_dict() {
                     Ok(ScalarValue::String(self.dict_str(slot, dict)?.to_owned()))
+                } else if self.is_fsst() {
+                    Err(TreeError::CorruptedData(
+                        "FSST-encoded ColumnBlock requires a ColumnFsstTable (use get_scalar_with_dict_fsst)"
+                            .into(),
+                    ))
                 } else {
                     let bytes = self
                         .get_str(slot)
@@ -505,6 +561,28 @@ impl<'a> ColumnBlockView<'a> {
                 Ok(ScalarValue::Null)
             }
         }
+    }
+
+    /// Like [`Self::get_scalar_with_dict`], also resolving FSST-compressed `String` slots
+    /// through `fsst`. Raw/dictionary blocks ignore `fsst`.
+    #[inline]
+    pub fn get_scalar_with_dict_fsst(
+        &self,
+        slot: u8,
+        dict: Option<&ColumnDict>,
+        fsst: Option<&ColumnFsstTable>,
+    ) -> Result<ScalarValue> {
+        if !self.is_present(slot) {
+            return Ok(ScalarValue::Null);
+        }
+        if self.attr_type == AttributeType::String && self.is_fsst() {
+            let table = Self::fsst_table_or_err(fsst)?;
+            let comp = self.fsst_bytes_at(slot).ok_or_else(|| {
+                TreeError::CorruptedData("FSST-encoded ColumnBlock present slot missing bytes".into())
+            })?;
+            return Ok(ScalarValue::String(table.decompress_string(comp)?));
+        }
+        self.get_scalar_with_dict(slot, dict)
     }
 
     #[inline]
@@ -639,6 +717,37 @@ impl<'a> ColumnBlockView<'a> {
         Ok(())
     }
 
+    /// Like [`Self::for_each_encoded_value_with_dict`], also resolving FSST-compressed
+    /// `String` slots through `fsst` (decoded into a scratch buffer per call).
+    pub fn for_each_encoded_value_with_dict_fsst(
+        &self,
+        slot: u8,
+        dict: Option<&ColumnDict>,
+        fsst: Option<&ColumnFsstTable>,
+        buf: &mut Vec<u8>,
+        mut f: impl FnMut(&[u8]),
+    ) -> Result<()> {
+        if self.is_present(slot)
+            && self.attr_type == AttributeType::String
+            && self.is_fsst()
+        {
+            let table = Self::fsst_table_or_err(fsst)?;
+            let comp = self.fsst_bytes_at(slot).ok_or_else(|| {
+                TreeError::CorruptedData("FSST-encoded ColumnBlock present slot missing bytes".into())
+            })?;
+            // Remaining callers of this fallback are mixed/array paths; the scalar
+            // hot paths count borrowed compressed slices instead. Decode into a
+            // local scratch (no owned `Vec` return) and encode from the borrow.
+            let mut scratch: Vec<u8> = Vec::new();
+            let decoded = table.decompress_bytes_into(comp, &mut scratch)?;
+            buf.clear();
+            encode_str_ordered(decoded, buf);
+            f(buf);
+            return Ok(());
+        }
+        self.for_each_encoded_value_with_dict(slot, dict, buf, &mut f)
+    }
+
     /// Decode any `slot` into an owned [`AttributeValue`] (for `Collection::get` / column reads).
     pub fn decode_attr_value(&self, slot: u8) -> Result<AttributeValue> {
         self.decode_attr_value_with_dict(slot, None)
@@ -662,6 +771,11 @@ impl<'a> ColumnBlockView<'a> {
             AttributeType::String => {
                 if self.is_dict() {
                     Ok(AttributeValue::String(self.dict_str(slot, dict)?.to_owned()))
+                } else if self.is_fsst() {
+                    Err(TreeError::CorruptedData(
+                        "FSST-encoded ColumnBlock requires a ColumnFsstTable (use decode_attr_value_with_dict_fsst)"
+                            .into(),
+                    ))
                 } else {
                     let bytes = self
                         .get_str(slot)
@@ -717,6 +831,29 @@ impl<'a> ColumnBlockView<'a> {
                 Ok(AttributeValue::StringArray(out))
             }
         }
+    }
+}
+
+impl<'a> ColumnBlockView<'a> {
+    /// Like [`ColumnBlockView::decode_attr_value_with_dict`], also resolving
+    /// FSST-compressed `String` slots through `fsst`.
+    pub fn decode_attr_value_with_dict_fsst(
+        &self,
+        slot: u8,
+        dict: Option<&ColumnDict>,
+        fsst: Option<&ColumnFsstTable>,
+    ) -> Result<AttributeValue> {
+        if self.is_present(slot)
+            && self.attr_type == AttributeType::String
+            && self.is_fsst()
+        {
+            let table = Self::fsst_table_or_err(fsst)?;
+            let comp = self.fsst_bytes_at(slot).ok_or_else(|| {
+                TreeError::CorruptedData("FSST-encoded ColumnBlock present slot missing bytes".into())
+            })?;
+            return Ok(AttributeValue::String(table.decompress_string(comp)?));
+        }
+        self.decode_attr_value_with_dict(slot, dict)
     }
 }
 

@@ -10,6 +10,7 @@ io-uring = ["rocksdb/io-uring"]
 
 [dependencies]
 bytemuck.workspace = true
+fsst-rs.workspace = true
 izzydb-codec.workspace = true
 izzydb-core.workspace = true
 izzydb-fts.workspace = true
