@@ -2,7 +2,7 @@
 
 **Column ingest** refreshes fields that are **computed or refreshed independently from documents** — such as offline PageRank / popularity scores, ML ranking signals, moderation states, inventory flags, or daily batch updates — without rewriting whole documents.
 
-Because updates land directly in the row store (`cf_rows`), column blocks (`cf_columns`), and attribute postings (`cf_attr_postings`) via RocksDB merge operators (with dictionary-enabled `String` attributes also rewriting the touched chunk dictionary atomically in the same transaction), **every attribute is uniform**: there is no separate storage mode to declare up front. Ingested fields automatically participate in filtering, ordering, faceting, and ranking, and gain bit-sliced range indexes (when `bit_sliced_index` is enabled) and leaf-colocated ANN pruning (for eligible fixed-width filterable scalars).
+Because updates land directly in the row store (`cf_rows`), column blocks (`cf_columns`), and attribute postings (`cf_attr_postings`) via RocksDB merge operators (with dictionary-enabled `String` attributes also rewriting the touched chunk dictionary atomically in the same transaction, while FSST-enabled strings compress through their immutable chunk symbol table via escape codes), **every attribute is uniform**: there is no separate storage mode to declare up front. Ingested fields automatically participate in filtering, ordering, faceting, and ranking, and gain bit-sliced range indexes (when `bit_sliced_index` is enabled) and leaf-colocated ANN pruning (for eligible fixed-width filterable scalars).
 
 - **Whole-column replacement:** Replace or merge an entire column across all live rows without copying vectors or re-indexing FTS.
 - **In-place point writes:** `set_columns` / `set_columns_batch` update values without allocating new `RowId`s or tombstoning rows — as do `patch` / `patch_batch` / `update_by_filter` and same-vector `upsert` / `upsert_batch` when the vector and FTS values are unchanged (see [Interaction with `upsert` and `patch`](#interaction-with-upsert-and-patch) below).
@@ -14,7 +14,7 @@ Because updates land directly in the row store (`cf_rows`), column blocks (`cf_c
 
 ## Declaring attributes
 
-Attributes are declared exactly like any other attribute — there is no column-ingest–specific mode flag (a `String` attribute may separately opt into chunk-scoped dictionary encoding in `cf_columns` with `AttributeConfig::with_dictionary(true)`; whole-column publishes and point updates maintain chunk dictionaries transparently, appending unseen strings or materializing an overflowed block to raw):
+Attributes are declared exactly like any other attribute — there is no column-ingest–specific mode flag (a `String` attribute may separately opt into chunk-scoped dictionary encoding with `AttributeConfig::with_dictionary(true)` and/or FSST compression with `AttributeConfig::with_fsst(true)`; whole-column publishes and point updates maintain chunk dictionaries transparently — appending unseen strings or materializing an overflowed block to raw — and compress FSST updates against the immutable chunk table, keeping chunks that fell back to raw in raw form):
 
 ```rust
 use izzydb::{AttributeType, Collection, CollectionConfig, DistanceMetric, TreeConfig};

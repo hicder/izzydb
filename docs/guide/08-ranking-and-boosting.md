@@ -93,7 +93,7 @@ let hits = col.query_ordered(
 - Equal keys tie-break by the next key, then ascending `DocId`.
 - `NullsOrder::Last` (default) / `First` places documents missing the attribute; it is independent of `Asc` / `Desc`.
 - `query_ordered_with_facets(order_by, filter, top_k, facets)` also returns facets over all documents matching `filter`.
-- On large collections the first `top_k` rows of an unfiltered or broadly filtered query are read straight from the attribute index.
+- On large collections the first `top_k` rows of an unfiltered or broadly filtered query are read straight from the attribute index. For selective sorting, dictionary- and FSST-encoded `String` sort keys are handled transparently: dictionary codes stay compact, and FSST blocks decode selected candidate slots into a reusable scratch buffer.
 
 ## Facets and hybrid search
 

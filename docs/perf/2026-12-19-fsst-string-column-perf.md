@@ -70,5 +70,6 @@ Repeated runs of the after-pass bench are stable for the sub-10 ms rows
   cannot collapse duplicates.
 
 Correctness of every mode above is checked against brute-force oracles in
-`crates/izzydb/tests/column_fsst_tests.rs` (`verify_invariants` after each mutation), and
-the dictionary/raw baselines use the existing `column_dict_bench` harness.
+`crates/izzydb/tests/column_fsst_tests.rs` (`verify_invariants` after each mutation); the
+raw and dictionary baselines are measured in the same `column_fsst_bench` harness
+(adapted from the existing `column_dict_bench`).

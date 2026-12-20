@@ -17,7 +17,7 @@ A collection is a RocksDB directory (`CURRENT`, `MANIFEST`, `.sst` files, `.log`
 
 IzzyDB v3 writes documents into an active append-only **segment** (`SegmentConfig::seal_rows`, default `65,536` rows per segment):
 
-- **Sealing (`col.seal()`):** Seals the current open segment early, freezing its postings and building per-segment columnar blocks (`cf_columns`) for columnar attributes (`SchemaEntry::is_columnar`), plus `cf_bsi` planes when `bit_sliced_index` is enabled (unless `segment.defer_column_build = true`).
+- **Sealing (`col.seal()`):** Seals the current open segment early, freezing its postings and building per-segment columnar blocks (`cf_columns`) for columnar attributes (`SchemaEntry::is_columnar`) — including chunk dictionaries and/or FSST symbol tables for opted-in `String` attributes — plus `cf_bsi` planes when `bit_sliced_index` is enabled (unless `segment.defer_column_build = true`).
 - **ANN vacuum (`col.vacuum_ann(VacuumBudget)`):** Incrementally sweeps `cf_leaf_entries` from `ann_meta.vacuum_cursor`, dropping tombstoned entries, rewriting compaction-forwarded `RowId`s, and advancing `vacuum_epoch` once a full pass finishes so `Forwarding` segments can retire cleanly.
 - **Compaction (`col.compact(CompactionOptions)`):** Merges sealed segments whose tombstone ratio is at least `0.30` or live rows fall below `25%` of `seal_rows`, forwarding surviving `RowId`s in dense rank order and retiring obsolete segments once `vacuum_epoch` advances. RocksDB compaction filters then reclaim all dead segment keys asynchronously during SST compaction.
 - **Combined housekeeping (`col.maintenance(MaintenanceOptions)`):** Builds deferred `cf_columns` (and `cf_bsi` when enabled) for sealed segments missing columns, triggers `vacuum_ann` when `stale_rows / (num_vectors + stale_rows) > vacuum_stale_ratio` (default `0.2`), compacts eligible segments, and tightens FTS bounds (`compact_fts_stats`) when segments were forwarded or retired. Merge operands from column ingest fold into base values during compaction.
@@ -98,7 +98,7 @@ let stats = col.verify_invariants()?;
 println!("{} docs across {} segments", stats.num_docs, stats.num_segments);
 ```
 
-`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_row_doc_ids` bijection, ANN and vector storage parity (or emptiness for vectorless collections), inverted postings / counts / zone maps, `cf_columns` logical values (merge operands folded, plus `ColumnDict` structure and dictionary-code bounds for dictionary-enabled strings), `cf_bsi` structure when `bit_sliced_index` is enabled, leaf-colocated scalars and node summaries, and FTS parity. Intended for tests, post-import validation, or offline audits.
+`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_row_doc_ids` bijection, ANN and vector storage parity (or emptiness for vectorless collections), inverted postings / counts / zone maps, `cf_columns` logical values (merge operands folded, plus `ColumnDict` structure and dictionary-code bounds for dictionary-enabled strings, and `ColumnFsstTable` structure with slot-for-slot decode checks for FSST-enabled strings), `cf_bsi` structure when `bit_sliced_index` is enabled, leaf-colocated scalars and node summaries, and FTS parity. Intended for tests, post-import validation, or offline audits.
 
 ---
 
@@ -118,11 +118,12 @@ cargo run --release -p izzydb-bench --bin bulk_import_bench
 cargo run --release -p izzydb-bench --bin churn_bench
 cargo run --release -p izzydb-bench --bin column_ingest_bench
 cargo run --release -p izzydb-bench --bin column_dict_bench
+cargo run --release -p izzydb-bench --bin column_fsst_bench
 ```
 
 `fts_ranked_bench` measures full-text matches on popular and rare terms, returning the top 250 by an integer attribute (`comment_count DESC`) over 10M vectorless documents. The first run generates `target/bench-data/fts_ranked_10000000.parquet`; later runs reuse it and load it with `bulk_import`. Each case is checked against a brute-force scan of the Parquet file. `--db-dir <path>` also keeps the imported collection between runs, `--rows <n>` changes the dataset size (one Parquet file per size), `--runs <n>` sets the number of timed queries per case, and `--case <label>` runs a single case (for example `--case popular`). To profile only the timed search loops, run it under `perf record -D -1 --control fifo:<ctl>,<ack>` with `PERF_CTL_FIFO=<ctl>` and `PERF_ACK_FIFO=<ack>` set, as with `fts_bench`.
 
-See [Segmented Storage v3 Performance Report](../perf/2026-11-23-segmented-storage-v3.md) for v3 baseline measurements, and [String Column Dictionary Query-Path Performance](../perf/2026-12-18-string-column-dict-query-perf.md) for dictionary-encoded string query measurements.
+See [Segmented Storage v3 Performance Report](../perf/2026-11-23-segmented-storage-v3.md) for v3 baseline measurements, [String Column Dictionary Query-Path Performance](../perf/2026-12-18-string-column-dict-query-perf.md) for dictionary-encoded string query measurements, and [FSST String Column Compression Performance](../perf/2026-12-19-fsst-string-column-perf.md) for FSST compression and query measurements.
 
 ---
 

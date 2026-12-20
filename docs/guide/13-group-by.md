@@ -124,7 +124,7 @@ The planner picks one of three strategies (see [Query Planner](../architecture/q
 
 - **Global counts** — no filter, one `filterable` key, and only `Count` (or `CountPresent` / `Min` / `Max` of the key itself): answered from the maintained per-value counters without reading any row.
 - **Posting intersect** — the same shape of query with a filter that matches more than 2,048 rows: each value's postings are intersected with the matching rows.
-- **Hash aggregate** — everything else (composite keys, `Sum`/`Avg`, non-filterable keys, small populations): the matching rows are streamed in `(segment, chunk)`-aligned batches through the column store and folded into a hash table, so memory is proportional to the number of groups. For dictionary-encoded `String` keys and string `MIN`/`MAX`, work stays in chunk-local dictionary codes and merges into the global accumulator at chunk end.
+- **Hash aggregate** — everything else (composite keys, `Sum`/`Avg`, non-filterable keys, small populations): the matching rows are streamed in `(segment, chunk)`-aligned batches through the column store and folded into a hash table, so memory is proportional to the number of groups. For dictionary-encoded `String` keys and string `MIN`/`MAX`, work stays in chunk-local dictionary codes and merges into the global accumulator at chunk end. For FSST-encoded strings, single-key grouping over pure FSST chunks hashes compressed slices and decompresses only distinct keys, while string `MIN`/`MAX` compares compressed incoming values against the decoded winner and decompresses only new winners.
 
 The three produce identical results; the choice only affects cost. `Float` keys group `-0.0` with `0.0`. `Sum` and `Avg` accumulate in `f64`.
 
