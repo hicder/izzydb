@@ -43,8 +43,8 @@ IzzyDB is an embedded (in-process, no server) hybrid search engine library in Ru
 - `izzydb-core` — `CollectionConfig`/`TreeConfig`/`SegmentConfig` (`config.rs`), `TreeError`/`Result` (`error.rs`), schema (`schema/`), `Filter` AST + validation (`filter.rs`), `RankBy`/`OrderBySpec` (`rank.rs`), facet and group-by spec types, metrics, `RowSet`, k-means, SIMD distance kernels.
 - `izzydb-fts` — analyzer, posting/position block formats (`block/`), BM25, MAXSCORE engine (`maxscore/`).
 - `izzydb-rabitq` — RaBitQ quantizer and SIMD scoring.
-- `izzydb-codec` — keyspace layout and binary encodings: keys (`keys.rs`), order-preserving scalars (`ordered.rs`), postings, segment metadata, packed rows (`row/`).
-- `izzydb-storage` — RocksDB wrapper: CF names and open (`storage/mod.rs`), CF tuning (`cf_options.rs`), compaction filters, atomic write transactions (`storage/tx/`), ANN node formats (`node/`), column blocks (`column/`), BSI, vector/RaBitQ chunks. Re-exports `izzydb-codec` as `codec`.
+- `izzydb-codec` — keyspace layout and binary encodings: keys (`keys.rs`, including chunk-dictionary keys), order-preserving scalars (`ordered.rs`), postings, segment metadata, packed rows (`row/`).
+- `izzydb-storage` — RocksDB wrapper: CF names and open (`storage/mod.rs`), CF tuning (`cf_options.rs`), compaction filters, atomic write transactions (`storage/tx/`), ANN node formats (`node/`), column blocks and chunk dictionaries (`column/`), BSI, vector/RaBitQ chunks. Re-exports `izzydb-codec` as `codec`.
 - `izzydb` — the engine:
   - `collection/` — public `Collection` API split by concern: `write.rs` (upsert/patch/delete/by-filter), `read.rs` (get, vector `search`), `query.rs` (BM25, hybrid, `order_by`), `facets.rs`, `explain.rs` (`explain`, `run_with_trace`), `maintenance.rs` (compact, vacuum, maintenance), `types.rs` (`Document`, `HybridSearchOptions`, …).
   - `planner/` (`pub(crate)`) — logical → physical plans, cost/estimates, `explain` output, `test_hooks.rs`.

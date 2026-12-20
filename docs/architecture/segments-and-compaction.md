@@ -22,11 +22,11 @@ SkipChunk:    (SegmentId, chunk = block >> 8)   // 256 blocks = 65,536 rows
 ```
 
 - **`cf_id_map`:** maps live `DocId (u64 BE) -> RowId (u64 BE)`.
-- **`cf_row_doc_ids`:** stores 256-slot `[DocId; 256]` LE blocks keyed by `seg BE || block BE` (`doc_id_block_cache` LRU in RAM).
+- **`cf_row_doc_ids`:** stores 256-slot `[DocId; 256]` LE blocks keyed by `seg BE || block BE` (`doc_id_block_cache`, bounded FIFO in RAM).
 - **`SegmentId`s are strictly monotonic** (`Manifest.next_segment_id`) and **never reused**.
 - **`LocalId`s are dense and append-only** inside a segment (`0..row_count`, max `MAX_SEGMENT_ROWS = 1 << 20`).
 
-Because every `RowId` is immutable until compaction retires its segment, sealed-segment inverted postings (`cf_attr_postings`), FTS chunks (`cf_fts_skips`), and columnar blocks (`cf_columns`) are **write-once** for sealed rows (in-place column updates land as merge operands folded on read/compaction — see [column-ingest.md](column-ingest.md)).
+Because every `RowId` is immutable until compaction retires its segment, sealed-segment inverted postings (`cf_attr_postings`), FTS chunks (`cf_fts_skips`), and columnar data blocks (`cf_columns`) are **write-once** for sealed rows (in-place column updates land as merge operands folded on read/compaction — see [column-ingest.md](column-ingest.md)). Chunk dictionaries (`cf_columns` high-bit keys) are rewritten atomically in the same transaction when an in-place append adds unseen strings for a dictionary-enabled `String` attribute.
 
 ---
 
@@ -53,8 +53,8 @@ Every non-dropped segment has a `SegmentMeta` record under `default[0x11 || seg 
 
 | State | Code | Visible to Queries? | Mutable? | Purpose |
 |---|---:|---|---|---|
-| `Open` | `0` | Yes | Append + tombstone | Active write tail (`<= SegmentConfig.seal_rows`, default `65,536`) |
-| `Sealed` | `1` | Yes | Tombstone only (`0x10`) | Immutable rows + per-segment `cf_columns` |
+| `Open` | `0` | Yes | Append, tombstone, in-place column patches | Active write tail (`<= SegmentConfig.seal_rows`, default `65,536`) |
+| `Sealed` | `1` | Yes | Tombstone + in-place column patches | Immutable rows + per-segment `cf_columns` (merge operands and dictionary updates fold on read/compaction) |
 | `Building` | `2` | **No** | Compaction output only | Crash-safe compaction target prior to Step B commit |
 | `Forwarding` | `3` | **No** | Tombstone redirects | Holds rank-based `LocalId -> target LocalId` mapping for stale ANN leaf entries |
 | `Retired` | `4` | **No** | Tombstone removed | Recorded in `dropped_segments`; keys reclaimed asynchronously by compaction filter |
@@ -71,7 +71,7 @@ A row `(seg, local)` is live iff:
 
 ## 3. In-Place Updates & Copy-on-Write (`upsert`, `patch`, `delete`)
 
-Every mutation (`upsert`, `patch`, `delete`, and `*_batch`) executes inside one `TxContext` atomic `WriteBatch`. Document attribute updates stay in place — no tombstone, no new row, no ANN stale entry — when the vector is unchanged and no FTS attribute actually changes: `apply_cell_changes_in_tx` stages merge operands on `cf_rows` (and `cf_columns` for sealed segments with columns), diffs `cf_attr_postings` membership and `0x06` counts, widens `0x12` zones, and records affected BSI chunks / leaves to refresh before commit (see [column-ingest.md](column-ingest.md)). This covers `patch`, `patch_batch`, `update_by_filter`, and existing-document `upsert`/`upsert_batch` with a bitwise-equal vector and no changed FTS attribute (omitted attributes are cleared to `Null` on `upsert`). A changed vector or changed FTS attribute takes the copy-on-write path:
+Every mutation (`upsert`, `patch`, `delete`, and `*_batch`) executes inside one `TxContext` atomic `WriteBatch`. Document attribute updates stay in place — no tombstone, no new row, no ANN stale entry — when the vector is unchanged and no FTS attribute actually changes: `apply_cell_changes_in_tx` stages merge operands on `cf_rows` (and `cf_columns` for sealed segments with columns, alongside atomic chunk-dictionary updates for dictionary-enabled strings), diffs `cf_attr_postings` membership and `0x06` counts, widens `0x12` zones, and records affected BSI chunks / leaves to refresh before commit (see [column-ingest.md](column-ingest.md)). This covers `patch`, `patch_batch`, `update_by_filter`, and existing-document `upsert`/`upsert_batch` with a bitwise-equal vector and no changed FTS attribute (omitted attributes are cleared to `Null` on `upsert`). A changed vector or changed FTS attribute takes the copy-on-write path:
 
 - **Tombstone old row (on `delete` or CoW `upsert`/`patch`):**
   1. Adds `old_row.local()` to `default[0x10 || old_seg]` (incrementing `SegmentMeta.deleted_count` and decrementing `Manifest.live_rows`).

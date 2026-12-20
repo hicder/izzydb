@@ -68,7 +68,7 @@ Notes:
 
 ## Declaring attributes
 
-Three builder methods on `CollectionConfig`:
+Four attribute builder methods on `CollectionConfig`:
 
 ```rust
 use izzydb::{AttributeConfig, AttributeType, CollectionConfig, FullTextSearchConfig, TreeConfig, DistanceMetric};
@@ -80,7 +80,7 @@ let config = CollectionConfig::new(TreeConfig::new(128, DistanceMetric::Cosine))
     .with_column_attribute("url", AttributeType::String, false, true)
     // (name, type, filterable, full-text config)
     .with_fts_attribute("title", AttributeType::String, false, FullTextSearchConfig::default())
-    // Equivalent explicit form; add `.with_dictionary(true)` for opt-in chunk dictionary encoding
+    // Equivalent explicit form
     .with_attribute_config(
         AttributeConfig::new("body", AttributeType::String)
             .filterable(false)
@@ -88,7 +88,7 @@ let config = CollectionConfig::new(TreeConfig::new(128, DistanceMetric::Cosine))
     )
     // Opt a String column into chunk-scoped dictionary encoding in sealed cf_columns blocks
     .with_attribute_config(
-        AttributeConfig::new("category", AttributeType::String)
+        AttributeConfig::new("status", AttributeType::String)
             .filterable(true)
             .with_dictionary(true),
     );
@@ -102,13 +102,13 @@ Each attribute has two independent indexing switches plus an opt-in storage enco
 |---|---|---|
 | `filterable = true` | `Filter::Eq/In/Lt/…/Contains/IsNull` predicates **and** facets on this attribute. | An inverted index entry per value plus per-value counters. |
 | full-text config (`FullTextSearchConfig`) | `RankBy::bm25`, and `ContainsAllTokens` / `ContainsAnyToken` / `ContainsTokenSequence` filters. Only valid on `String` / `StringArray`. | A BM25 inverted index (postings, optional positions). |
-| `with_dictionary(true)` | Chunk-scoped dictionary encoding (65,536 rows / 256 blocks per dictionary) for sealed-segment `cf_columns` blocks of a `String` attribute; also opts non-filterable strings into `cf_columns`. | Low-cardinality strings compress strongly and use code-based filter/facet pushdown; high-cardinality chunks fall back automatically to raw inline blocks (limits: 65,536 entries, 2 MiB per dictionary, and average reuse ≥ 2×). Rejected for non-`String` types. |
+| `with_dictionary(true)` | Chunk-scoped dictionary encoding (65,536 rows / 256 blocks per dictionary) for sealed-segment `cf_columns` blocks of a `String` attribute; also opts non-filterable strings into `cf_columns`. | Low-cardinality strings compress strongly and use code-based filter/facet pushdown and dictionary-aware `ORDER BY`/`GROUP BY`; chunks fall back automatically to raw inline blocks when they exceed 65,536 entries or 2 MiB, or have more than 16 distinct entries with average reuse < 2×. Rejected for non-`String` types. |
 
-An attribute with **neither** switch is just stored: you get it back from `Collection::get`, but you cannot filter, facet, or rank by it. That is fine for payload such as a URL or a JSON blob.
+An attribute with **neither** indexing switch (`filterable` or full-text) is just stored: you get it back from `Collection::get`, but you cannot filter, facet, or rank by it. That is fine for payload such as a URL or a JSON blob.
 
 > **Index only what you query.** Every filterable/full-text attribute adds write cost and disk space. A `String` description that you only ever BM25-search should be `filterable = false`.
 
-Constraints checked at open: attribute names must be non-empty and unique.
+Constraints checked at open: attribute names must be non-empty and unique, and `with_dictionary(true)` is accepted only on `String` attributes.
 
 ## Opening, re-opening, and schema evolution
 

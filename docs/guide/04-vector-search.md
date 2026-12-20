@@ -9,7 +9,7 @@ let hits = col.search(&query, SearchOptions::new(10, 8), None)?;
 
 `Collection::search(query, options, filter)` returns up to `k` approximate nearest neighbors, ordered by ascending `distance`. The third argument is an optional [`Filter`](05-filtering.md).
 
-Errors: `DimensionMismatch` and `NonFiniteVector` for a bad query; `InvalidFilter` for a bad filter. If `k == 0` or the collection is empty, you get an empty `Vec`.
+Errors: `DimensionMismatch` and `NonFiniteVector` for a bad query; `InvalidFilter` for a bad filter; `InvalidConfig` on a vectorless collection. If `k == 0` or the collection is empty, you get an empty `Vec`.
 
 ## How the search works (just enough to tune it)
 
