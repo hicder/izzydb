@@ -1,14 +1,15 @@
 # IzzyDB
 
-An embedded, RocksDB-backed hybrid search engine in Rust for vector, full-text, and filtered queries.
+An embedded hybrid search engine in Rust. Keep vectors, full-text indexes, and typed attributes in one persistent library — no server required — and query them together.
 
-- **Segmented storage:** Append-only segments with in-place attribute updates (copy-on-write for vector/FTS changes), background compaction, and lazy vacuuming.
-- **Vector search (optional):** Mutable global clustering tree with RaBitQ quantization and exact reranking — or vectorless collections via `CollectionConfig::without_vectors()`.
-- **Filtering & columns:** Typed attributes with inverted indexes, zone maps, bit-sliced numeric ranges, optional dictionary/FSST string compression, and lock-free merge-operator column updates.
-- **Full-text & hybrid:** Block-Max MAXSCORE BM25 with stemming, phrase matching, segment-parallel scoring, and Reciprocal Rank Fusion.
-- **Ranking & sorting:** Composable scoring expressions (boosts, saturation, decay) and multi-key `ORDER BY` with early termination.
-- **Faceting & group by:** Exact terms, range, stats, and histogram facets (with multi-select), grouped search, and standalone `GROUP BY` aggregations.
-- **Persistent & fast:** Atomic RocksDB commits, tunable block cache, optional `O_DIRECT` / `io-uring`, and runtime-dispatched SIMD (AVX2, AVX-512, NEON).
+- **Vector search:** Approximate nearest-neighbor search with exact reranking, filtered vector search, and support for vectorless collections (`CollectionConfig::without_vectors()`).
+- **Full-text search:** BM25 relevance with Unicode word segmentation (plus optional CJK tokenizers via the `fts-cjk` feature), pre-tokenized arrays, stemming, stopword removal, ASCII folding, phrase matching, and prefix/autocomplete queries.
+- **Hybrid search:** Combine vector and BM25 results with Reciprocal Rank Fusion and tunable weights, optionally in a single request with facets.
+- **Structured filters:** Typed attributes (strings, integers, floats, booleans, arrays) with equality, range, set membership, null checks, token/phrase predicates, and arbitrary boolean combinations.
+- **Ranking & sorting:** Composable relevance expressions — multi-field weights, boosts, saturation, decay — and multi-key `ORDER BY` with early termination.
+- **Facets & analytics:** Exact terms, range, stats, and histogram facets (including disjunctive multi-select), grouped search, and standalone `GROUP BY` aggregations.
+- **Built for real workloads:** Crash-safe atomic persistence, in-place attribute updates without rewriting vectors or text, background compaction and lazy vacuuming, optional dictionary/FSST string compression, and parallel offline Parquet bulk import/append with a CLI.
+- **Fast by default:** SIMD-accelerated vector and text scoring on x86 and ARM, tunable memory caching, and optional direct I/O.
 
 ## Workspace Crates
 
