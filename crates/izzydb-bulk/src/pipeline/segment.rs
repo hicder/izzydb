@@ -82,6 +82,13 @@ pub fn emit_segment_range_ssts(
     } else {
         None
     };
+    // The staged-row lookup is only skippable when every consumer has dense
+    // data: doc ids, vectors, and (for non-empty schemas) the doc payload.
+    // `bulk_append` and vectorless imports pass no dense files, so an empty
+    // schema must still resolve `staged_row` per row.
+    let need_staged_row = empty_schema_row.is_none()
+        || dense_doc_ids.is_none()
+        || (has_vectors && dense_vectors.is_none());
 
     let has_attr_index = schema.entries().iter().any(|e| e.filterable);
     let has_fts = schema.has_fts();
@@ -405,8 +412,7 @@ pub fn emit_segment_range_ssts(
                         }
                         blk_row_count += 1;
 
-                        let needs_staged_row = empty_schema_row.is_none();
-                        let staged_row = if needs_staged_row {
+                        let staged_row = if need_staged_row {
                             u32::from_le_bytes(
                                 rows_bytes[ord * 4..(ord + 1) * 4].try_into().unwrap(),
                             )

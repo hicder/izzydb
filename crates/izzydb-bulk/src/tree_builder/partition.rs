@@ -9,7 +9,6 @@
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -23,12 +22,32 @@ use izzydb::search::route_to_leaf_with;
 
 use super::skeleton::*;
 use super::{AssignedLeaf, BuiltTree, VecEntry, read_vector_at};
-use crate::common::parquet_reader::MappedFile;
+use crate::common::parquet_reader::{MappedFile, read_doc_id_at};
 use crate::map_io;
 
 const META_BYTES: usize = 20;
+const META_WORDS: usize = META_BYTES / 4;
 const BLOCK_BYTES: usize = 64 << 20;
 const PARTITION_READ_BUF: usize = 8 << 20;
+/// Upper bound on simultaneously open partition files. Adjacent partitions
+/// are merged when the budget would otherwise create more than this many.
+const MAX_OPEN_PARTITIONS: usize = 512;
+
+/// Per-partition record budget derived from the caller's memory budget.
+///
+/// Partition payloads are roughly a quarter of the budget so the Phase 2
+/// working set (vectors + metas + work entries + output buffers) stays
+/// inside the configured budget at any scale, with no size cliff.
+fn partition_target_bytes(memory_budget_bytes: usize) -> usize {
+    (memory_budget_bytes / 4).clamp(4096, 16 << 30)
+}
+
+/// Per-writer buffer size so total scatter buffering stays bounded
+/// regardless of how many partitions are open at once.
+fn partition_writer_buf(memory_budget_bytes: usize, num_parts: usize) -> usize {
+    let total = (memory_budget_bytes / 8).clamp(1 << 20, 64 << 20);
+    (total / num_parts.max(1)).clamp(4096, 4 << 20)
+}
 
 /// Result of the partitioned ANN tree builder for one bulk import.
 ///
@@ -71,11 +90,92 @@ struct WorkLeaf {
     alive: bool,
 }
 
+/// A repaired leaf (or an underfull residual carried into the next
+/// partition) with its vectors materialized, so it can outlive the
+/// per-partition vector buffer it was repaired from.
+#[derive(Clone)]
+struct PendingEntry {
+    doc_order: u32,
+    staged_row: u32,
+    doc_id: u64,
+    vec: Vec<f32>,
+}
+
+struct PendingLeaf {
+    parent: Option<usize>,
+    centroid: Vec<f32>,
+    /// Sorted by `doc_order` to match the dense output order.
+    entries: Vec<PendingEntry>,
+}
+
+fn work_leaf_to_pending(leaf: WorkLeaf, vectors: &[f32], dim: usize) -> PendingLeaf {
+    let mut entries = leaf.entries;
+    entries.sort_unstable_by_key(|e| e.doc_order);
+    let entries = entries
+        .into_iter()
+        .map(|e| PendingEntry {
+            doc_order: e.doc_order,
+            staged_row: e.staged_row,
+            doc_id: e.doc_id,
+            vec: vec_ref(vectors, e.rec_idx, dim).to_vec(),
+        })
+        .collect();
+    PendingLeaf {
+        parent: leaf.parent,
+        centroid: leaf.centroid,
+        entries,
+    }
+}
+
+fn first_level1_parent(tree: &SkelTree) -> Option<usize> {
+    tree.internals
+        .iter()
+        .position(|n| n.alive && n.level == 1)
+}
+
+/// Append one pending leaf to the dense output files and register it in the
+/// skeleton tree under `final_leaf_order`.
+fn flush_pending_leaf(
+    leaf: PendingLeaf,
+    vec_out: &mut impl Write,
+    doc_out: &mut impl Write,
+    tree: &mut SkelTree,
+    final_leaf_order: &mut Vec<usize>,
+    dim: usize,
+) -> Result<()> {
+    let mut vec_buf: Vec<u8> = Vec::with_capacity(leaf.entries.len() * dim * 4);
+    let mut doc_buf: Vec<u8> = Vec::with_capacity(leaf.entries.len() * 8);
+    for e in &leaf.entries {
+        vec_buf.extend_from_slice(bytemuck::cast_slice::<f32, u8>(&e.vec));
+        doc_buf.extend_from_slice(&e.doc_id.to_le_bytes());
+    }
+    vec_out.write_all(&vec_buf).map_err(map_io)?;
+    doc_out.write_all(&doc_buf).map_err(map_io)?;
+    let vec_entries: Vec<VecEntry> = leaf
+        .entries
+        .iter()
+        .map(|e| VecEntry {
+            row_id: RowId::from_raw(e.doc_order as u64),
+            vec_idx: e.staged_row,
+        })
+        .collect();
+    let weight = vec_entries.len() as u64;
+    let new_lid = tree.leaves.len();
+    tree.leaves.push(SkelLeaf {
+        centroid: leaf.centroid,
+        weight,
+        parent: leaf.parent,
+        entries: vec_entries,
+        alive: true,
+    });
+    final_leaf_order.push(new_lid);
+    Ok(())
+}
+
 #[inline]
-fn vec_ref(vectors: &[u8], rec_idx: u32, dim: usize) -> &[f32] {
-    let start = (rec_idx as usize) * dim * 4;
-    let slice = &vectors[start..start + dim * 4];
-    bytemuck::cast_slice(slice)
+fn vec_ref(vectors: &[f32], rec_idx: u32, dim: usize) -> &[f32] {
+    let start = (rec_idx as usize) * dim;
+    &vectors[start..start + dim]
 }
 
 fn empty_built_tree(dim: usize, metric: izzydb::config::DistanceMetric, rabitq_seed: u64) -> BuiltTree {
@@ -156,16 +256,14 @@ fn build_small_tree(
         pool,
     )?;
 
-    let doc_file = File::open(doc_ids_by_row_path).map_err(map_io)?;
+    let doc_mmap = MappedFile::open(doc_ids_by_row_path)?;
+    let doc_ids = doc_mmap.as_bytes();
     for leaf in &tree.leaves {
         for entry in &leaf.entries {
             let off = (entry.vec_idx as usize) * vec_bytes;
             vec_out.write_all(&vectors[off..off + vec_bytes]).map_err(map_io)?;
-            let mut doc_buf = [0u8; 8];
-            doc_file
-                .read_exact_at(&mut doc_buf, (entry.vec_idx as u64) * 8)
-                .map_err(map_io)?;
-            doc_out.write_all(&doc_buf).map_err(map_io)?;
+            let doc_id = read_doc_id_at(doc_ids, entry.vec_idx);
+            doc_out.write_all(&doc_id.to_le_bytes()).map_err(map_io)?;
         }
     }
     vec_out.flush().map_err(map_io)?;
@@ -209,7 +307,7 @@ fn build_tree_and_assign_for_small(
 fn split_leaf_entries(
     parent: Option<usize>,
     entries: Vec<WorkEntry>,
-    vectors: &[u8],
+    vectors: &[f32],
     dim: usize,
     metric: izzydb::config::DistanceMetric,
     min_leaf: usize,
@@ -283,7 +381,7 @@ fn nearest_sibling(
 #[allow(clippy::too_many_arguments)]
 fn repair_partition_leaves(
     initial: Vec<(Option<usize>, Vec<WorkEntry>)>,
-    vectors: &[u8],
+    vectors: &[f32],
     dim: usize,
     metric: izzydb::config::DistanceMetric,
     min_leaf: usize,
@@ -385,9 +483,11 @@ fn repair_partition_leaves(
                 leaves[sib_id].centroid = split.centroid2;
             }
         }
-        if leaves[lid].alive
-            && (leaves[lid].entries.len() < min_leaf || leaves[lid].entries.len() > max_leaf)
-        {
+        // Underfull leaves are not an error here: a partition whose actual
+        // routing landed below `min_leaf` (skewed data, sample variance)
+        // yields a residual the caller carries into the next partition.
+        // Oversize leaves still indicate a repair bug and must fail loudly.
+        if leaves[lid].alive && leaves[lid].entries.len() > max_leaf {
             return Err(TreeError::InvariantViolation(format!(
                 "partitioned tree build produced illegal leaf size {}",
                 leaves[lid].entries.len()
@@ -508,11 +608,7 @@ pub(crate) fn build_tree_partitioned(
     // Group whole level-1 parent subtrees into partitions so leaf merges stay
     // inside one partition.
     let record_size = META_BYTES + vec_bytes;
-    let target_bytes = if memory_budget_bytes < (64 << 20) {
-        (memory_budget_bytes / 4).max(4096)
-    } else {
-        memory_budget_bytes.clamp(2 << 30, 16 << 30)
-    };
+    let target_bytes = partition_target_bytes(memory_budget_bytes);
     let target_records = (target_bytes as u64 / record_size as u64).max(1);
     let level1_nodes: Vec<usize> = (0..tree.internals.len())
         .filter(|&i| tree.internals[i].level == 1 && tree.internals[i].alive)
@@ -541,6 +637,20 @@ pub(crate) fn build_tree_partitioned(
             "partitioned tree build found no leaf partitions".into(),
         ));
     }
+    // Bound simultaneously open partition files (and their buffers) by
+    // merging adjacent partitions; whole subtrees stay together.
+    while partitions.len() > MAX_OPEN_PARTITIONS {
+        let mut merged: Vec<Vec<u32>> = Vec::with_capacity(partitions.len().div_ceil(2));
+        let mut it = partitions.into_iter();
+        while let Some(first) = it.next() {
+            let mut combined = first;
+            if let Some(second) = it.next() {
+                combined.extend(second);
+            }
+            merged.push(combined);
+        }
+        partitions = merged;
+    }
     let num_skel_leaves = tree.leaves.len();
     let mut leaf_partition = vec![0u32; num_skel_leaves];
     for (p_idx, leaves_p) in partitions.iter().enumerate() {
@@ -564,11 +674,7 @@ pub(crate) fn build_tree_partitioned(
     let part_paths: Vec<PathBuf> = (0..num_parts)
         .map(|p| stage_dir.join(format!("part_{p:05}.bin")))
         .collect();
-    let writer_buf = if memory_budget_bytes < (64 << 20) {
-        256 << 10
-    } else {
-        4 << 20
-    };
+    let writer_buf = partition_writer_buf(memory_budget_bytes, num_parts);
     let mut writers: Vec<BufWriter<File>> = Vec::with_capacity(num_parts);
     for path in &part_paths {
         writers.push(BufWriter::with_capacity(
@@ -672,8 +778,11 @@ pub(crate) fn build_tree_partitioned(
     let num_internals = tree.internals.len();
     let mut leaf_local = vec![u32::MAX; num_skel_leaves];
     let mut final_leaf_order: Vec<usize> = Vec::new();
-    let mut leaf_vec_buf: Vec<u8> = Vec::new();
-    let mut leaf_doc_buf: Vec<u8> = Vec::new();
+    // Underfull residual entries (< min_leaf_size) carried into the next
+    // partition, and the most recent legal leaf, held back one step so a
+    // final residual can still merge into it.
+    let mut carry: Vec<PendingEntry> = Vec::new();
+    let mut pending_leaf: Option<PendingLeaf> = None;
 
     for p_idx in 0..num_parts {
         let part_path = &part_paths[p_idx];
@@ -688,31 +797,33 @@ pub(crate) fn build_tree_partitioned(
         }
         let count = part_len / record_size;
         let mut metas: Vec<RecMeta> = Vec::with_capacity(count);
-        let mut vectors: Vec<u8> = Vec::with_capacity(count * vec_bytes);
+        // Vectors live in an `f32` buffer so slicing them never needs an
+        // unaligned cast from a `u8` buffer.
+        let mut vectors: Vec<f32> = Vec::with_capacity(count * dim);
         {
             let file = File::open(part_path).map_err(map_io)?;
             let mut reader = BufReader::with_capacity(PARTITION_READ_BUF, file);
             let chunk_records = (PARTITION_READ_BUF / record_size).max(1);
-            let mut buf = vec![0u8; chunk_records * record_size];
+            let record_words = record_size / 4;
+            let mut buf = vec![0.0f32; chunk_records * record_words];
             let mut remaining = count;
             while remaining > 0 {
                 let take = remaining.min(chunk_records);
                 reader
-                    .read_exact(&mut buf[..take * record_size])
+                    .read_exact(&mut bytemuck::cast_slice_mut::<f32, u8>(&mut buf)
+                        [..take * record_size])
                     .map_err(map_io)?;
                 for r in 0..take {
-                    let rec = &buf[r * record_size..(r + 1) * record_size];
-                    let leaf_idx = u32::from_le_bytes(rec[0..4].try_into().unwrap());
-                    let doc_order = u32::from_le_bytes(rec[4..8].try_into().unwrap());
-                    let staged_row = u32::from_le_bytes(rec[8..12].try_into().unwrap());
-                    let doc_id = u64::from_le_bytes(rec[12..20].try_into().unwrap());
+                    let words = &buf[r * record_words..(r + 1) * record_words];
+                    let meta: &[u32] = bytemuck::cast_slice::<f32, u32>(&words[..META_WORDS]);
+                    let doc_id = (meta[3] as u64) | ((meta[4] as u64) << 32);
                     metas.push(RecMeta {
-                        leaf_idx,
-                        doc_order,
-                        staged_row,
+                        leaf_idx: meta[0],
+                        doc_order: meta[1],
+                        staged_row: meta[2],
                         doc_id,
                     });
-                    vectors.extend_from_slice(&rec[META_BYTES..]);
+                    vectors.extend_from_slice(&words[META_WORDS..]);
                 }
                 remaining -= take;
             }
@@ -759,6 +870,34 @@ pub(crate) fn build_tree_partitioned(
         }
         drop(metas);
 
+        if !carry.is_empty() {
+            let carry_parent = initial
+                .first()
+                .and_then(|(p, _)| *p)
+                .or_else(|| {
+                    leaf_list
+                        .first()
+                        .and_then(|&lid| tree.leaves[lid as usize].parent)
+                })
+                .or_else(|| first_level1_parent(&tree));
+            let carry_start = (vectors.len() / dim) as u32;
+            let carry_entries: Vec<WorkEntry> = carry
+                .iter()
+                .enumerate()
+                .map(|(i, e)| WorkEntry {
+                    doc_order: e.doc_order,
+                    staged_row: e.staged_row,
+                    doc_id: e.doc_id,
+                    rec_idx: carry_start + i as u32,
+                })
+                .collect();
+            for e in &carry {
+                vectors.extend_from_slice(&e.vec);
+            }
+            carry.clear();
+            initial.push((carry_parent, carry_entries));
+        }
+
         let leaves = repair_partition_leaves(
             initial,
             &vectors,
@@ -771,46 +910,122 @@ pub(crate) fn build_tree_partitioned(
             pool,
         )?;
 
-        for mut leaf in leaves {
+        for leaf in leaves {
             if !leaf.alive || leaf.entries.is_empty() {
                 continue;
             }
-            leaf.entries.sort_unstable_by_key(|e| e.doc_order);
-            leaf_vec_buf.clear();
-            leaf_doc_buf.clear();
-            leaf_vec_buf.reserve(leaf.entries.len() * vec_bytes);
-            leaf_doc_buf.reserve(leaf.entries.len() * 8);
-            for e in &leaf.entries {
-                let off = (e.rec_idx as usize) * vec_bytes;
-                leaf_vec_buf.extend_from_slice(&vectors[off..off + vec_bytes]);
-                leaf_doc_buf.extend_from_slice(&e.doc_id.to_le_bytes());
+            let pending = work_leaf_to_pending(leaf, &vectors, dim);
+            if pending.entries.len() < config.min_leaf_size {
+                carry.extend(pending.entries);
+                continue;
             }
-            vec_out.write_all(&leaf_vec_buf).map_err(map_io)?;
-            doc_out.write_all(&leaf_doc_buf).map_err(map_io)?;
-            let vec_entries: Vec<VecEntry> = leaf
-                .entries
-                .iter()
-                .map(|e| VecEntry {
-                    row_id: RowId::from_raw(e.doc_order as u64),
-                    vec_idx: e.staged_row,
-                })
-                .collect();
-            let weight = vec_entries.len() as u64;
-            let new_lid = tree.leaves.len();
-            tree.leaves.push(SkelLeaf {
-                centroid: std::mem::take(&mut leaf.centroid),
-                weight,
-                parent: leaf.parent,
-                entries: vec_entries,
-                alive: true,
-            });
-            final_leaf_order.push(new_lid);
+            if let Some(prev) = pending_leaf.take() {
+                flush_pending_leaf(
+                    prev,
+                    &mut vec_out,
+                    &mut doc_out,
+                    &mut tree,
+                    &mut final_leaf_order,
+                    dim,
+                )?;
+            }
+            pending_leaf = Some(pending);
         }
         for &lid in leaf_list {
             leaf_local[lid as usize] = u32::MAX;
         }
         drop(vectors);
         let _ = fs::remove_file(part_path);
+    }
+
+    if !carry.is_empty() {
+        let mut pend = pending_leaf.take().unwrap_or(PendingLeaf {
+            parent: first_level1_parent(&tree),
+            centroid: vec![0.0; dim],
+            entries: Vec::new(),
+        });
+        pend.entries.extend(std::mem::take(&mut carry));
+        if pend.entries.len() < config.min_leaf_size {
+            return Err(TreeError::InvariantViolation(format!(
+                "partitioned tree build ended with underfull leaf size {}",
+                pend.entries.len()
+            )));
+        }
+        if pend.entries.len() <= config.max_leaf_size {
+            pend.entries.sort_unstable_by_key(|e| e.doc_order);
+            let refs: Vec<&[f32]> = pend
+                .entries
+                .iter()
+                .map(|e| e.vec.as_slice())
+                .collect();
+            pend.centroid = compute_mean_centroid(&refs, dim, metric);
+            flush_pending_leaf(
+                pend,
+                &mut vec_out,
+                &mut doc_out,
+                &mut tree,
+                &mut final_leaf_order,
+                dim,
+            )?;
+        } else {
+            let combined = pend.entries;
+            let parent = pend.parent;
+            let flat: Vec<f32> = combined
+                .iter()
+                .flat_map(|e| e.vec.iter().copied())
+                .collect();
+            let items: Vec<(&[f32], u64)> = combined
+                .iter()
+                .enumerate()
+                .map(|(i, _)| (&flat[i * dim..(i + 1) * dim], 1u64))
+                .collect();
+            let split = balanced_two_means(
+                &items,
+                config.min_leaf_size,
+                config.max_leaf_size,
+                dim,
+                metric,
+            );
+            if split.part1.len() < config.min_leaf_size
+                || split.part1.len() > config.max_leaf_size
+                || split.part2.len() < config.min_leaf_size
+                || split.part2.len() > config.max_leaf_size
+            {
+                return Err(TreeError::InvariantViolation(format!(
+                    "partitioned tree build could not split residual leaf of {} entries",
+                    combined.len()
+                )));
+            }
+            for (part, centroid) in [
+                (split.part1, split.centroid1),
+                (split.part2, split.centroid2),
+            ] {
+                let mut entries: Vec<PendingEntry> =
+                    part.iter().map(|&i| combined[i].clone()).collect();
+                entries.sort_unstable_by_key(|e| e.doc_order);
+                flush_pending_leaf(
+                    PendingLeaf {
+                        parent,
+                        centroid,
+                        entries,
+                    },
+                    &mut vec_out,
+                    &mut doc_out,
+                    &mut tree,
+                    &mut final_leaf_order,
+                    dim,
+                )?;
+            }
+        }
+    } else if let Some(pend) = pending_leaf.take() {
+        flush_pending_leaf(
+            pend,
+            &mut vec_out,
+            &mut doc_out,
+            &mut tree,
+            &mut final_leaf_order,
+            dim,
+        )?;
     }
     vec_out.flush().map_err(map_io)?;
     doc_out.flush().map_err(map_io)?;
@@ -837,4 +1052,60 @@ pub(crate) fn build_tree_partitioned(
         vectors_by_row_id_path,
         doc_ids_by_row_id_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_target_bytes_scales_without_cliff() {
+        assert_eq!(partition_target_bytes(0), 4096);
+        // Just below and at the old 64 MiB threshold the target must be
+        // continuous and proportional, never jumping to gigabytes.
+        let below = partition_target_bytes((64 << 20) - 1);
+        let at = partition_target_bytes(64 << 20);
+        assert!(below <= at, "{below} <= {at}");
+        assert_eq!(at, 16 << 20);
+        assert_eq!(partition_target_bytes(2 << 30), 512 << 20);
+        assert_eq!(partition_target_bytes(usize::MAX), 16 << 30);
+    }
+
+    #[test]
+    fn partition_writer_buf_total_stays_bounded() {
+        let budget = 64 << 20;
+        let one = partition_writer_buf(budget, 1);
+        let many = partition_writer_buf(budget, MAX_OPEN_PARTITIONS);
+        assert!(many < one);
+        assert!(many * MAX_OPEN_PARTITIONS <= (budget / 8).max(1 << 20));
+    }
+
+    #[test]
+    fn repair_partition_leaves_returns_underfull_leaf_for_carry() {
+        let dim = 2;
+        let vectors: Vec<f32> = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5];
+        let entries: Vec<WorkEntry> = (0..5)
+            .map(|i| WorkEntry {
+                doc_order: i,
+                staged_row: i,
+                doc_id: i as u64,
+                rec_idx: i,
+            })
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+        let leaves = repair_partition_leaves(
+            vec![(Some(0), entries)],
+            &vectors,
+            dim,
+            izzydb::config::DistanceMetric::L2Squared,
+            32,
+            160,
+            128,
+            1,
+            &pool,
+        )
+        .unwrap();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].entries.len(), 5);
+    }
 }
