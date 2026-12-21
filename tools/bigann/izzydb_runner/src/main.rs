@@ -2,7 +2,8 @@
 //!
 //! Two commands:
 //!   * `build`  converts a BIGANN `.fbin`/`.u8bin` file into a Parquet file and
-//!              bulk-imports it into an IzzyDB collection.
+//!              bulk-imports it into an IzzyDB collection, or bulk-imports an
+//!              existing Parquet file directly (`--parquet`).
 //!   * `serve`  keeps a collection open and answers batched k-NN queries over
 //!              stdin/stdout using a small binary protocol.
 
@@ -38,7 +39,7 @@ impl DType {
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  izzydb_runner build --db DIR --input FILE --dim D --dtype f32|u8 --metric l2|cosine|dot [options]\n  izzydb_runner serve --db DIR --dim D --metric l2|cosine|dot [options]"
+        "usage:\n  izzydb_runner build --db DIR (--input FILE | --parquet FILE) --dim D --dtype f32|u8 --metric l2|cosine|dot [options]\n  izzydb_runner serve --db DIR --dim D --metric l2|cosine|dot [options]"
     );
     std::process::exit(2);
 }
@@ -70,6 +71,7 @@ struct Cli {
     command: String,
     db: PathBuf,
     input: Option<PathBuf>,
+    parquet: Option<PathBuf>,
     dim: usize,
     dtype: DType,
     metric: DistanceMetric,
@@ -87,6 +89,7 @@ fn parse_cli() -> Cli {
     let Some(command) = args.next() else { usage() };
     let mut db: Option<PathBuf> = None;
     let mut input: Option<PathBuf> = None;
+    let mut parquet: Option<PathBuf> = None;
     let mut dim: Option<usize> = None;
     let mut dtype = DType::F32;
     let mut metric = DistanceMetric::L2Squared;
@@ -103,6 +106,7 @@ fn parse_cli() -> Cli {
         match arg.as_str() {
             "--db" => db = Some(PathBuf::from(next())),
             "--input" => input = Some(PathBuf::from(next())),
+            "--parquet" => parquet = Some(PathBuf::from(next())),
             "--dim" => {
                 dim = Some(next().parse().unwrap_or_else(|_| usage()));
             }
@@ -145,6 +149,7 @@ fn parse_cli() -> Cli {
         command,
         db: db.unwrap_or_else(|| usage()),
         input,
+        parquet,
         dim: dim.unwrap_or_else(|| usage()),
         dtype,
         metric,
@@ -284,7 +289,14 @@ fn fbin_to_parquet(
 }
 
 fn cmd_build(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let input = cli.input.as_ref().unwrap_or_else(|| usage());
+    if cli.input.is_some() && cli.parquet.is_some() {
+        eprintln!("--input and --parquet cannot both be set");
+        usage();
+    }
+    if cli.input.is_none() && cli.parquet.is_none() {
+        eprintln!("one of --input or --parquet is required");
+        usage();
+    }
     let db = &cli.db;
     let parent = db.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
@@ -297,26 +309,46 @@ fn cmd_build(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| s.to_str())
         .unwrap_or("izzydb")
         .to_string();
-    let parquet_path = parent.join(format!(".{stem}.bigann_input.parquet"));
     let work_dir = parent.join(format!(".{stem}.bulk_work"));
-    let _ = fs::remove_file(&parquet_path);
     let _ = fs::remove_dir_all(&work_dir);
 
-    let t0 = Instant::now();
-    let (n, dim) = {
-        let file = File::open(input)?;
-        let mut reader = BufReader::new(file);
-        read_fbin_header(&mut reader, cli.dim)?
-    };
-    eprintln!(
-        "building izzydb index: {n} vectors, dim={dim}, dtype={:?}, metric={:?}",
-        cli.dtype, cli.metric
-    );
-    let converted = fbin_to_parquet(input, &parquet_path, cli.dim, cli.dtype)?;
-    eprintln!(
-        "converted {converted} vectors to parquet in {:.2}s",
-        t0.elapsed().as_secs_f64()
-    );
+    let build_start = Instant::now();
+    let generated_parquet;
+    let parquet_path;
+    if let Some(path) = &cli.parquet {
+        if !path.exists() {
+            return Err(format!("parquet file not found: {}", path.display()).into());
+        }
+        generated_parquet = false;
+        parquet_path = path.clone();
+        eprintln!(
+            "building izzydb index from parquet: {} (dim={}, metric={:?})",
+            parquet_path.display(),
+            cli.dim,
+            cli.metric
+        );
+    } else {
+        let input = cli.input.as_ref().unwrap_or_else(|| usage());
+        let temp_parquet = parent.join(format!(".{stem}.bigann_input.parquet"));
+        let _ = fs::remove_file(&temp_parquet);
+        let t0 = Instant::now();
+        let (n, dim) = {
+            let file = File::open(input)?;
+            let mut reader = BufReader::new(file);
+            read_fbin_header(&mut reader, cli.dim)?
+        };
+        eprintln!(
+            "building izzydb index: {n} vectors, dim={dim}, dtype={:?}, metric={:?}",
+            cli.dtype, cli.metric
+        );
+        let converted = fbin_to_parquet(input, &temp_parquet, cli.dim, cli.dtype)?;
+        eprintln!(
+            "converted {converted} vectors to parquet in {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
+        generated_parquet = true;
+        parquet_path = temp_parquet;
+    }
 
     let col_cfg = collection_config(cli);
     let mut cfg = BulkImportConfig::new(col_cfg, "id", "vector", &work_dir)
@@ -335,9 +367,14 @@ fn cmd_build(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         report.leaves,
         t_import.elapsed().as_secs_f64()
     );
-    let _ = fs::remove_file(&parquet_path);
+    for (phase, duration) in &report.phase_timings {
+        eprintln!("  phase {phase}: {:.2}s", duration.as_secs_f64());
+    }
+    if generated_parquet {
+        let _ = fs::remove_file(&parquet_path);
+    }
     let _ = fs::remove_dir_all(&work_dir);
-    eprintln!("build finished in {:.2}s", t0.elapsed().as_secs_f64());
+    eprintln!("build finished in {:.2}s", build_start.elapsed().as_secs_f64());
     Ok(())
 }
 

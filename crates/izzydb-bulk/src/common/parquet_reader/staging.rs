@@ -18,7 +18,7 @@ pub(super) struct DocShardWriter {
 
 /// Encode staged document bytes: the exact `cf_rows` payload (`encode_row` with every
 /// attribute included).
-pub(super) fn encode_staged_doc(
+pub(crate) fn encode_staged_doc(
     schema: &CollectionSchema,
     attrs: &Attributes,
     has_vector: bool,

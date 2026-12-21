@@ -431,7 +431,9 @@ fn test_vectors_only_recall_parity_and_invariants() {
     // Build bulk-imported collection.
     let bulk_dir = dir.path().join("bulk");
     let work_dir = dir.path().join("work");
-    let bcfg = BulkImportConfig::new(cfg.clone(), "id", "vector", &work_dir).with_verify_after(true);
+    let bcfg = BulkImportConfig::new(cfg.clone(), "id", "vector", &work_dir)
+        .with_memory_budget_bytes(64 * 1024)
+        .with_verify_after(true);
     let report = bulk_import(&bulk_dir, &[pq_path], bcfg, None).unwrap();
     assert_eq!(report.docs_imported, n as u64);
     assert_eq!(report.rows_read, n as u64);

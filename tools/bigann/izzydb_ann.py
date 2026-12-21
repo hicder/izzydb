@@ -180,13 +180,20 @@ class IzzydbANN(BaseANN):
         if os.path.exists(index_dir):
             shutil.rmtree(index_dir)
 
-        cmd = [
-            _runner_bin(),
-            "build",
-            "--db",
-            index_dir,
-            "--input",
-            ds.get_dataset_fn(),
+        parquet_path = self._index_params.get("parquet") or os.environ.get(
+            "IZZYDB_PARQUET"
+        )
+        cmd = [_runner_bin(), "build", "--db", index_dir]
+        if parquet_path:
+            parquet_path = os.path.abspath(os.path.expanduser(str(parquet_path)))
+            if not os.path.exists(parquet_path):
+                raise FileNotFoundError(
+                    f"IZZYDB_PARQUET/parquet does not exist: {parquet_path}"
+                )
+            cmd += ["--parquet", parquet_path]
+        else:
+            cmd += ["--input", ds.get_dataset_fn()]
+        cmd += [
             "--dim",
             str(ds.d),
             "--dtype",

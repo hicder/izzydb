@@ -9,7 +9,9 @@ use izzydb::metric::compute_mean_centroid;
 use izzydb::node::{AnnMeta, PackedInternalNode};
 use izzydb::search::route_to_leaf_with;
 
+mod partition;
 mod skeleton;
+pub(crate) use partition::build_tree_partitioned;
 use skeleton::*;
 
 #[derive(Debug, Clone, Copy)]
@@ -145,6 +147,7 @@ pub fn build_tree_and_assign(
         config.min_leaf_size,
         dim,
         metric,
+        pool,
     );
     debug_assert!(skel_leaves.len() >= 2);
 

@@ -52,6 +52,18 @@ pub fn emit_empty_import_ssts(
     let seal_rows = seg_cfg.seal_rows as usize;
     let has_vectors = vec_cfg.is_some();
     let has_fts = schema.has_fts();
+    let dense_vectors_mmap = staged
+        .vectors_by_row_id_path
+        .as_deref()
+        .map(MappedFile::open)
+        .transpose()?;
+    let dense_doc_ids_mmap = staged
+        .doc_ids_by_row_id_path
+        .as_deref()
+        .map(MappedFile::open)
+        .transpose()?;
+    let dense_vectors = dense_vectors_mmap.as_ref().map(|m| m.as_bytes());
+    let dense_doc_ids = dense_doc_ids_mmap.as_ref().map(|m| m.as_bytes());
 
     let mut cf_files: BTreeMap<String, Vec<SstFileInfo>> = BTreeMap::new();
 
@@ -117,6 +129,8 @@ pub fn emit_empty_import_ssts(
             vcfg.dim,
             q,
             vectors_mmap,
+            dense_vectors,
+            seg_cfg.seal_rows as usize,
             docs_idx_mmap,
             docs_shards,
             schema,
@@ -164,7 +178,9 @@ pub fn emit_empty_import_ssts(
         true,
         false,
         vectors_mmap,
+        dense_vectors,
         doc_ids_mmap,
+        dense_doc_ids,
         docs_idx_mmap,
         docs_shards,
         target_sst_bytes,

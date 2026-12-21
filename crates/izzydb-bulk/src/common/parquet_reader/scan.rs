@@ -123,6 +123,8 @@ pub fn scan_and_stage(
             docs_shard_paths: Vec::new(),
             rows_by_doc_id_path,
             rows_by_row_id_path: None,
+            vectors_by_row_id_path: None,
+            doc_ids_by_row_id_path: None,
             live_rows: Vec::new(),
         });
     }
@@ -302,6 +304,8 @@ pub fn scan_and_stage(
         docs_shard_paths,
         rows_by_doc_id_path,
         rows_by_row_id_path: None,
+        vectors_by_row_id_path: None,
+        doc_ids_by_row_id_path: None,
         live_rows,
     })
 }

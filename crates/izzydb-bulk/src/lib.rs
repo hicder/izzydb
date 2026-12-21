@@ -35,7 +35,7 @@ pub use common::sst::{
 use common::parquet_reader::{MappedFile, read_doc_id_at, scan_and_stage};
 use common::sst::{SstFileInfo, compute_config_hash};
 use pipeline::{emit_empty_import_ssts, emit_segment_range_ssts};
-use tree_builder::{VecEntry, build_tree_and_assign, read_vector_at};
+use tree_builder::{VecEntry, build_tree_and_assign, build_tree_partitioned, read_vector_at};
 
 pub use append::*;
 pub use config::*;

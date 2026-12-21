@@ -54,6 +54,8 @@ pub(super) fn emit_ann_leaf_ssts(
     dim: usize,
     quantizer: &RabitqQuantizer,
     vectors_mmap: &[u8],
+    dense_vectors: Option<&[u8]>,
+    seal_rows: usize,
     docs_idx_mmap: &[u8],
     docs_shards: &[MappedFile],
     schema: &CollectionSchema,
@@ -98,8 +100,19 @@ pub(super) fn emit_ann_leaf_ssts(
                         flat_vecs.reserve(leaf.entries.len() * dim);
                         for entry in &leaf.entries {
                             row_ids.push(entry.row_id);
-                            flat_vecs
-                                .extend_from_slice(read_vector_at(vectors_mmap, entry.vec_idx, dim));
+                            if let Some(dense) = dense_vectors {
+                                let ord = (entry.row_id.seg() as usize) * seal_rows
+                                    + entry.row_id.local() as usize;
+                                flat_vecs.extend_from_slice(read_vector_at(
+                                    dense, ord as u32, dim,
+                                ));
+                            } else {
+                                flat_vecs.extend_from_slice(read_vector_at(
+                                    vectors_mmap,
+                                    entry.vec_idx,
+                                    dim,
+                                ));
+                            }
                         }
                         let mut packed = PackedLeafNode::from_entries(
                             leaf.parent_id,
