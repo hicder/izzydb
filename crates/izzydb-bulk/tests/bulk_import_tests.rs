@@ -431,7 +431,9 @@ fn test_vectors_only_recall_parity_and_invariants() {
     // Build bulk-imported collection.
     let bulk_dir = dir.path().join("bulk");
     let work_dir = dir.path().join("work");
-    let bcfg = BulkImportConfig::new(cfg.clone(), "id", "vector", &work_dir).with_verify_after(true);
+    let bcfg = BulkImportConfig::new(cfg.clone(), "id", "vector", &work_dir)
+        .with_memory_budget_bytes(64 * 1024)
+        .with_verify_after(true);
     let report = bulk_import(&bulk_dir, &[pq_path], bcfg, None).unwrap();
     assert_eq!(report.docs_imported, n as u64);
     assert_eq!(report.rows_read, n as u64);
@@ -1666,5 +1668,173 @@ fn test_fsst_encoded_column_bulk_import_and_append() {
         ))
         .unwrap(),
         vec![5]
+    );
+}
+
+#[test]
+fn test_empty_schema_vectored_import_and_append() {
+    let dir = TempDir::new().unwrap();
+    let dim = 8;
+    let cfg = CollectionConfig::new(small_tree_cfg(dim, DistanceMetric::L2Squared));
+
+    let make_rows = |id_start: u64, n: usize| -> Vec<TestRow> {
+        (0..n)
+            .map(|i| {
+                let mut v = vec![0.0f32; dim];
+                v[0] = (id_start + i as u64) as f32 * 2.0;
+                v[1] = (i % 7) as f32;
+                TestRow {
+                    id: id_start + i as u64,
+                    vec: v,
+                    attrs: Attributes::new(),
+                }
+            })
+            .collect()
+    };
+    let rows_a = make_rows(100, 60);
+    let rows_b = make_rows(500, 40);
+    let pq_a = dir.path().join("empty_a.parquet");
+    let pq_b = dir.path().join("empty_b.parquet");
+    write_full_parquet(&pq_a, &rows_a, dim, 25, false, None);
+    write_full_parquet(&pq_b, &rows_b, dim, 25, false, None);
+
+    let target = dir.path().join("empty_vec");
+    let rep = bulk_import(
+        &target,
+        &[pq_a],
+        BulkImportConfig::new(cfg.clone(), "id", "vector", dir.path().join("w_ea"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep.docs_imported, 60);
+
+    let app = bulk_append(
+        &target,
+        &[pq_b],
+        BulkImportConfig::new(cfg.clone(), "id", "vector", dir.path().join("w_eb"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    assert_eq!(app.docs_appended, 40);
+
+    let col = Collection::open(&target, cfg).unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(col.len(), 100);
+    for r in rows_a.iter().chain(&rows_b) {
+        let doc = col
+            .get(r.id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing doc {}", r.id));
+        assert_eq!(doc.embedding, Some(r.vec.clone()), "embedding for {}", r.id);
+        assert!(doc.attributes.is_empty(), "attrs for {}", r.id);
+    }
+    let hits = col
+        .search(&rows_b[3].vec, SearchOptions::new(1, 8).with_rerank(100), None)
+        .unwrap();
+    assert_eq!(hits[0].id, rows_b[3].id);
+}
+
+#[test]
+fn test_empty_schema_vectorless_import_and_append() {
+    let dir = TempDir::new().unwrap();
+    let cfg = CollectionConfig::without_vectors();
+
+    let write_ids = |path: &Path, ids: &[u64]| {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            DataType::UInt64,
+            false,
+        )]));
+        let mut id_b = UInt64Builder::new();
+        for &id in ids {
+            id_b.append_value(id);
+        }
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(id_b.finish())]).unwrap();
+        let mut w = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    };
+
+    let pq_a = dir.path().join("vl_empty_a.parquet");
+    let pq_b = dir.path().join("vl_empty_b.parquet");
+    write_ids(&pq_a, &[10, 20, 30, 40]);
+    write_ids(&pq_b, &[50, 60]);
+
+    let target = dir.path().join("empty_vl");
+    let rep = bulk_import(
+        &target,
+        &[pq_a],
+        BulkImportConfig::new_vectorless(cfg.clone(), "id", dir.path().join("w_vla"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep.docs_imported, 4);
+
+    let app = bulk_append(
+        &target,
+        &[pq_b],
+        BulkImportConfig::new_vectorless(cfg.clone(), "id", dir.path().join("w_vlb"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    assert_eq!(app.docs_appended, 2);
+
+    let col = Collection::open(&target, cfg).unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(col.len(), 6);
+    for id in [10u64, 20, 30, 40, 50, 60] {
+        let doc = col
+            .get(id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing doc {id}"));
+        assert!(doc.embedding.is_none());
+        assert!(doc.attributes.is_empty());
+    }
+}
+
+#[test]
+fn test_partitioned_import_with_attributes_small_budget() {
+    let dir = TempDir::new().unwrap();
+    let dim = 16;
+    let rows = gen_test_rows(600, dim, 2024);
+    let pq_path = dir.path().join("part_attrs.parquet");
+    write_full_parquet(&pq_path, &rows, dim, 150, false, None);
+
+    let cfg = full_collection_config(dim, DistanceMetric::L2Squared);
+
+    let oracle_dir = dir.path().join("oracle");
+    let mut oracle = Collection::open(&oracle_dir, cfg.clone()).unwrap();
+    for r in &rows {
+        oracle.upsert(r.id, Some(&r.vec), r.attrs.clone()).unwrap();
+    }
+
+    let target = dir.path().join("part_attrs_db");
+    let rep = bulk_import(
+        &target,
+        &[pq_path],
+        BulkImportConfig::new(cfg.clone(), "id", "vector", dir.path().join("w_pa"))
+            .with_memory_budget_bytes(64 * 1024)
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep.docs_imported, rows.len() as u64);
+
+    let col = Collection::open(&target, cfg).unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(col.len(), rows.len() as u64);
+    for r in &rows {
+        let doc = col.get(r.id).unwrap().unwrap();
+        assert_eq!(doc.attributes, r.attrs, "attrs for {}", r.id);
+        assert_eq!(doc.embedding, Some(r.vec.clone()), "embedding for {}", r.id);
+    }
+    let filter = Filter::Eq("category".into(), "books".into());
+    assert_eq!(
+        oracle.resolve_filter_doc_ids(&filter).unwrap(),
+        col.resolve_filter_doc_ids(&filter).unwrap()
     );
 }

@@ -55,7 +55,9 @@ pub fn emit_segment_range_ssts(
     emit_id_map_sst: bool,
     is_append_mode: bool,
     vectors_mmap: &[u8],
+    dense_vectors: Option<&[u8]>,
     doc_ids_mmap: &[u8],
+    dense_doc_ids: Option<&[u8]>,
     docs_idx_mmap: &[u8],
     docs_shards: &[MappedFile],
     target_sst_bytes: u64,
@@ -71,6 +73,22 @@ pub fn emit_segment_range_ssts(
         .as_deref()
         .unwrap_or(&staged.rows_by_doc_id_path);
     let rows_by_row_id_mmap = MappedFile::open(rows_by_row_id_path)?;
+    let empty_schema_row: Option<Vec<u8>> = if schema.entries().is_empty() {
+        Some(crate::common::parquet_reader::encode_staged_doc(
+            schema,
+            &izzydb::schema::Attributes::new(),
+            has_vectors,
+        )?)
+    } else {
+        None
+    };
+    // The staged-row lookup is only skippable when every consumer has dense
+    // data: doc ids, vectors, and (for non-empty schemas) the doc payload.
+    // `bulk_append` and vectorless imports pass no dense files, so an empty
+    // schema must still resolve `staged_row` per row.
+    let need_staged_row = empty_schema_row.is_none()
+        || dense_doc_ids.is_none()
+        || (has_vectors && dense_vectors.is_none());
 
     let has_attr_index = schema.entries().iter().any(|e| e.filterable);
     let has_fts = schema.has_fts();
@@ -394,10 +412,18 @@ pub fn emit_segment_range_ssts(
                         }
                         blk_row_count += 1;
 
-                        let staged_row = u32::from_le_bytes(
-                            rows_bytes[ord * 4..(ord + 1) * 4].try_into().unwrap(),
-                        );
-                        let doc_id = read_doc_id_at(doc_ids_mmap, staged_row);
+                        let staged_row = if need_staged_row {
+                            u32::from_le_bytes(
+                                rows_bytes[ord * 4..(ord + 1) * 4].try_into().unwrap(),
+                            )
+                        } else {
+                            0
+                        };
+                        let doc_id = if let Some(dense_doc_ids) = dense_doc_ids {
+                            read_doc_id_at(dense_doc_ids, ord as u32)
+                        } else {
+                            read_doc_id_at(doc_ids_mmap, staged_row)
+                        };
                         let row_id = RowId::new(seg, local);
 
                         doc_id_blk[slot as usize] = doc_id;
@@ -408,8 +434,13 @@ pub fn emit_segment_range_ssts(
                             })?;
                         }
 
-                        let staged_bytes = read_doc_bytes(docs_idx_mmap, docs_shards, staged_row);
-                        let inline_bytes = decode_staged_doc(staged_bytes);
+                        let inline_bytes: &[u8] = if let Some(ref empty) = empty_schema_row {
+                            empty.as_slice()
+                        } else {
+                            let staged_bytes =
+                                read_doc_bytes(docs_idx_mmap, docs_shards, staged_row);
+                            decode_staged_doc(staged_bytes)
+                        };
                         rows_sink.put(&row_key(row_id), inline_bytes)?;
 
                         if let Some(ref mut sink) = vec_chunks_sink {
@@ -420,8 +451,13 @@ pub fn emit_segment_range_ssts(
                                 }
                                 cur_vchunk = vchunk;
                             }
-                            let off = (staged_row as usize) * vec_byte_len;
-                            let vbytes = &vectors_mmap[off..off + vec_byte_len];
+                            let vbytes = if let Some(dense) = dense_vectors {
+                                let off = ord * vec_byte_len;
+                                &dense[off..off + vec_byte_len]
+                            } else {
+                                let off = (staged_row as usize) * vec_byte_len;
+                                &vectors_mmap[off..off + vec_byte_len]
+                            };
                             vec_chunk_builder.push_present_bytes(vbytes);
                             if let (Some(rsink), Some((quantizer, ref_vec))) =
                                 (rabitq_chunks_sink.as_mut(), rabitq_ctx)

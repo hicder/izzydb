@@ -30,6 +30,11 @@ Set `IZZYDB_INDEX_DIR` to store them elsewhere, for example on a larger disk
 for 1B datasets. The Parquet input and bulk-import staging files are written
 next to the collection, so they also use that disk.
 
+To skip the `.fbin` to Parquet conversion on later runs, point
+`IZZYDB_PARQUET` (or the `parquet` build arg in the YAML `args`) at an existing
+Parquet file with `id` and `vector` columns. It is imported in place and never
+deleted by the runner.
+
 ## One-time setup
 
 ```bash

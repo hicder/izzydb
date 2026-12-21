@@ -28,6 +28,7 @@ pub(super) struct SkelInternal {
     pub(super) alive: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_skeleton_leaves(
     sample_refs: &[&[f32]],
     total_n: usize,
@@ -36,36 +37,69 @@ pub(super) fn build_skeleton_leaves(
     min_leaf_size: usize,
     dim: usize,
     metric: DistanceMetric,
+    pool: &rayon::ThreadPool,
 ) -> Vec<SkelLeaf> {
-    let initial_indices: Vec<usize> = (0..sample_refs.len()).collect();
-    let mut out = Vec::new();
-    let mut stack = vec![initial_indices];
+    struct WaveOutcome {
+        leaf: Option<SkelLeaf>,
+        children: Vec<Vec<usize>>,
+    }
 
-    while let Some(indices) = stack.pop() {
-        let projected = (indices.len() as f64) * (total_n as f64) / (sample_n as f64);
-        let force_split = out.is_empty() && stack.is_empty() && indices.len() >= 2;
-        if (projected > target_leaf_size as f64 || force_split) && indices.len() >= 2 {
-            let min_split = ((min_leaf_size as f64 * (sample_n as f64) / (total_n as f64)).floor()
-                as usize)
-                .max(1)
-                .min(indices.len() / 2);
-            let items: Vec<(&[f32], u64)> = indices.iter().map(|&i| (sample_refs[i], 1)).collect();
-            let split = balanced_two_means(&items, min_split, indices.len(), dim, metric);
-            let left: Vec<usize> = split.part1.into_iter().map(|p| indices[p]).collect();
-            let right: Vec<usize> = split.part2.into_iter().map(|p| indices[p]).collect();
-            stack.push(right);
-            stack.push(left);
-        } else {
-            let refs: Vec<&[f32]> = indices.iter().map(|&i| sample_refs[i]).collect();
-            let centroid = compute_mean_centroid(&refs, dim, metric);
-            out.push(SkelLeaf {
-                centroid,
-                weight: projected.round().max(1.0) as u64,
-                parent: None,
-                entries: Vec::new(),
-                alive: true,
-            });
+    let mut out = Vec::new();
+    let mut pending: Vec<(Vec<usize>, bool)> =
+        vec![((0..sample_refs.len()).collect(), true)];
+
+    while !pending.is_empty() {
+        let outcomes: Vec<WaveOutcome> = pool.install(|| {
+            pending
+                .into_par_iter()
+                .map(|(indices, force_root)| -> WaveOutcome {
+                    let projected =
+                        (indices.len() as f64) * (total_n as f64) / (sample_n as f64);
+                    let force_split = force_root && indices.len() >= 2;
+                    if (projected > target_leaf_size as f64 || force_split)
+                        && indices.len() >= 2
+                    {
+                        let min_split =
+                            ((min_leaf_size as f64 * (sample_n as f64) / (total_n as f64))
+                                .floor() as usize)
+                                .max(1)
+                                .min(indices.len() / 2);
+                        let items: Vec<(&[f32], u64)> =
+                            indices.iter().map(|&i| (sample_refs[i], 1)).collect();
+                        let split = balanced_two_means(&items, min_split, indices.len(), dim, metric);
+                        let left: Vec<usize> =
+                            split.part1.into_iter().map(|p| indices[p]).collect();
+                        let right: Vec<usize> =
+                            split.part2.into_iter().map(|p| indices[p]).collect();
+                        WaveOutcome {
+                            leaf: None,
+                            children: vec![left, right],
+                        }
+                    } else {
+                        let refs: Vec<&[f32]> = indices.iter().map(|&i| sample_refs[i]).collect();
+                        let centroid = compute_mean_centroid(&refs, dim, metric);
+                        WaveOutcome {
+                            leaf: Some(SkelLeaf {
+                                centroid,
+                                weight: projected.round().max(1.0) as u64,
+                                parent: None,
+                                entries: Vec::new(),
+                                alive: true,
+                            }),
+                            children: Vec::new(),
+                        }
+                    }
+                })
+                .collect()
+        });
+        let mut next: Vec<Vec<usize>> = Vec::new();
+        for outcome in outcomes {
+            if let Some(leaf) = outcome.leaf {
+                out.push(leaf);
+            }
+            next.extend(outcome.children);
         }
+        pending = next.into_iter().map(|c| (c, false)).collect();
     }
     out
 }
@@ -734,12 +768,17 @@ impl SkelTree {
     }
 
     pub(super) fn finalize(
-        mut self,
+        self,
         dim: usize,
         metric: DistanceMetric,
         rabitq_seed: u64,
         pool: &rayon::ThreadPool,
     ) -> BuiltTree {
+        let leaf_order = self.traversal_leaf_order();
+        self.finalize_with_leaf_order(leaf_order, dim, metric, rabitq_seed, pool)
+    }
+
+    fn traversal_leaf_order(&self) -> Vec<usize> {
         let mut internal_order: Vec<usize> = Vec::new();
         let mut leaf_order: Vec<usize> = Vec::new();
         let mut queue = std::collections::VecDeque::new();
@@ -750,9 +789,35 @@ impl SkelTree {
             let node = &self.internals[nid];
             if node.level == 1 {
                 for &lid in &node.children {
-                    leaf_order.push(lid);
+                    if self.leaves[lid].alive {
+                        leaf_order.push(lid);
+                    }
                 }
             } else {
+                for &cid in &node.children {
+                    queue.push_back(cid);
+                }
+            }
+        }
+        leaf_order
+    }
+
+    pub(super) fn finalize_with_leaf_order(
+        mut self,
+        leaf_order: Vec<usize>,
+        dim: usize,
+        metric: DistanceMetric,
+        rabitq_seed: u64,
+        pool: &rayon::ThreadPool,
+    ) -> BuiltTree {
+        let mut internal_order: Vec<usize> = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(self.root_idx);
+
+        while let Some(nid) = queue.pop_front() {
+            internal_order.push(nid);
+            let node = &self.internals[nid];
+            if node.level > 1 {
                 for &cid in &node.children {
                     queue.push_back(cid);
                 }
@@ -783,7 +848,10 @@ impl SkelTree {
                 .map(|&cid| {
                     if skel.level == 1 {
                         let l = &self.leaves[cid];
-                        (leaf_id_map[&cid], l.entries.len() as u64, l.centroid.as_slice())
+                        let leaf_id = *leaf_id_map
+                            .get(&cid)
+                            .expect("leaf child missing from leaf order");
+                        (leaf_id, l.entries.len() as u64, l.centroid.as_slice())
                     } else {
                         let c = &self.internals[cid];
                         (internal_id_map[&cid], c.subtree_count, c.centroid.as_slice())

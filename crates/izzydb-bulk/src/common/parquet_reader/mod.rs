@@ -125,5 +125,11 @@ pub struct StagedData {
     /// Dense `RowId` order -> staged Parquet row index (`4 * docs_imported` bytes), when bulk
     /// import assigns cluster-ordered [`RowId`](izzydb_core::config::RowId)s.
     pub rows_by_row_id_path: Option<PathBuf>,
+    /// Dense `RowId` order -> raw vector bytes (`4 * dim * docs_imported` bytes), built by the
+    /// partitioned bulk-import tree builder so cluster-ordered emission is sequential.
+    pub vectors_by_row_id_path: Option<PathBuf>,
+    /// Dense `RowId` order -> external document id (`8 * docs_imported` bytes), built alongside
+    /// [`Self::vectors_by_row_id_path`].
+    pub doc_ids_by_row_id_path: Option<PathBuf>,
     pub live_rows: Vec<u32>,
 }

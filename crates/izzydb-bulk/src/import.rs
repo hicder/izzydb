@@ -115,14 +115,16 @@ pub(super) fn build_ssts_timed(
         Some(staged.rows_read),
     );
 
-    let vectors_mmap = MappedFile::open(&staged.vectors_path)?;
-    let doc_ids_mmap = MappedFile::open(&staged.doc_ids_by_row_path)?;
     let docs_idx_mmap = MappedFile::open(&staged.docs_idx_path)?;
     let mut docs_shards = Vec::with_capacity(staged.docs_shard_paths.len());
     for p in &staged.docs_shard_paths {
         docs_shards.push(MappedFile::open(p)?);
     }
-    let rows_by_doc_id_mmap = MappedFile::open(&staged.rows_by_doc_id_path)?;
+    let doc_ids_mmap = if config.collection.vector.is_none() {
+        Some(MappedFile::open(&staged.doc_ids_by_row_path)?)
+    } else {
+        None
+    };
 
     // Phases 2 & 3: Build global ANN tree (if vectors configured).
     let t2 = Instant::now();
@@ -134,21 +136,11 @@ pub(super) fn build_ssts_timed(
         .map(|v| RabitqQuantizer::new(v.dim, rabitq_seed));
     let mut built_tree = if let Some(ref vcfg) = config.collection.vector {
         report_progress(progress, "build_tree", 0, Some(staged.docs_imported));
-        let seal_rows = config.collection.segment.seal_rows as usize;
-        let rb_bytes = rows_by_doc_id_mmap.as_bytes();
-        let n_docs = staged.docs_imported as usize;
-        let mut entries = Vec::with_capacity(n_docs);
-        for i in 0..n_docs {
-            let staged_row = u32::from_le_bytes(rb_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
-            let row_id = RowId::new((i / seal_rows) as SegmentId, (i % seal_rows) as LocalId);
-            entries.push(VecEntry {
-                row_id,
-                vec_idx: staged_row,
-            });
-        }
-        let bt = build_tree_and_assign(
-            &entries,
-            vectors_mmap.as_bytes(),
+        let out = build_tree_partitioned(
+            &staged.live_rows,
+            &staged.vectors_path,
+            &staged.doc_ids_by_row_path,
+            &stage_dir,
             vcfg,
             config.fill_factor,
             config.train_sample,
@@ -156,13 +148,15 @@ pub(super) fn build_ssts_timed(
             rabitq_seed,
             &pool,
         )?;
+        staged.vectors_by_row_id_path = Some(out.vectors_by_row_id_path);
+        staged.doc_ids_by_row_id_path = Some(out.doc_ids_by_row_id_path);
         report_progress(
             progress,
             "build_tree",
             staged.docs_imported,
             Some(staged.docs_imported),
         );
-        Some(bt)
+        Some(out.tree)
     } else {
         None
     };
@@ -201,7 +195,8 @@ pub(super) fn build_ssts_timed(
     // Phases 4, 5, 6: Emit SSTs.
     report_progress(progress, "emit_ssts", 0, Some(staged.docs_imported));
     let t3 = Instant::now();
-    drop(rows_by_doc_id_mmap);
+    let empty_bytes: &[u8] = &[];
+    let doc_ids_bytes = doc_ids_mmap.as_ref().map_or(empty_bytes, |m| m.as_bytes());
     let (emitted_files, manifest, ann_meta, num_segments, terms_count) = emit_empty_import_ssts(
         &bundle_dir,
         &stage_dir,
@@ -211,8 +206,8 @@ pub(super) fn build_ssts_timed(
         quantizer.as_ref(),
         &schema,
         &config.collection.segment,
-        vectors_mmap.as_bytes(),
-        doc_ids_mmap.as_bytes(),
+        empty_bytes,
+        doc_ids_bytes,
         docs_idx_mmap.as_bytes(),
         &docs_shards,
         config.target_sst_bytes,
@@ -228,7 +223,6 @@ pub(super) fn build_ssts_timed(
         Some(staged.docs_imported),
     );
 
-    drop(vectors_mmap);
     drop(doc_ids_mmap);
     drop(docs_idx_mmap);
     drop(docs_shards);
