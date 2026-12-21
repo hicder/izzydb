@@ -141,16 +141,63 @@ fn flush_pending_leaf(
     doc_out: &mut impl Write,
     tree: &mut SkelTree,
     final_leaf_order: &mut Vec<usize>,
-    dim: usize,
+    _dim: usize,
 ) -> Result<()> {
-    let mut vec_buf: Vec<u8> = Vec::with_capacity(leaf.entries.len() * dim * 4);
-    let mut doc_buf: Vec<u8> = Vec::with_capacity(leaf.entries.len() * 8);
     for e in &leaf.entries {
-        vec_buf.extend_from_slice(bytemuck::cast_slice::<f32, u8>(&e.vec));
-        doc_buf.extend_from_slice(&e.doc_id.to_le_bytes());
+        vec_out
+            .write_all(bytemuck::cast_slice::<f32, u8>(&e.vec))
+            .map_err(map_io)?;
+        doc_out
+            .write_all(&e.doc_id.to_le_bytes())
+            .map_err(map_io)?;
     }
-    vec_out.write_all(&vec_buf).map_err(map_io)?;
-    doc_out.write_all(&doc_buf).map_err(map_io)?;
+    let vec_entries: Vec<VecEntry> = leaf
+        .entries
+        .iter()
+        .map(|e| VecEntry {
+            row_id: RowId::from_raw(e.doc_order as u64),
+            vec_idx: e.staged_row,
+        })
+        .collect();
+    let weight = vec_entries.len() as u64;
+    let new_lid = tree.leaves.len();
+    tree.leaves.push(SkelLeaf {
+        centroid: leaf.centroid,
+        weight,
+        parent: leaf.parent,
+        entries: vec_entries,
+        alive: true,
+    });
+    final_leaf_order.push(new_lid);
+    Ok(())
+}
+
+/// Flush a repaired leaf directly from the partition vector buffer without
+/// materializing per-vector copies. This is the hot path for every legal
+/// leaf; only underfull residuals and the single held-back leaf are
+/// materialized as [`PendingLeaf`]s.
+fn flush_work_leaf(
+    mut leaf: WorkLeaf,
+    vectors: &[f32],
+    dim: usize,
+    vec_out: &mut impl Write,
+    doc_out: &mut impl Write,
+    tree: &mut SkelTree,
+    final_leaf_order: &mut Vec<usize>,
+) -> Result<()> {
+    leaf.entries.sort_unstable_by_key(|e| e.doc_order);
+    for e in &leaf.entries {
+        vec_out
+            .write_all(bytemuck::cast_slice::<f32, u8>(vec_ref(
+                vectors,
+                e.rec_idx,
+                dim,
+            )))
+            .map_err(map_io)?;
+        doc_out
+            .write_all(&e.doc_id.to_le_bytes())
+            .map_err(map_io)?;
+    }
     let vec_entries: Vec<VecEntry> = leaf
         .entries
         .iter()
@@ -910,13 +957,17 @@ pub(crate) fn build_tree_partitioned(
             pool,
         )?;
 
+        // Legal leaves flush directly from `vectors` (no per-vector copies);
+        // only the last legal leaf is held as a candidate, and it is
+        // materialized only if this partition ends with underfull carry
+        // that may still need to merge into it.
+        let mut candidate: Option<WorkLeaf> = None;
         for leaf in leaves {
             if !leaf.alive || leaf.entries.is_empty() {
                 continue;
             }
-            let pending = work_leaf_to_pending(leaf, &vectors, dim);
-            if pending.entries.len() < config.min_leaf_size {
-                carry.extend(pending.entries);
+            if leaf.entries.len() < config.min_leaf_size {
+                carry.extend(work_leaf_to_pending(leaf, &vectors, dim).entries);
                 continue;
             }
             if let Some(prev) = pending_leaf.take() {
@@ -929,7 +980,43 @@ pub(crate) fn build_tree_partitioned(
                     dim,
                 )?;
             }
-            pending_leaf = Some(pending);
+            if let Some(prev_cand) = candidate.take() {
+                flush_work_leaf(
+                    prev_cand,
+                    &vectors,
+                    dim,
+                    &mut vec_out,
+                    &mut doc_out,
+                    &mut tree,
+                    &mut final_leaf_order,
+                )?;
+            }
+            candidate = Some(leaf);
+        }
+        if let Some(cand) = candidate.take() {
+            if carry.is_empty() {
+                flush_work_leaf(
+                    cand,
+                    &vectors,
+                    dim,
+                    &mut vec_out,
+                    &mut doc_out,
+                    &mut tree,
+                    &mut final_leaf_order,
+                )?;
+            } else {
+                if let Some(prev) = pending_leaf.take() {
+                    flush_pending_leaf(
+                        prev,
+                        &mut vec_out,
+                        &mut doc_out,
+                        &mut tree,
+                        &mut final_leaf_order,
+                        dim,
+                    )?;
+                }
+                pending_leaf = Some(work_leaf_to_pending(cand, &vectors, dim));
+            }
         }
         for &lid in leaf_list {
             leaf_local[lid as usize] = u32::MAX;
