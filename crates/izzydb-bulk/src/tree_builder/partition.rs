@@ -127,6 +127,164 @@ fn work_leaf_to_pending(leaf: WorkLeaf, vectors: &[f32], dim: usize) -> PendingL
     }
 }
 
+/// Emit the repaired leaves of one partition into the dense output files.
+///
+/// Legal leaves flush directly from `vectors` (zero-copy). Only the last
+/// legal leaf of the partition is held back: on every partition except the
+/// final one it is materialized as `pending_leaf` so a later partition ending
+/// with underfull carry always has a legal leaf to merge into. It flushes
+/// zero-copy only on the final partition when no carry remains.
+#[allow(clippy::too_many_arguments)]
+fn emit_repaired_leaves(
+    leaves: Vec<WorkLeaf>,
+    vectors: &[f32],
+    dim: usize,
+    min_leaf: usize,
+    is_last_partition: bool,
+    carry: &mut Vec<PendingEntry>,
+    pending_leaf: &mut Option<PendingLeaf>,
+    vec_out: &mut impl Write,
+    doc_out: &mut impl Write,
+    tree: &mut SkelTree,
+    final_leaf_order: &mut Vec<usize>,
+) -> Result<()> {
+    let mut candidate: Option<WorkLeaf> = None;
+    for leaf in leaves {
+        if !leaf.alive || leaf.entries.is_empty() {
+            continue;
+        }
+        if leaf.entries.len() < min_leaf {
+            carry.extend(work_leaf_to_pending(leaf, vectors, dim).entries);
+            continue;
+        }
+        if let Some(prev) = pending_leaf.take() {
+            flush_pending_leaf(
+                prev,
+                vec_out,
+                doc_out,
+                tree,
+                final_leaf_order,
+            )?;
+        }
+        if let Some(prev_cand) = candidate.take() {
+            flush_work_leaf(
+                prev_cand,
+                vectors,
+                dim,
+                vec_out,
+                doc_out,
+                tree,
+                final_leaf_order,
+            )?;
+        }
+        candidate = Some(leaf);
+    }
+    if let Some(cand) = candidate.take() {
+        if is_last_partition && carry.is_empty() {
+            flush_work_leaf(
+                cand,
+                vectors,
+                dim,
+                vec_out,
+                doc_out,
+                tree,
+                final_leaf_order,
+            )?;
+        } else {
+            debug_assert!(pending_leaf.is_none());
+            *pending_leaf = Some(work_leaf_to_pending(cand, vectors, dim));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve any underfull carry left after the last partition by merging it
+/// into the held-back legal leaf, splitting if the combination exceeds
+/// `max_leaf`. When no carry remains, flush the held-back leaf.
+#[allow(clippy::too_many_arguments)]
+fn finish_trailing_carry(
+    carry: &mut Vec<PendingEntry>,
+    pending_leaf: &mut Option<PendingLeaf>,
+    dim: usize,
+    metric: izzydb::config::DistanceMetric,
+    min_leaf: usize,
+    max_leaf: usize,
+    vec_out: &mut impl Write,
+    doc_out: &mut impl Write,
+    tree: &mut SkelTree,
+    final_leaf_order: &mut Vec<usize>,
+) -> Result<()> {
+    if !carry.is_empty() {
+        let mut pend = pending_leaf.take().unwrap_or(PendingLeaf {
+            parent: first_level1_parent(tree),
+            centroid: vec![0.0; dim],
+            entries: Vec::new(),
+        });
+        pend.entries.extend(std::mem::take(carry));
+        if pend.entries.len() < min_leaf {
+            return Err(TreeError::InvariantViolation(format!(
+                "partitioned tree build ended with underfull leaf size {}",
+                pend.entries.len()
+            )));
+        }
+        if pend.entries.len() <= max_leaf {
+            pend.entries.sort_unstable_by_key(|e| e.doc_order);
+            let refs: Vec<&[f32]> = pend
+                .entries
+                .iter()
+                .map(|e| e.vec.as_slice())
+                .collect();
+            pend.centroid = compute_mean_centroid(&refs, dim, metric);
+            flush_pending_leaf(pend, vec_out, doc_out, tree, final_leaf_order)?;
+        } else {
+            let combined = pend.entries;
+            let parent = pend.parent;
+            let flat: Vec<f32> = combined
+                .iter()
+                .flat_map(|e| e.vec.iter().copied())
+                .collect();
+            let items: Vec<(&[f32], u64)> = combined
+                .iter()
+                .enumerate()
+                .map(|(i, _)| (&flat[i * dim..(i + 1) * dim], 1u64))
+                .collect();
+            let split = balanced_two_means(&items, min_leaf, max_leaf, dim, metric);
+            if split.part1.len() < min_leaf
+                || split.part1.len() > max_leaf
+                || split.part2.len() < min_leaf
+                || split.part2.len() > max_leaf
+            {
+                return Err(TreeError::InvariantViolation(format!(
+                    "partitioned tree build could not split residual leaf of {} entries",
+                    combined.len()
+                )));
+            }
+            for (part, centroid) in [
+                (split.part1, split.centroid1),
+                (split.part2, split.centroid2),
+            ] {
+                let mut entries: Vec<PendingEntry> =
+                    part.iter().map(|&i| combined[i].clone()).collect();
+                entries.sort_unstable_by_key(|e| e.doc_order);
+                flush_pending_leaf(
+                    PendingLeaf {
+                        parent,
+                        centroid,
+                        entries,
+                    },
+                    vec_out,
+                    doc_out,
+                    tree,
+                    final_leaf_order,
+                )?;
+            }
+        }
+    } else if let Some(pend) = pending_leaf.take() {
+        flush_pending_leaf(pend, vec_out, doc_out, tree, final_leaf_order)?;
+    }
+    Ok(())
+}
+
 fn first_level1_parent(tree: &SkelTree) -> Option<usize> {
     tree.internals
         .iter()
@@ -141,7 +299,6 @@ fn flush_pending_leaf(
     doc_out: &mut impl Write,
     tree: &mut SkelTree,
     final_leaf_order: &mut Vec<usize>,
-    _dim: usize,
 ) -> Result<()> {
     for e in &leaf.entries {
         vec_out
@@ -957,67 +1114,19 @@ pub(crate) fn build_tree_partitioned(
             pool,
         )?;
 
-        // Legal leaves flush directly from `vectors` (no per-vector copies);
-        // only the last legal leaf is held as a candidate, and it is
-        // materialized only if this partition ends with underfull carry
-        // that may still need to merge into it.
-        let mut candidate: Option<WorkLeaf> = None;
-        for leaf in leaves {
-            if !leaf.alive || leaf.entries.is_empty() {
-                continue;
-            }
-            if leaf.entries.len() < config.min_leaf_size {
-                carry.extend(work_leaf_to_pending(leaf, &vectors, dim).entries);
-                continue;
-            }
-            if let Some(prev) = pending_leaf.take() {
-                flush_pending_leaf(
-                    prev,
-                    &mut vec_out,
-                    &mut doc_out,
-                    &mut tree,
-                    &mut final_leaf_order,
-                    dim,
-                )?;
-            }
-            if let Some(prev_cand) = candidate.take() {
-                flush_work_leaf(
-                    prev_cand,
-                    &vectors,
-                    dim,
-                    &mut vec_out,
-                    &mut doc_out,
-                    &mut tree,
-                    &mut final_leaf_order,
-                )?;
-            }
-            candidate = Some(leaf);
-        }
-        if let Some(cand) = candidate.take() {
-            if carry.is_empty() {
-                flush_work_leaf(
-                    cand,
-                    &vectors,
-                    dim,
-                    &mut vec_out,
-                    &mut doc_out,
-                    &mut tree,
-                    &mut final_leaf_order,
-                )?;
-            } else {
-                if let Some(prev) = pending_leaf.take() {
-                    flush_pending_leaf(
-                        prev,
-                        &mut vec_out,
-                        &mut doc_out,
-                        &mut tree,
-                        &mut final_leaf_order,
-                        dim,
-                    )?;
-                }
-                pending_leaf = Some(work_leaf_to_pending(cand, &vectors, dim));
-            }
-        }
+        emit_repaired_leaves(
+            leaves,
+            &vectors,
+            dim,
+            config.min_leaf_size,
+            p_idx + 1 == num_parts,
+            &mut carry,
+            &mut pending_leaf,
+            &mut vec_out,
+            &mut doc_out,
+            &mut tree,
+            &mut final_leaf_order,
+        )?;
         for &lid in leaf_list {
             leaf_local[lid as usize] = u32::MAX;
         }
@@ -1025,95 +1134,18 @@ pub(crate) fn build_tree_partitioned(
         let _ = fs::remove_file(part_path);
     }
 
-    if !carry.is_empty() {
-        let mut pend = pending_leaf.take().unwrap_or(PendingLeaf {
-            parent: first_level1_parent(&tree),
-            centroid: vec![0.0; dim],
-            entries: Vec::new(),
-        });
-        pend.entries.extend(std::mem::take(&mut carry));
-        if pend.entries.len() < config.min_leaf_size {
-            return Err(TreeError::InvariantViolation(format!(
-                "partitioned tree build ended with underfull leaf size {}",
-                pend.entries.len()
-            )));
-        }
-        if pend.entries.len() <= config.max_leaf_size {
-            pend.entries.sort_unstable_by_key(|e| e.doc_order);
-            let refs: Vec<&[f32]> = pend
-                .entries
-                .iter()
-                .map(|e| e.vec.as_slice())
-                .collect();
-            pend.centroid = compute_mean_centroid(&refs, dim, metric);
-            flush_pending_leaf(
-                pend,
-                &mut vec_out,
-                &mut doc_out,
-                &mut tree,
-                &mut final_leaf_order,
-                dim,
-            )?;
-        } else {
-            let combined = pend.entries;
-            let parent = pend.parent;
-            let flat: Vec<f32> = combined
-                .iter()
-                .flat_map(|e| e.vec.iter().copied())
-                .collect();
-            let items: Vec<(&[f32], u64)> = combined
-                .iter()
-                .enumerate()
-                .map(|(i, _)| (&flat[i * dim..(i + 1) * dim], 1u64))
-                .collect();
-            let split = balanced_two_means(
-                &items,
-                config.min_leaf_size,
-                config.max_leaf_size,
-                dim,
-                metric,
-            );
-            if split.part1.len() < config.min_leaf_size
-                || split.part1.len() > config.max_leaf_size
-                || split.part2.len() < config.min_leaf_size
-                || split.part2.len() > config.max_leaf_size
-            {
-                return Err(TreeError::InvariantViolation(format!(
-                    "partitioned tree build could not split residual leaf of {} entries",
-                    combined.len()
-                )));
-            }
-            for (part, centroid) in [
-                (split.part1, split.centroid1),
-                (split.part2, split.centroid2),
-            ] {
-                let mut entries: Vec<PendingEntry> =
-                    part.iter().map(|&i| combined[i].clone()).collect();
-                entries.sort_unstable_by_key(|e| e.doc_order);
-                flush_pending_leaf(
-                    PendingLeaf {
-                        parent,
-                        centroid,
-                        entries,
-                    },
-                    &mut vec_out,
-                    &mut doc_out,
-                    &mut tree,
-                    &mut final_leaf_order,
-                    dim,
-                )?;
-            }
-        }
-    } else if let Some(pend) = pending_leaf.take() {
-        flush_pending_leaf(
-            pend,
-            &mut vec_out,
-            &mut doc_out,
-            &mut tree,
-            &mut final_leaf_order,
-            dim,
-        )?;
-    }
+    finish_trailing_carry(
+        &mut carry,
+        &mut pending_leaf,
+        dim,
+        metric,
+        config.min_leaf_size,
+        config.max_leaf_size,
+        &mut vec_out,
+        &mut doc_out,
+        &mut tree,
+        &mut final_leaf_order,
+    )?;
     vec_out.flush().map_err(map_io)?;
     doc_out.flush().map_err(map_io)?;
     drop(vec_out);
@@ -1194,5 +1226,212 @@ mod tests {
         .unwrap();
         assert_eq!(leaves.len(), 1);
         assert_eq!(leaves[0].entries.len(), 5);
+    }
+
+    fn single_internal_tree(dim: usize) -> SkelTree {
+        SkelTree {
+            leaves: Vec::new(),
+            internals: vec![SkelInternal {
+                level: 1,
+                parent: None,
+                children: Vec::new(),
+                subtree_count: 0,
+                centroid: vec![0.0; dim],
+                alive: true,
+            }],
+            root_idx: 0,
+            root_level: 1,
+        }
+    }
+
+    fn work_leaf(
+        parent: usize,
+        entries: Vec<(u32, u64)>,
+        rec_start: u32,
+        centroid: Vec<f32>,
+    ) -> WorkLeaf {
+        let entries = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, (doc_order, doc_id))| WorkEntry {
+                doc_order,
+                staged_row: doc_order,
+                doc_id,
+                rec_idx: rec_start + i as u32,
+            })
+            .collect();
+        WorkLeaf {
+            parent: Some(parent),
+            centroid,
+            entries,
+            alive: true,
+        }
+    }
+
+    #[test]
+    fn trailing_underfull_partition_merges_into_held_leaf() {
+        let dim = 2;
+        let metric = izzydb::config::DistanceMetric::L2Squared;
+        let (min_leaf, max_leaf) = (4, 12);
+        let mut tree = single_internal_tree(dim);
+        let mut vec_out = Vec::new();
+        let mut doc_out = Vec::new();
+        let mut final_leaf_order = Vec::new();
+        let mut carry: Vec<PendingEntry> = Vec::new();
+        let mut pending_leaf: Option<PendingLeaf> = None;
+
+        // Non-final partition with one legal leaf and no carry: the leaf must
+        // be held back as `pending_leaf`, not flushed.
+        let vectors0: Vec<f32> = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let leaf0 = work_leaf(
+            0,
+            vec![(0, 0), (1, 1), (2, 2), (3, 3)],
+            0,
+            vec![0.5, 0.5],
+        );
+        emit_repaired_leaves(
+            vec![leaf0],
+            &vectors0,
+            dim,
+            min_leaf,
+            false,
+            &mut carry,
+            &mut pending_leaf,
+            &mut vec_out,
+            &mut doc_out,
+            &mut tree,
+            &mut final_leaf_order,
+        )
+        .unwrap();
+        assert!(final_leaf_order.is_empty());
+        assert!(carry.is_empty());
+        assert_eq!(pending_leaf.as_ref().map(|p| p.entries.len()), Some(4));
+
+        // Final partition containing only an underfull leaf (2 entries): it
+        // becomes carry and merges into the held leaf.
+        let vectors1: Vec<f32> = vec![2.0, 0.0, 3.0, 0.0];
+        let leaf1 = work_leaf(0, vec![(10, 10), (11, 11)], 0, vec![2.5, 0.0]);
+        emit_repaired_leaves(
+            vec![leaf1],
+            &vectors1,
+            dim,
+            min_leaf,
+            true,
+            &mut carry,
+            &mut pending_leaf,
+            &mut vec_out,
+            &mut doc_out,
+            &mut tree,
+            &mut final_leaf_order,
+        )
+        .unwrap();
+        assert_eq!(carry.len(), 2);
+        assert!(pending_leaf.is_some());
+
+        finish_trailing_carry(
+            &mut carry,
+            &mut pending_leaf,
+            dim,
+            metric,
+            min_leaf,
+            max_leaf,
+            &mut vec_out,
+            &mut doc_out,
+            &mut tree,
+            &mut final_leaf_order,
+        )
+        .unwrap();
+
+        assert!(carry.is_empty());
+        assert!(pending_leaf.is_none());
+        assert_eq!(final_leaf_order.len(), 1);
+        assert_eq!(tree.leaves.len(), 1);
+        assert_eq!(tree.leaves[0].entries.len(), 6);
+        assert_eq!(doc_out.len(), 6 * 8);
+        assert_eq!(vec_out.len(), 6 * dim * 4);
+        let orders: Vec<u64> = tree.leaves[0]
+            .entries
+            .iter()
+            .map(|e| e.row_id.raw())
+            .collect();
+        assert_eq!(orders, vec![0, 1, 2, 3, 10, 11]);
+    }
+
+    #[test]
+    fn final_partition_without_carry_flushes_held_and_candidate() {
+        let dim = 2;
+        let (min_leaf, max_leaf) = (4, 12);
+        let mut tree = single_internal_tree(dim);
+        let mut vec_out = Vec::new();
+        let mut doc_out = Vec::new();
+        let mut final_leaf_order = Vec::new();
+        let mut carry: Vec<PendingEntry> = Vec::new();
+        let mut pending_leaf: Option<PendingLeaf> = None;
+
+        let vectors0: Vec<f32> = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let leaf0 = work_leaf(
+            0,
+            vec![(0, 0), (1, 1), (2, 2), (3, 3)],
+            0,
+            vec![0.5, 0.5],
+        );
+        emit_repaired_leaves(
+            vec![leaf0],
+            &vectors0,
+            dim,
+            min_leaf,
+            false,
+            &mut carry,
+            &mut pending_leaf,
+            &mut vec_out,
+            &mut doc_out,
+            &mut tree,
+            &mut final_leaf_order,
+        )
+        .unwrap();
+
+        let vectors1: Vec<f32> = vec![2.0, 0.0, 3.0, 0.0, 2.0, 2.0, 3.0, 3.0];
+        let leaf1 = work_leaf(
+            0,
+            vec![(10, 10), (11, 11), (12, 12), (13, 13)],
+            0,
+            vec![2.5, 1.5],
+        );
+        emit_repaired_leaves(
+            vec![leaf1],
+            &vectors1,
+            dim,
+            min_leaf,
+            true,
+            &mut carry,
+            &mut pending_leaf,
+            &mut vec_out,
+            &mut doc_out,
+            &mut tree,
+            &mut final_leaf_order,
+        )
+        .unwrap();
+        assert!(carry.is_empty());
+        assert!(pending_leaf.is_none());
+        assert_eq!(final_leaf_order.len(), 2);
+        assert_eq!(tree.leaves.len(), 2);
+        assert_eq!(doc_out.len(), 8 * 8);
+        assert_eq!(vec_out.len(), 8 * dim * 4);
+
+        finish_trailing_carry(
+            &mut carry,
+            &mut pending_leaf,
+            dim,
+            izzydb::config::DistanceMetric::L2Squared,
+            min_leaf,
+            max_leaf,
+            &mut vec_out,
+            &mut doc_out,
+            &mut tree,
+            &mut final_leaf_order,
+        )
+        .unwrap();
+        assert_eq!(final_leaf_order.len(), 2);
+        assert_eq!(doc_out.len(), 8 * 8);
     }
 }
