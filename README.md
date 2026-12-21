@@ -2,14 +2,13 @@
 
 An embedded, RocksDB-backed hybrid search engine in Rust for vector, full-text, and filtered queries.
 
-- **Segmented storage:** Append-only segments (`RowId = (SegmentId, LocalId)`) with in-place merge-operator attribute updates and copy-on-write fallback for vector/FTS changes, background compaction + rank-based forwarding, lazy ANN vacuuming, and RocksDB compaction filters.
-- **Vector search (optional):** Mutable global clustering tree over `RowId`s with RaBitQ quantization and optional exact reranking — or create a vectorless collection with `CollectionConfig::without_vectors()`.
-- **Attribute filtering & column ingest:** Typed attribute schemas with value-major per-segment inverted indexes, exact live counts, per-segment zone maps, leaf-colocated fixed-width filterable scalars with in-memory per-leaf/internal summaries, per-segment bit-sliced indexes for high-cardinality numeric ranges, zero-copy lazy row evaluation, opt-in chunk-scoped dictionary encoding and FSST compression for `String` columns in `cf_columns` (automatic high-cardinality/adaptive raw fallback, dictionary- and FSST-aware filter/facet/`ORDER BY`/`GROUP BY` acceleration, bounded `ColumnDictCache`/`ColumnFsstCache`), and lock-free whole-column ingest and in-place document attribute updates (`patch` / same-vector `upsert` / `set_columns`) via RocksDB merge operators (vector or FTS changes copy-on-write).
-- **Full-text & hybrid:** Segment-keyed Block-Max MAXSCORE BM25 with unified v4 `FtsChunk` skip+posting chunks (`TfEncoding` compression, inline rare-term postings, segment-parallel MAXSCORE via `fts_parallel_segments`), stemming, phrase matching, and Reciprocal Rank Fusion hybrid search.
-- **Ranking, boosting & sorting:** Composable scoring expressions (filter boosts, saturation and decay attribute signals, additive and multiplicative combinators) and multi-key attribute sorting with index-order top-k early termination.
-- **Faceting:** Exact terms, ranges, stats, and histogram facets over filter, BM25, vector, and hybrid queries, with multi-select (disjunctive) faceting and O(values) unfiltered counts from maintained per-value counters.
-- **Group by:** Grouped search that collapses vector, BM25/`RankBy`, hybrid, and `ORDER BY` hits into the top groups of best hits (deduplicating chunked documents, top-N per category) with per-group aggregates, plus standalone `GROUP BY` aggregation (`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`) over single or composite scalar keys with explicit null-key policies.
-- **Persistent & accelerated:** Atomic RocksDB batch commits, per-CF table tuning (partitioned indexes, no Bloom on guaranteed-hit CFs, uncompressed `cf_columns`), a configurable shared block cache (`CollectionConfig::with_block_cache_bytes`), optional `direct_io` (`O_DIRECT`) and opt-in `io-uring` Cargo feature, and runtime-dispatched SIMD (`x86_64` AVX2/AVX-512, `aarch64` NEON).
+- **Segmented storage:** Append-only segments with in-place attribute updates (copy-on-write for vector/FTS changes), background compaction, and lazy vacuuming.
+- **Vector search (optional):** Mutable global clustering tree with RaBitQ quantization and exact reranking — or vectorless collections via `CollectionConfig::without_vectors()`.
+- **Filtering & columns:** Typed attributes with inverted indexes, zone maps, bit-sliced numeric ranges, optional dictionary/FSST string compression, and lock-free merge-operator column updates.
+- **Full-text & hybrid:** Block-Max MAXSCORE BM25 with stemming, phrase matching, segment-parallel scoring, and Reciprocal Rank Fusion.
+- **Ranking & sorting:** Composable scoring expressions (boosts, saturation, decay) and multi-key `ORDER BY` with early termination.
+- **Faceting & group by:** Exact terms, range, stats, and histogram facets (with multi-select), grouped search, and standalone `GROUP BY` aggregations.
+- **Persistent & fast:** Atomic RocksDB commits, tunable block cache, optional `O_DIRECT` / `io-uring`, and runtime-dispatched SIMD (AVX2, AVX-512, NEON).
 
 ## Workspace Crates
 
