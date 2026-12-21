@@ -34,25 +34,26 @@ IzzyDB is an embedded (in-process, no server) hybrid search engine library in Ru
 
 - Rust, edition 2024, Cargo workspace (`resolver = "3"`, members `crates/*`). Shared deps live in root `[workspace.dependencies]`.
 - `rocksdb` 0.23 (needs `libclang-dev` on Linux), `roaring` bitmaps, `bytemuck`, `thiserror`, `rayon`, `fsst-rs` (storage), `alyze` (text analysis).
-- `izzydb-bulk` also uses `arrow`/`parquet` 55.2, `clap`, `serde`.
+- `izzydb-bulk` also uses `arrow`/`parquet` 55.2, `clap`, `serde`, `serde_json`, `rayon`, `lz4_flex`, and `memmap2`.
 - Hand-written SIMD with runtime dispatch: `simd/{x86,aarch64,scalar}.rs` in `izzydb-fts` and `izzydb-rabitq`, plus `izzydb-core/src/simd.rs`.
 - Cargo features: `io-uring` (storage, bulk, bench), `fts-cjk` (core, fts, izzydb).
 
 ## Crate map (dependency order, bottom up)
 
-- `izzydb-core` — `CollectionConfig`/`TreeConfig`/`SegmentConfig` (`config.rs`), `TreeError`/`Result` (`error.rs`), schema (`schema/`), `Filter` AST + validation (`filter.rs`), `RankBy`/`OrderBySpec` (`rank.rs`), facet and group-by spec types, metrics, `RowSet`, k-means, SIMD distance kernels.
+- `izzydb-core` — `TreeConfig`/`SegmentConfig` (`config.rs`), `CollectionConfig` (`schema/config.rs`), `TreeError`/`Result` (`error.rs`), schema (`schema/`), `Filter` AST + validation (`filter.rs`), `RankBy`/`OrderBySpec` (`rank.rs`), facet and group-by spec types, metrics, `RowSet`, k-means, SIMD distance kernels.
 - `izzydb-fts` — analyzer, posting/position block formats (`block/`), BM25, MAXSCORE engine (`maxscore/`).
 - `izzydb-rabitq` — RaBitQ quantizer and SIMD scoring.
 - `izzydb-codec` — keyspace layout and binary encodings: keys (`keys.rs`, including chunk-dictionary and chunk-FSST keys), order-preserving scalars (`ordered.rs`), postings, segment metadata, packed rows (`row/`).
-- `izzydb-storage` — RocksDB wrapper: CF names and open (`storage/mod.rs`), CF tuning (`cf_options.rs`), compaction filters, atomic write transactions (`storage/tx/`), ANN node formats (`node/`), column blocks, chunk dictionaries, and chunk FSST tables (`column/`), BSI, vector/RaBitQ chunks. Re-exports `izzydb-codec` as `codec`.
+- `izzydb-storage` — RocksDB wrapper: CF names and open (`storage/mod.rs`), CF tuning (`cf_options.rs`), compaction filters, atomic write transactions (`storage/tx/`), read caches (`column_dict_cache.rs`, `column_fsst_cache.rs`, `rabitq_cache.rs`), ANN node formats (`node/`), column blocks, chunk dictionaries, and chunk FSST tables (`column/`), BSI, vector/RaBitQ chunks. Re-exports `izzydb-codec` as `codec`.
 - `izzydb` — the engine:
   - `collection/` — public `Collection` API split by concern: `write.rs` (upsert/patch/delete/by-filter), `read.rs` (get, vector `search`), `query.rs` (BM25, hybrid, `order_by`), `facets.rs`, `explain.rs` (`explain`, `run_with_trace`), `maintenance.rs` (compact, vacuum, maintenance), `types.rs` (`Document`, `HybridSearchOptions`, …).
   - `planner/` (`pub(crate)`) — logical → physical plans, cost/estimates, `explain` output, `test_hooks.rs`.
-  - `search/` (ANN traversal, filtered search, rerank), `filter_plan/` (filter execution over postings/columns/BSI), `fts_index/`, `rank_eval/`, `order_by.rs`, `facet/` (`strat_*.rs` strategies), `group_by/`.
+  - `search/` (ANN traversal, filtered search, rerank), `filter_plan/` (filter execution over postings/columns/BSI), `fts_index/`, `rank_eval/`, `order_by.rs` (also `Collection::query_ordered*`), `facet/` (`strat_*.rs` strategies), `group_by/` (also `Collection::group_by` and `*_grouped`).
   - `segments.rs`, `compaction.rs`, `column_ingest/` (merge-operator whole-column ingest + point writes), `tree/` (ANN tree + split/rebalance), `lire.rs`, `columns.rs`, `bsi.rs`, `attr_index.rs`.
   - `verify/` — exhaustive invariant checker behind `Collection::verify_invariants`.
-- `izzydb-bulk` — offline Parquet importer/appender building external SSTs; `izzydb-import` CLI in `src/bin/`.
-- `izzydb-bench` (`publish = false`) — one benchmark per file in `src/bin/*_bench.rs`, shared helpers in `src/lib.rs`.
+- `izzydb-bulk` — offline Parquet importer/appender building external SSTs; partitioned external-scatter ANN tree builder (`tree_builder/partition.rs`) emits dense leaf-ordered vectors/doc-ids for sequential SST emission; `izzydb-import` CLI in `src/bin/`.
+- `izzydb-bench` (`publish = false`) — one benchmark per file in `src/bin/*_bench.rs` (plus `src/bin/fts_bench_gen.rs` dataset generator), shared helpers in `src/lib.rs`.
+- `tools/bigann/` (outside workspace) — BIGANN benchmark Python adapter (`izzydb_ann.py`, `izzydb.yaml`, shell scripts) and standalone `izzydb_runner/` crate (has its own `[workspace]`; build via `tools/bigann/build_runner.sh`). See `tools/bigann/README.md`.
 
 Docs: `docs/guide/` (numbered user guide, index in `docs/guide/README.md`), `docs/architecture/` (internals; `key-encoding.md` is the on-disk format spec), `docs/perf/` (dated perf write-ups), `docs/plans/` (dated plans).
 
@@ -67,7 +68,7 @@ cargo run --release -p izzydb-bench --bin <name>_bench
 cargo run --release -p izzydb-bulk --bin izzydb-import -- --help
 ```
 
-CI does not run `cargo fmt` or Clippy; run Clippy yourself. Always run benches with `--release`.
+CI does not run `cargo fmt` or Clippy; run Clippy yourself. Always run benches with `--release`. Root `--workspace` commands do not cover `tools/bigann/izzydb_runner` (its own workspace).
 
 ## Conventions
 
