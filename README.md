@@ -1,6 +1,6 @@
 # IzzyDB
 
-An embedded hybrid search engine in Rust. Keep vectors, full-text indexes, and typed attributes in one persistent library — no server required — and query them together.
+An embedded, RocksDB-backed hybrid search engine in Rust. Keep vectors, full-text indexes, and typed attributes in one persistent library — no server required — and query them together.
 
 - **Vector search:** Approximate nearest-neighbor search with exact reranking, filtered vector search, and support for vectorless collections (`CollectionConfig::without_vectors()`).
 - **Full-text search:** BM25 relevance with Unicode word segmentation (plus optional CJK tokenizers via the `fts-cjk` feature), pre-tokenized arrays, stemming, stopword removal, ASCII folding, phrase matching, and prefix/autocomplete queries.
@@ -8,8 +8,8 @@ An embedded hybrid search engine in Rust. Keep vectors, full-text indexes, and t
 - **Structured filters:** Typed attributes (strings, integers, floats, booleans, arrays) with equality, range, set membership, null checks, token/phrase predicates, and arbitrary boolean combinations.
 - **Ranking & sorting:** Composable relevance expressions — multi-field weights, boosts, saturation, decay — and multi-key `ORDER BY` with early termination.
 - **Facets & analytics:** Exact terms, range, stats, and histogram facets (including disjunctive multi-select), grouped search, and standalone `GROUP BY` aggregations.
-- **Built for real workloads:** Crash-safe atomic persistence, in-place attribute updates without rewriting vectors or text, background compaction and lazy vacuuming, optional dictionary/FSST string compression, and parallel offline Parquet bulk import/append with a CLI.
-- **Fast by default:** SIMD-accelerated vector and text scoring on x86 and ARM, tunable memory caching, and optional direct I/O.
+- **Built for real workloads:** Crash-safe atomic RocksDB persistence, in-place attribute updates without rewriting vectors or text, background compaction and lazy vacuuming, optional dictionary/FSST string compression, and parallel offline Parquet bulk import/append with a CLI.
+- **Fast by default:** Runtime-dispatched SIMD (AVX2, AVX-512, NEON) for vector search and text scoring, tunable block cache, and optional `O_DIRECT` / `io-uring`.
 
 ## Workspace Crates
 
