@@ -20,9 +20,11 @@ harness against IzzyDB without Docker.
     shard of a Parquet dataset while preserving original `id`s.
   - `compute-gt`: computes exact L2-squared top-k ground truth for a shard
     (with optional parent-GT cross-check).
-- `izzydb.yaml` — benchmark algorithm definitions (`beam_width`, `rerank`
-  sweeps).
-- `build_runner.sh` — builds `izzydb_runner` into `target/release/`.
+- `izzydb.yaml` — benchmark algorithm definitions (`base` beam/rerank sweeps
+  and a `high-recall` preset with large leaves, replication, adaptive
+  probing, and centroid-graph routing).
+- `build_runner.sh` — builds `izzydb_runner` into `target/release/`
+  (`IZZYDB_FEATURES=io-uring` enables async reads).
 - `run.sh` — syncs the adapter/YAML into the benchmark checkout, prepares the
   dataset, and runs `run.py --nodocker`.
 - `plot.sh` — plots recall/QPS and copies the adapter/YAML into the checkout.
@@ -100,13 +102,38 @@ IZZYDB_INDEX_DIR=/path/to/izzydb-indices \
 
 `izzydb.yaml` sweeps:
 
-- `beam_width` — clusters kept per tree level.
+- `beam_width` — clusters kept per tree level (legacy leaf probe budget).
 - `rerank` — exact full-vector rescoring candidate count (`0` disables).
-- Optional `routing_probe_expand` — internal-node routing expansion factor.
+- Optional `nprobe` — explicit leaf probe budget, decoupled from routing.
+- Optional `routing_probe_expand` and `routing_probe_expand_max_extra` —
+  fallback internal-node routing expansion and cap.
+- Optional `centroid_beam_scale` — intermediate routing beam as a fraction of
+  `nprobe`.
+- Optional `centroid_prune_eps` — SPANN-style centroid distance pruning.
+- Optional `adaptive_probing` — staged leaf probing with early stop.
+- Optional `centroid_graph` — route through the persisted centroid graph.
 
 Build parameters can be added to the YAML `args` dict: `fill_factor`,
 `train_sample`, `memory_mb`, `threads`, `max_leaf_size`, `min_leaf_size`,
-`enable_lire`.
+`enable_lire`, `large_scale`, `max_replicas`, `boundary_epsilon`,
+`soar_lambda`, `enable_rng_pruning`, and `centroid_graph` (passed through to
+`serve`, which builds and persists the graph on startup if requested and
+missing).
+
+## Runner tools
+
+`izzydb_runner` also exposes standalone commands for large-dataset runs
+(`izzydb_runner --help` prints all flags):
+
+- `shard-parquet` — extract one deterministic shard
+  (`splitmix64(id) % num_shards`) while preserving original `id`s.
+- `compute-gt` — brute-force exact L2-squared top-k ground truth for a shard,
+  with optional `--parent-gt` cross-check against full-dataset GT.
+- `bench` — run warmup + repeated query sweeps over an existing collection and
+  emit JSON recall/latency stats (including optional `--profile-stages` and
+  filtered parent-GT recall).
+- `build-graph` — build and persist the centroid-graph sidecar for an existing
+  collection.
 
 ## Supported today
 

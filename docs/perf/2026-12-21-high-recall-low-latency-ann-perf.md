@@ -1,8 +1,9 @@
 # High-Recall, Low-Latency ANN — Implementation Measurements (2026-12-21)
 
-Implements `docs/plans/2026-12-21-high-recall-low-latency-ann-plan.md` (Phases 1–4, plus the
-Phase 5 centroid graph in-memory). This note records only measurements actually taken in the
-implementation environment; the plan's `deep-1B` acceptance gates were **not** run (see
+Implements `docs/plans/2026-12-21-high-recall-low-latency-ann-plan.md` (Phases 1–5, with the
+centroid graph persisted as a compact sidecar). This note records measurements actually taken
+in the implementation environment; follow-up optimizations and Deep1B shard-0 query results
+are in the last section. The full `deep-1B` build acceptance gates were **not** run here (see
 "Not measured" below).
 
 ## What shipped
@@ -17,20 +18,26 @@ implementation environment; the plan's `deep-1B` acceptance gates were **not** r
   read path (rebuilt at open/after commits; `upsert_node` covers same-fanout updates).
 - **Phase 3 (leaves):** `TreeConfig::large_scale` (leaves 256/1024, fanout 64/256),
   two-stage bulk build hardened (skeleton stops at ≥16 samples/leaf; training sample floor
-  2M bounded by memory; partition/`repair` splits use actual vectors), RaBitQ
-  `f_error`/`g_error` lower-bound factors with leaf-scan pruning and error-bound batched
-  rerank. `f_error` is derived on the fly from stored `(res_norm_sq, scale)` — algebraically
-  identical to storing it per slot — so the leaf on-disk format stays v3 (no 32-wide
-  transposed-nibble relayout; see the execution report).
+  2M bounded by memory; partition/`repair` splits use actual vectors; two bounded Lloyd
+  refinement iterations over actual vectors), RaBitQ `f_error`/`g_error` lower-bound
+  factors with leaf-scan pruning and error-bound batched rerank. Round 2 superseded the
+  initial "keep v3 leaf layout" choice with `LEAF_FORMAT_VERSION = 4`: 32-wide
+  transposed-nibble Fastscan codes plus stored per-slot `f_error`, with v3 blobs still
+  readable.
 - **Phase 4 (replication):** `boundary_epsilon`/`soar_lambda`/RNG-pruned secondary selection
   shared by online inserts and both bulk emission paths, `AnnMeta` v2
   (`num_leaf_entries`, `max_replicas`; v1 51-byte records still decode), primary-only
   `cf_vector_chunks`, query-time `RowId` dedup in all regimes, relaxed
   `verify_tree_invariants` (per-leaf uniqueness, global replica bounds, entry total).
-- **Phase 5 (graph):** in-memory `CentroidGraph` (greedy beam insertion, degree 32) over
-  leaf centroids, built via `Collection::build_centroid_graph()` /
-  `ClusteringTree::build_centroid_graph()` and routed with `with_centroid_graph(true)`.
-  Not persisted; rebuild after open (tree traversal remains the fallback/source of truth).
+  Bulk import selects replicas in parallel, spills them through `ExternalSorter`, and
+  merge-joins per leaf during SST emission; `bulk_append` appends replicas in RAM with
+  per-leaf uniqueness sets.
+- **Phase 5 (graph):** `CentroidGraph` (greedy beam insertion, degree 32, `f16` centroids
+  + flat fixed-stride adjacency) over leaf centroids, built via
+  `Collection::build_centroid_graph()` and routed with `with_centroid_graph(true)`.
+  Persisted as the `default["\x01centroid_graph"]` sidecar, reloaded on open, and deleted
+  atomically by tree-structurally-changing commits (a stale graph falls back to tree
+  traversal; tree traversal remains the source of truth).
 
 ## Measured on this machine
 
@@ -135,13 +142,43 @@ for unpruned scans on this CPU.
   its `rot_res`/`padded_dim` parameters for call-site compatibility. Fastscan bench
   kept-fractions measured under the old calibration (above) predate this fix.
 
+## Follow-up optimizations and Deep1B shard-0 measurements (2026-12-22)
+
+Two follow-up PRs (#72, #73) built on the above without further on-disk format changes:
+
+- **v4 Fastscan fixes (#72):** fixed `dim=96` query-value preparation where `rot_diff` was
+  left zero, skipped v3 bit-plane packing on v4 leaves, and added a `dim=96` L2/Cosine
+  high-recall regression test.
+- **Linear-scan leaf search (#72):** replaced per-leaf candidate partitioning with a running
+  `KthTracker` max-heap, lazy in-place candidate compaction by lower bound, closest-centroid
+  scan order with sorted `MultiGet` fetches, right-sized candidate capacity, a single
+  deduplication pass, and guard rails on the Fastscan SIMD reserve under pruning.
+- **Deep1B shard-0 result (#72):** `graph_nprobe128` Recall@10 rose from `0.1261` to
+  `0.9567`; p50 latency dropped from `3.1031 ms` to `1.4688 ms` and p99 from `9.0023 ms`
+  to `2.0471 ms`. Measured with 10,000 queries, warmup 1000, reps 3, concurrency 1;
+  spread across configs ≤ 2.48%, zero duplicate results. Exact shard GT cross-check against
+  official top-100 GT: 15,667 matched, 0 mismatches, 0 ties.
+- **Fastscan + routing + rerank (#73):** fused AVX-512 Fastscan query-value preparation
+  without materializing the rotated difference, stack-resident LUT, 512-bit inner loop
+  scoring four subquantizers per shuffle, and guarded candidate collection; new `f16` batch
+  distance kernels (AVX-512F, AVX2+FMA+F16C, scalar fallback) and `f16` flat-tree centroids
+  with dense child indices plus a bounded top-k heap; per-candidate rerank lower-bound
+  pruning, two-phase coalesced exact-vector fetch in ≤256-row sorted waves, bounded top-k
+  max-heap reranking, and segment-snapshot reuse.
+- **Deep1B shard-0 result (#73):** `tree_nprobe256_adaptive` with centroid graph disabled
+  reached Recall@10 `0.9517`, p50 `0.9898 ms`, p99 `2.3891 ms` — meeting the recall ≥ 0.95,
+  p50 ≤ 1.00 ms, p99 ≤ 3.00 ms targets. Headline p50 improved from `1.4543 ms` baseline
+  (−31.94%). Measured on the existing Deep1B shard collection query-only: 10,000 queries,
+  warmup 1000, reps 3, concurrency 1, single-core pinned, 4096 MB block cache; headline p50
+  spread 1.10%, 0 duplicates, all configs spread ≤ 3.30%.
+
 ## Not measured
 
-- **deep-10M / deep-1B gates** (recall ≥ 0.95 @ ≤ 2.0 ms p50, ≤ 1 GiB routing RAM,
-  ≤ 550 GiB disk): not run. The pre-converted 1B parquet exists at
-  `/mnt/games/parquet/deep1b/`, but this host has ~349 GiB free disk — below the ~500 GiB
-  baseline index footprint — so a 1B build cannot be produced here. The runner flags are
-  wired (`tools/bigann/izzydb.yaml` `high-recall` group; `--large-scale`,
-  `--max-replicas`, `--boundary-epsilon`, `--soar-lambda`, `--centroid-graph`,
-  `--nprobe`-style query params; `IZZYDB_FEATURES=io-uring` for async reads) for a host
-  with sufficient disk.
+- **Full deep-10M / deep-1B build gates** (recall ≥ 0.95 @ ≤ 2.0 ms p50, ≤ 1 GiB routing
+  RAM, ≤ 550 GiB disk): a full 1B build was not produced here. The pre-converted 1B parquet
+  exists at `/mnt/games/parquet/deep1b/`, but this host has ~349 GiB free disk — below the
+  ~500 GiB baseline index footprint. The runner flags are wired (`tools/bigann/izzydb.yaml`
+  `high-recall` group; `--large-scale`, `--max-replicas`, `--boundary-epsilon`,
+  `--soar-lambda`, `--centroid-graph`, `--nprobe`-style query params;
+  `IZZYDB_FEATURES=io-uring` for async reads) for a host with sufficient disk. The Deep1B
+  shard-0 results above used an existing prebuilt collection query-only.

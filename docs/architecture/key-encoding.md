@@ -46,7 +46,7 @@ Implementation sources:
 | `cf_vectors` | `row_id` (`u64` BE, 8 B) | `[f32; dim]` LE | `None` | No Bloom; two-level index; 16 KiB data blocks + intra-block hash; open/unsealed segments only (deleted on seal into `cf_vector_chunks`) |
 | `cf_vector_chunks` | `seg` BE \|\| `chunk` BE (8 B) | `VectorChunk` (§4.11, 64-row slab) | `None` | No Bloom; two-level index; 16 KiB blocks; `chunk = local / 64`; sealed segments only |
 | `cf_rabitq_codes` | `seg` BE \|\| `chunk` BE (8 B) | `RabitqChunk` (§4.12, 256-row slab) | `None` | No Bloom; two-level index; 4-bit rotated residuals relative to the global `routing_ref`; sealed segments only |
-| `cf_leaf_entries` | `leaf_id` (`u32` BE, 4 B) | `PackedLeafNode` v3 (§4.3) | `None` | No Bloom; two-level index; 32 KiB data blocks (one posting-list leaf per block); stores `row_ids` + `stale_hint` + trailing `LeafAttrBlock` |
+| `cf_leaf_entries` | `leaf_id` (`u32` BE, 4 B) | `PackedLeafNode` v4 (§4.3), v3 read-compatible | `None` | No Bloom; two-level index; 32 KiB data blocks (one posting-list leaf per block); stores `row_ids` + `stale_hint` + trailing `LeafAttrBlock` |
 | `cf_node_summaries` | `node_id` (`u32` BE, 4 B) | `NodeSummary` v1 (§4.9) | `None` | Leaf and internal min/max/presence/equality-bitset rollups; loaded into RAM at open |
 | `cf_bsi` | `seg` BE \|\| `attr_id` BE \|\| `chunk` BE \|\| `plane` (11 B) | `[u64; 1024]` LE (8,192 B) or base record | Default (Snappy) | Per-segment bit-sliced ordered numeric ranges; plane `0xFE` = base+width, `0xFF` = presence |
 | `cf_attr_postings` | `attr_id` BE \|\| `tag` \|\| `encoded_val` \|\| `seg` BE | `SegPosting` (§4.2); merge operands `SegPostingPatch` (§4.13) | `None` | **Value-major**, Bloom 10 bpk, prefix extractor 3 B (`attr_id \|\| tag`); merge operator `izzydb_seg_posting_patch_v1` |
@@ -120,7 +120,7 @@ Slot-indexed RaBitQ leaf layout (`LEAF_HEADER_LEN = 24` B):
 - **v3 body order:** `live_mask` | `row_ids[padded8]` | 8-wide tiled 1-bit codes | `res_norm_sqs[padded8]` | `scales[padded8]` | `centroid[dim]` | `rotated_centroid[padded_dim]` | `popcounts[padded8]` | `attr_block` (no `f_errors`; derived on the fly at scoring time). `encode` always emits v4; `decode` transposes either layout back to the in-memory 8-wide tiled representation, so online slot updates stay O(words) per slot.
 - A slot is **effective** iff `live_mask[slot]` is set and `liveness.is_live(resolve(row_ids[slot]))` after resolving forwarding segments.
 - `PackedInternalNode` headers carry `INTERNAL_FORMAT_VERSION = 3` at byte `12` and a `has_rabitq` flag at byte `13`; in addition to full `f32` child centroids, internal nodes append 8-wide tiled 1-bit RaBitQ routing codes, code popcounts, squared residual norms (`res_norm_sq`), and scale factors for every child centroid, encoded relative to the global `routing_ref` in `default[\x01routing_ref]`. Older collections fail clearly on open instead of being misread.
-- The optional centroid-graph sidecar lives at `default["\x01centroid_graph"]` (`"IZCG"` magic, version 1: dim/metric/degree/n, `f16` centroids, flat fixed-stride adjacency). Structurally-changing transaction commits delete it atomically; see [search-path.md](search-path.md).
+- The optional centroid-graph sidecar lives at `default["\x01centroid_graph"]` (`"IZCG"` magic, version 1: dim/metric/degree/n, `f16` centroids, flat fixed-stride adjacency). It is loaded on open when its dim/metric match, and structurally-changing transaction commits delete it atomically; see [search-path.md](search-path.md).
 
 ### 4.4 `ColumnBlock` (`cf_columns`)
 

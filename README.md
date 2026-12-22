@@ -2,7 +2,7 @@
 
 An embedded, RocksDB-backed hybrid search engine in Rust. Keep vectors, full-text indexes, and typed attributes in one persistent library — no server required — and query them together.
 
-<- **Vector search:** Approximate nearest-neighbor search with exact reranking, filtered vector search, and support for vectorless collections (`CollectionConfig::without_vectors()`). Billion-scale deployments can use `TreeConfig::large_scale(dim, metric)` (posting-list leaves, shallower tree, boundary/SOAR multi-assignment) with decoupled `nprobe`/routing-beam search, centroid pruning, adaptive probing, error-bound reranking, and an optional in-memory centroid graph (`SearchOptions::auto(k)`, `Collection::build_centroid_graph()`).
+- **Vector search:** Approximate nearest-neighbor search with exact reranking, filtered vector search, and support for vectorless collections (`CollectionConfig::without_vectors()`). Billion-scale deployments can use `TreeConfig::large_scale(dim, metric)` (posting-list leaves, shallower tree, boundary/SOAR multi-assignment) with Fastscan v4 leaf scoring, decoupled `nprobe`/routing-beam search over `f16` flat-tree centroids, centroid pruning, adaptive probing, error-bound reranking, and an optional persisted centroid graph (`SearchOptions::auto(k)`, `Collection::build_centroid_graph()`).
 - **Full-text search:** BM25 relevance with Unicode word segmentation (plus optional CJK tokenizers via the `fts-cjk` feature), pre-tokenized arrays, stemming, stopword removal, ASCII folding, phrase matching, and prefix/autocomplete queries.
 - **Hybrid search:** Combine vector and BM25 results with Reciprocal Rank Fusion and tunable weights, optionally in a single request with facets.
 - **Structured filters:** Typed attributes (strings, integers, floats, booleans, arrays) with equality, range, set membership, null checks, token/phrase predicates, and arbitrary boolean combinations.
@@ -13,12 +13,12 @@ An embedded, RocksDB-backed hybrid search engine in Rust. Keep vectors, full-tex
 
 ## Workspace Crates
 
-- [`izzydb-core`](crates/izzydb-core) — configuration, error types, schema & filter AST, `RankBy` AST, distance metrics, SIMD vector kernels, and balanced 2-means clustering.
+- [`izzydb-core`](crates/izzydb-core) — configuration, error types, schema & filter AST, `RankBy` AST, distance metrics, SIMD vector kernels (including `f16` batch distance), and balanced 2-means clustering.
 - [`izzydb-fts`](crates/izzydb-fts) — text analyzer, 256-doc SoA posting/position blocks, and Block-Max MAXSCORE BM25 execution.
-- [`izzydb-rabitq`](crates/izzydb-rabitq) — 1-bit and 4-bit RaBitQ quantization, randomized FWHT rotation, AVX-512 query bit-packing, and SIMD leaf/chunk scoring.
+- [`izzydb-rabitq`](crates/izzydb-rabitq) — 1-bit and 4-bit RaBitQ quantization, randomized FWHT rotation, AVX-512 query bit-packing, and SIMD leaf/chunk scoring including v4 Fastscan transposed-nibble LUTs.
 - [`izzydb-codec`](crates/izzydb-codec) — keyspace layout and binary codecs: key builders, order-preserving scalar encodings, posting lists, segment metadata, and the packed row format.
-- [`izzydb-storage`](crates/izzydb-storage) — packed ANN node/column block, chunk-dictionary, and chunk-FSST formats and the RocksDB storage/transaction layer (re-exports `izzydb-codec` as `codec`).
-- [`izzydb`](crates/izzydb) — `Collection` (segments, compaction, column ingest, filtered & unfiltered vector search, BM25 & hybrid search, SPFresh LIRE reassignment, and structural invariant verification).
+- [`izzydb-storage`](crates/izzydb-storage) — packed ANN node/column block, chunk-dictionary, and chunk-FSST formats, the in-memory flat centroid arena and persisted centroid-graph sidecar, and the RocksDB storage/transaction layer (re-exports `izzydb-codec` as `codec`).
+- [`izzydb`](crates/izzydb) — `Collection` (segments, compaction, column ingest, filtered & unfiltered vector search with ANN profiling, BM25 & hybrid search, SPFresh LIRE reassignment, and structural invariant verification).
 - [`izzydb-bulk`](crates/izzydb-bulk) — parallel offline Parquet bulk importer and appender (`bulk_import`, `bulk_append`, `build_ssts`, `ingest_ssts`, and the `izzydb-import` CLI with `import`, `append`, and `columns`) building sorted external SSTs.
 
 ## Quick Start
@@ -285,16 +285,17 @@ You can also split SST generation and ingestion across machines with `build_ssts
 
 ### Architecture & Performance
 
-- [Key & Binary Encoding](docs/architecture/key-encoding.md) — v3 RocksDB column families, `RowId` / segment keys, `RowView` v3, `ColumnBlock`, chunk `ColumnDict` dictionaries and chunk `ColumnFsstTable` symbol tables, `SegPosting`, `FtsChunk` v4, merge-operator patch operands, and RaBitQ layouts.
+- [Key & Binary Encoding](docs/architecture/key-encoding.md) — v3 RocksDB column families, `RowId` / segment keys, `RowView` v3, `ColumnBlock`, chunk `ColumnDict` dictionaries and chunk `ColumnFsstTable` symbol tables, `SegPosting`, `FtsChunk` v4, merge-operator patch operands, and RaBitQ layouts including v4 Fastscan leaves.
 - [String Column Dictionary Query-Path Performance](docs/perf/2026-12-18-string-column-dict-query-perf.md) — read-locked dictionary caching, width-specialized block filters, chunk-grouped reads, and dictionary-aware `ORDER BY`/`GROUP BY`/faceting.
 - [FSST String Column Compression Performance](docs/perf/2026-12-19-fsst-string-column-perf.md) — `column_fsst_bench` raw vs dict vs FSST vs dict+FSST over 120k high-cardinality URLs: `cf_columns` bytes, seal throughput, and cold/warm equality, range, facet, `ORDER BY`, and `GROUP BY` latencies.
+- [High-Recall, Low-Latency ANN Performance](docs/perf/2026-12-21-high-recall-low-latency-ann-perf.md) — Fastscan v4 leaves, `f_error` lower-bound pruning, decoupled routing, `f16` flat-tree and Fastscan optimizations, bulk-build improvements, and Deep1B shard-0 recall/latency measurements.
 - [Search Traversal & Rerank Performance](docs/perf/2026-11-29-search-traversal-and-rerank.md) — `cf_vector_chunks`, v3 RaBitQ internal routing, 4-bit `RabitqScan`, flat frontier queue, AVX-512 query packing, and vectorized leaf filters on `filtered_10m`.
 - [Filtered Search Optimization Performance](docs/perf/2026-11-28-filtered-search-optimization.md) — combined RocksDB/postings/traversal/cluster-order changes, leaf-colocated scalar filters, opt-in BSI, and `filtered_10m` latency/recall results.
 - [Segments, Compaction & Vacuum](docs/architecture/segments-and-compaction.md) — append-only segment states, in-place and CoW updates, rank-based `RowId` forwarding, `vacuum_ann`, and compaction filters.
 - [Column Ingest & Merge Operators](docs/architecture/column-ingest.md) — `RowPatch`/`ColumnBlockPatch`/`SegPostingPatch` merge operands, publish-time `DocId` resolution, and unified BSI/leaf/posting consistency.
 - [Index Path](docs/architecture/index-path.md) — `SegmentStore`, `AnnIndex`, `AttributeIndex`, and `FtsIndex` atomic write coordination.
 - [Query Planner](docs/architecture/query-planner.md) — inspectable physical plans, per-segment-class access paths, adaptive switch points, and `explain`.
-- [Search Path](docs/architecture/search-path.md) — six filtered-search regimes (`ExactScan`, `RabitqScan`, `MaskedTraversal`, `PostFilter` with `PostingMembership` & `ColumnFilter`), v3 RaBitQ routing, and `RowResolver` output.
+- [Search Path](docs/architecture/search-path.md) — six vector-search regimes (`Unfiltered`, `Empty`, `ExactScan`, `RabitqScan`, `MaskedTraversal`, `PostFilter` with `PostingMembership` & `ColumnFilter`), decoupled `nprobe`/adaptive routing, v4 Fastscan leaves, centroid graph, and `RowResolver` output.
 - [Filtering & Inverted Index](docs/architecture/filtering-and-inverted-index.md) — unified attribute schemas, value-major per-segment postings, `0x06` live counts, `0x12` zone maps, and faceting.
 - [Full-Text Search Architecture](docs/architecture/fts-architecture.md) — unified `FtsChunk` v4 `(seg, chunk)` blocks, `TermRecord` v4, segment-parallel Block-Max MAXSCORE BM25, and hybrid RRF.
 - [SIMD Block-Max MAXSCORE & Data Layout](docs/architecture/blockmax-simd.md) — 256-slot block geometry, `DocLenBlock` & `FtsChunk` v4, compact `TfEncoding` / v3 posting layouts, and runtime-dispatched SIMD kernels.
@@ -306,6 +307,7 @@ You can also split SST generation and ingestion across machines with `build_ssts
 ## Breaking Changes (v3 Segmented Storage)
 
 - **On-disk format incompatible with v2:** databases must be recreated or re-imported.
+- **ANN leaf v4 (Fastscan):** new writes use `LEAF_FORMAT_VERSION = 4`; v3 blobs remain readable, and `AnnMeta` v2 still decodes v1 metadata, but older binaries cannot read v4 leaves.
 - **Optional embeddings & vectorless collections:** `Collection::upsert` and `Document.embedding` take/return `Option` embeddings (`Some(&vec)` / `Option<Vec<f32>>`); use `CollectionConfig::without_vectors()` and `BulkImportConfig::new_vectorless` when vectors are omitted.
 - **Search tuning knob:** `SearchOptions::with_exhaustive_cluster_threshold` is replaced by `SearchOptions::with_exact_scan_threshold` (default `4_096` vector rows).
 - **Bulk CLI subcommands:** `izzydb-import` now takes a subcommand: `izzydb-import import`, `izzydb-import append`, or `izzydb-import columns`.

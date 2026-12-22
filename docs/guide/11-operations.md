@@ -6,10 +6,10 @@ A collection is a RocksDB directory (`CURRENT`, `MANIFEST`, `.sst` files, `.log`
 
 ## Opening, closing, and concurrency
 
-- `Collection::open(path, config)` loads ANN internal nodes (`default[0x02]`) and node summaries, the `SegmentTable` snapshot, `zone_cache`, `routing_ref`, and `dropped_segments`.
+- `Collection::open(path, config)` loads ANN internal nodes (`default[0x02]`) and node summaries, builds the in-memory `FlatCentroidTree` routing arena, reloads a matching persisted centroid-graph sidecar (`default[\x01centroid_graph]`) when present, and loads the `SegmentTable` snapshot, `zone_cache`, `routing_ref`, and `dropped_segments`.
 - RocksDB holds an exclusive `LOCK` per process. Dropping `Collection` closes it.
-- Reads (`search`, `query`, `query_bm25`, `hybrid_search`, `query_ordered`, `order_by`, `facet`, grouped queries such as `search_grouped` / `group_by`, `get`, `get_batch`, `resolve_filter_doc_ids`, `explain`, `run_with_trace`, `column_ingest().build()`) take `&self` and run concurrently.
-- Writes (`upsert*`, `patch*`, `delete*`, `set_columns*`, `publish_columns`, `seal`, `compact`, `vacuum_ann`, `maintenance`, `compact_fts_stats`) take `&mut self`.
+- Reads (`search`, `search_with_ann_profile`, `query`, `query_bm25`, `hybrid_search`, `query_ordered`, `order_by`, `facet`, grouped queries such as `search_grouped` / `group_by`, `get`, `get_batch`, `resolve_filter_doc_ids`, `explain`, `run_with_trace`, `verify_ann_invariants`, `column_ingest().build()`) take `&self` and run concurrently.
+- Writes (`upsert*`, `patch*`, `delete*`, `set_columns*`, `publish_columns`, `seal`, `build_centroid_graph`, `compact`, `vacuum_ann`, `maintenance`, `compact_fts_stats`) take `&mut self`.
 
 ---
 
@@ -18,8 +18,9 @@ A collection is a RocksDB directory (`CURRENT`, `MANIFEST`, `.sst` files, `.log`
 IzzyDB v3 writes documents into an active append-only **segment** (`SegmentConfig::seal_rows`, default `65,536` rows per segment):
 
 - **Sealing (`col.seal()`):** Seals the current open segment early, freezing its postings and building per-segment columnar blocks (`cf_columns`) for columnar attributes (`SchemaEntry::is_columnar`) — including chunk dictionaries and/or FSST symbol tables for opted-in `String` attributes — plus `cf_bsi` planes when `bit_sliced_index` is enabled (unless `segment.defer_column_build = true`).
-- **ANN vacuum (`col.vacuum_ann(VacuumBudget)`):** Incrementally sweeps `cf_leaf_entries` from `ann_meta.vacuum_cursor`, dropping tombstoned entries, rewriting compaction-forwarded `RowId`s, and advancing `vacuum_epoch` once a full pass finishes so `Forwarding` segments can retire cleanly.
+- **ANN vacuum (`col.vacuum_ann(VacuumBudget)`):** Incrementally sweeps `cf_leaf_entries` from `ann_meta.vacuum_cursor`, dropping tombstoned entries (including replicated leaf entries), rewriting compaction-forwarded `RowId`s, merging underflowing leaves, and advancing `vacuum_epoch` once a full pass finishes so `Forwarding` segments can retire cleanly. With multi-assignment (`max_replicas > 1`), `stale_rows` is a conservative upper bound between passes and is reset to the exact observed stale-slot count when a full pass completes.
 - **Compaction (`col.compact(CompactionOptions)`):** Merges sealed segments whose tombstone ratio is at least `0.30` or live rows fall below `25%` of `seal_rows`, forwarding surviving `RowId`s in dense rank order and retiring obsolete segments once `vacuum_epoch` advances. RocksDB compaction filters then reclaim all dead segment keys asynchronously during SST compaction.
+- **Centroid graph (`col.build_centroid_graph()`):** Builds and persists the optional leaf-centroid routing graph for `SearchOptions::with_centroid_graph(true)`. Tree-structurally-changing commits delete the sidecar atomically; compaction and vacuum also drop the in-memory graph, so rebuild it after major churn.
 - **Combined housekeeping (`col.maintenance(MaintenanceOptions)`):** Builds deferred `cf_columns` (and `cf_bsi` when enabled) for sealed segments missing columns, triggers `vacuum_ann` when `stale_rows / (num_vectors + stale_rows) > vacuum_stale_ratio` (default `0.2`), compacts eligible segments, and tightens FTS bounds (`compact_fts_stats`) when segments were forwarded or retired. Merge operands from column ingest fold into base values during compaction.
 
 ```rust
@@ -61,7 +62,9 @@ Single-call mutations (`upsert`, `patch`, `patch_batch`, `delete`, `delete_batch
 
 ## Explaining a query
 
-`explain` shows the plan a request would run, without reading postings, rows or vectors. `run_with_trace` runs it and returns a `QueryOutput` alongside a `QueryTrace` describing what happened. Both take a `QueryRequest` (`Search`, `Rank`, `OrderBy`, `Hybrid`, `Facet`, `Filter`, or the grouped variants `SearchGrouped`, `RankGrouped`, `OrderByGrouped`, `HybridGrouped`, `GroupAggregate`). They are debugging tools: the methods are hidden from generated docs and the report format may change.
+`explain` shows the plan a request would run, without reading postings, rows or vectors. `run_with_trace` runs it and returns a `QueryOutput` alongside a `QueryTrace` describing what happened. Both take a `QueryRequest` (`Search`, `Rank`, `OrderBy`, `Hybrid`, `Facet`, `Filter`, or the grouped variants `SearchGrouped`, `RankGrouped`, `OrderByGrouped`, `HybridGrouped`, `GroupAggregate`). Vector plan headers include the resolved `nprobe`, `internal_beam`, and `rerank_cap` routing parameters. They are debugging tools: the methods are hidden from generated docs and the report format may change.
+
+For unfiltered vector queries, `search_with_ann_profile` additionally fills an `AnnSearchProfile` with per-stage timings and counters (see [Vector Search](04-vector-search.md#profiling-unfiltered-ann-searches)).
 
 ```rust
 use izzydb::{Filter, QueryRequest, SearchOptions};
@@ -98,7 +101,7 @@ let stats = col.verify_invariants()?;
 println!("{} docs across {} segments", stats.num_docs, stats.num_segments);
 ```
 
-`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_row_doc_ids` bijection, ANN and vector storage parity (or emptiness for vectorless collections), inverted postings / counts / zone maps, `cf_columns` logical values (merge operands folded, plus `ColumnDict` structure and dictionary-code bounds for dictionary-enabled strings, and `ColumnFsstTable` structure with slot-for-slot decode checks for FSST-enabled strings), `cf_bsi` structure when `bit_sliced_index` is enabled, leaf-colocated scalars and node summaries, and FTS parity. Intended for tests, post-import validation, or offline audits.
+`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_row_doc_ids` bijection, ANN and vector storage parity (one to `max_replicas` effective leaf entries per live vector, unique within a leaf; `AnnMeta.num_leaf_entries` and `stale_rows` consistency; or emptiness for vectorless collections), inverted postings / counts / zone maps, `cf_columns` logical values (merge operands folded, plus `ColumnDict` structure and dictionary-code bounds for dictionary-enabled strings, and `ColumnFsstTable` structure with slot-for-slot decode checks for FSST-enabled strings), `cf_bsi` structure when `bit_sliced_index` is enabled, leaf-colocated scalars and node summaries, and FTS parity. Intended for tests, post-import validation, or offline audits.
 
 ---
 
@@ -119,11 +122,12 @@ cargo run --release -p izzydb-bench --bin churn_bench
 cargo run --release -p izzydb-bench --bin column_ingest_bench
 cargo run --release -p izzydb-bench --bin column_dict_bench
 cargo run --release -p izzydb-bench --bin column_fsst_bench
+cargo run --release -p izzydb-bench --bin fastscan_leaf_bench -- --dim 96 --leaf-size 512
 ```
 
 `fts_ranked_bench` measures full-text matches on popular and rare terms, returning the top 250 by an integer attribute (`comment_count DESC`) over 10M vectorless documents. The first run generates `target/bench-data/fts_ranked_10000000.parquet`; later runs reuse it and load it with `bulk_import`. Each case is checked against a brute-force scan of the Parquet file. `--db-dir <path>` also keeps the imported collection between runs, `--rows <n>` changes the dataset size (one Parquet file per size), `--runs <n>` sets the number of timed queries per case, and `--case <label>` runs a single case (for example `--case popular`). To profile only the timed search loops, run it under `perf record -D -1 --control fifo:<ctl>,<ack>` with `PERF_CTL_FIFO=<ctl>` and `PERF_ACK_FIFO=<ack>` set, as with `fts_bench`.
 
-See [Segmented Storage v3 Performance Report](../perf/2026-11-23-segmented-storage-v3.md) for v3 baseline measurements, [String Column Dictionary Query-Path Performance](../perf/2026-12-18-string-column-dict-query-perf.md) for dictionary-encoded string query measurements, and [FSST String Column Compression Performance](../perf/2026-12-19-fsst-string-column-perf.md) for FSST compression and query measurements.
+See [Segmented Storage v3 Performance Report](../perf/2026-11-23-segmented-storage-v3.md) for v3 baseline measurements, [High-Recall, Low-Latency ANN Performance](../perf/2026-12-21-high-recall-low-latency-ann-perf.md) for Fastscan/routing/rerank and Deep1B shard measurements, [String Column Dictionary Query-Path Performance](../perf/2026-12-18-string-column-dict-query-perf.md) for dictionary-encoded string query measurements, and [FSST String Column Compression Performance](../perf/2026-12-19-fsst-string-column-perf.md) for FSST compression and query measurements.
 
 ---
 
