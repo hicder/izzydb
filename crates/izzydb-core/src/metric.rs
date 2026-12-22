@@ -129,6 +129,53 @@ pub fn search_distances_batch(
     }
 }
 
+/// Compute search distances from `a` to `count` contiguous `dim`-element `f16` centroids in
+/// `flat_f16` (IEEE-754 binary16 bits), writing `count` distances into `out`.
+#[inline]
+pub fn search_distances_batch_f16(
+    metric: DistanceMetric,
+    a: &[f32],
+    flat_f16: &[u16],
+    dim: usize,
+    out: &mut Vec<f32>,
+) {
+    if dim == 0 {
+        out.clear();
+        return;
+    }
+    assert_eq!(
+        flat_f16.len() % dim,
+        0,
+        "search_distances_batch_f16 requires flat_f16.len() to be a multiple of dim"
+    );
+    assert!(
+        a.len() >= dim,
+        "search_distances_batch_f16 query length {} < dim {dim}",
+        a.len()
+    );
+    let count = flat_f16.len() / dim;
+    out.clear();
+    out.resize(count, 0.0);
+    if count == 0 {
+        return;
+    }
+    match metric {
+        DistanceMetric::L2Squared => simd::l2_squared_batch_f16(a, flat_f16, dim, out),
+        DistanceMetric::Cosine => {
+            simd::dot_product_batch_f16(a, flat_f16, dim, out);
+            for value in out.iter_mut() {
+                *value = (1.0 - *value).max(0.0);
+            }
+        }
+        DistanceMetric::DotProduct => {
+            simd::dot_product_batch_f16(a, flat_f16, dim, out);
+            for value in out.iter_mut() {
+                *value = -*value;
+            }
+        }
+    }
+}
+
 /// Search distance against an unaligned little-endian `f32` byte slice.
 #[inline]
 pub fn search_distance_bytes(metric: DistanceMetric, a: &[f32], b_bytes: &[u8]) -> f32 {

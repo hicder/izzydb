@@ -293,16 +293,74 @@ fn test_flat_centroid_tree_parity_and_upsert() {
     assert_eq!(view.child_centroid(1, dim), &c(2.0)[..]);
     assert!(view.has_rabitq_codes());
     assert_eq!(view.child_codes_bytes().len(), 8 * words * 8);
+    assert!(flat.f16_usable);
+    let f16_expected: Vec<u16> = c(1.0)
+        .iter()
+        .chain(c(2.0).iter())
+        .map(|&x| f32_to_f16_bits(x))
+        .collect();
+    assert_eq!(view.child_centroids_f16(), &f16_expected[..]);
+    assert_eq!(view.child_dense_indices(), &[u32::MAX, u32::MAX]);
+    assert_eq!(flat.get_dense(0).child_ids(), &[7]);
+    assert_eq!(flat.get_dense(0).child_dense_indices(), &[1]);
+    assert_eq!(flat.root_dense_idx(7), Some(1));
     // Incremental same-fanout update path.
     node7.child_centroids[0..dim].copy_from_slice(&c(9.0));
     assert!(flat.upsert_node(7, &node7));
-    assert_eq!(flat.get(7).unwrap().child_centroid(0, dim), &c(9.0)[..]);
+    let updated_view = flat.get(7).unwrap();
+    assert_eq!(updated_view.child_centroid(0, dim), &c(9.0)[..]);
+    let updated_f16: Vec<u16> = c(9.0)
+        .iter()
+        .chain(c(2.0).iter())
+        .map(|&x| f32_to_f16_bits(x))
+        .collect();
+    assert_eq!(updated_view.child_centroids_f16(), &updated_f16[..]);
     // Fanout change requires rebuild.
     node7.upsert_child(30, 1, &c(3.0), dim);
     assert!(!flat.upsert_node(7, &node7));
     map.insert(7, node7);
     flat.rebuild(&map);
-    assert_eq!(flat.get(7).unwrap().child_ids(), &[10, 20, 30]);
+    let rebuilt = flat.get(7).unwrap();
+    assert_eq!(rebuilt.child_ids(), &[10, 20, 30]);
+    assert_eq!(rebuilt.child_centroids_f16().len(), 3 * dim);
+    assert_eq!(rebuilt.child_dense_indices(), &[u32::MAX, u32::MAX, u32::MAX]);
+}
+
+#[test]
+fn test_flat_centroid_tree_f16_usable_guard() {
+    use std::collections::HashMap;
+    let dim = 4;
+    let quantizer = RabitqQuantizer::new(dim, 42);
+    let words = quantizer.num_words();
+    let build_with = |scale: f32| {
+        let c: Vec<f32> = (0..dim).map(|i| (i as f32 + 1.0) * scale).collect();
+        let node = PackedInternalNode::from_children(
+            1,
+            None,
+            &[(10, 5, &c)],
+            dim,
+            DistanceMetric::L2Squared,
+        );
+        let mut map: HashMap<u32, PackedInternalNode> = HashMap::new();
+        map.insert(1, node);
+        FlatCentroidTree::build(&map, dim, words)
+    };
+    assert!(build_with(1.0).f16_usable);
+    assert!(!build_with(1e5).f16_usable);
+    assert!(!build_with(1e-5).f16_usable);
+    assert!(!build_with(f32::NAN).f16_usable);
+    // An out-of-range upsert disables the f16 path until a rebuild.
+    let mut flat = build_with(1.0);
+    let far: Vec<f32> = vec![1e5; dim];
+    let far_node = PackedInternalNode::from_children(
+        1,
+        None,
+        &[(10, 5, &far)],
+        dim,
+        DistanceMetric::L2Squared,
+    );
+    assert!(flat.upsert_node(1, &far_node));
+    assert!(!flat.f16_usable);
 }
 
 #[test]
