@@ -1,11 +1,17 @@
 //! Rust side of the BIGANN benchmark adapter for IzzyDB.
 //!
-//! Two commands:
+//! Commands:
 //!   * `build`  converts a BIGANN `.fbin`/`.u8bin` file into a Parquet file and
 //!     bulk-imports it into an IzzyDB collection, or bulk-imports an
 //!     existing Parquet file directly (`--parquet`).
 //!   * `serve`  keeps a collection open and answers batched k-NN queries over
 //!     stdin/stdout using a small binary protocol.
+//!   * `build-graph` builds and persists the centroid-graph sidecar.
+//!   * `bench` runs warmup + repeated query sweeps and reports recall/latency JSON.
+//!   * `shard-parquet` extracts one deterministic `splitmix64(id) % num_shards`
+//!     shard of a Parquet dataset, preserving original `id`s.
+//!   * `compute-gt` computes exact L2-squared top-k ground truth for a shard
+//!     (with optional parent-GT cross-check).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};

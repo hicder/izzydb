@@ -13,13 +13,13 @@ Errors: `DimensionMismatch` and `NonFiniteVector` for a bad query; `InvalidFilte
 
 ## How the search works (just enough to tune it)
 
-Vectors live in a tree of clusters with ~100 children per node. A query:
+Vectors live in a clustering tree (about 100 children per internal node by default; `TreeConfig::large_scale` uses a shallower, wider tree with larger leaves). A query:
 
-1. **Descends** the tree with a *beam*: at each level it keeps the `beam_width` closest clusters.
-2. **Scans** the vectors in the surviving leaf clusters using 1-bit quantized codes (RaBitQ), which is very fast but approximate.
-3. Optionally **reranks** the best candidates using their exact full-precision vectors.
+1. **Selects leaves** by descending the tree with an intermediate routing beam decoupled from the leaf probe budget `nprobe`. The default path scores `f16` centroids from an in-memory flat arena, exact-rescoring only the winners of a bounded per-level heap; an optional centroid graph over leaf centroids can replace tree descent.
+2. **Scans the surviving leaves** using 1-bit RaBitQ codes (v4 Fastscan layout; v3 leaves remain readable). Candidates carry RaBitQ lower bounds so the scan can prune slots that cannot beat the running top-k threshold.
+3. Optionally **reranks** the best candidates using their exact full-precision vectors, reading only candidates whose lower bound beats the running exact k-th distance.
 
-Wider beams look at more clusters (higher recall, more latency). Reranking fixes the ordering error that 1-bit codes introduce.
+Wider probes look at more clusters (higher recall, more latency). Reranking fixes the ordering error that RaBitQ codes introduce. `SearchOptions::auto(k)` scales `nprobe` from the leaf count and enables adaptive probing for large collections.
 
 ## `SearchOptions`
 
@@ -31,13 +31,13 @@ Wider beams look at more clusters (higher recall, more latency). Reranking fixes
 | `.with_max_expanded_leaves(m)` | `max_expanded_leaves` | `ceil(beam_width / selectivity × 1.5)`, clamped to `[beam_width, leaf count]` | Upper bound on leaves probed when a **filter** forces the search to keep expanding to find enough matches. |
 | `.with_summary_pruning(b)` | `summary_pruning` | `false` | Use the in-memory `cf_node_summaries` rollups to prune whole subtrees before centroid distance math or leaf I/O. Helps correlated attributes (tenant/category/time); can cost more on uncorrelated ones. |
 | `.with_descent_gap_scale(s)` | `descent_gap_scale` | `0.5` | Filtered traversal only. Internal-node centroids look closer than the leaves beneath them, so their distance is raised by `s ×` the gap observed during the query before comparing with leaves. `0.0` expands the most tree nodes (slowest); `1.0` expands the fewest (fastest, slightly lower recall on broad filters). |
-| `.with_routing_probe_expand(e)` | `routing_probe_expand` | `2.0` | Internal-node routing rescoring factor (children re-scored with exact `f32` centroids after 1-bit RaBitQ filtering; values `< 1.0` clamp to `1.0`). |
+| `.with_routing_probe_expand(e)` | `routing_probe_expand` | `2.0` | Fallback internal-node routing rescoring factor (children re-scored with exact `f32` centroids after 1-bit RaBitQ filtering; values `< 1.0` clamp to `1.0`). The `f16` flat-arena path instead uses a bounded per-level heap plus exact winner rescoring. |
 | `.with_nprobe(n)` | `nprobe` | `None` (= `beam_width`) | Explicit leaf probe budget, decoupled from the intermediate routing beam. |
 | `SearchOptions::auto(k)` | `auto_nprobe_enabled` | `false` | Auto-scaling probes: leaf count resolves to `clamp(ceil(0.5 × √nlist), 10, 2048)` at query time (and enables adaptive probing). |
 | `.with_centroid_beam_scale(s)` | `centroid_beam_scale` | `0.5` | Intermediate-level routing beam as a fraction of `nprobe` (with routing/coverage floors of 80 and `ceil(nprobe / avg_fanout)`). |
 | `.with_routing_probe_expand_max_extra(m)` | `routing_probe_expand_max_extra` | `256` | Additive cap on per-level exact centroid rescoring: `min(ceil(keep × expand), keep + m)`. |
-| `.with_centroid_prune_eps(e)` | `centroid_prune_eps` | `None` | SPANN-style dynamic pruning: drop probed leaves beyond the first `max(16, nprobe/16)` whose centroid distance exceeds `(1 + e) × d₀`. |
-| `.with_adaptive_probing(b)` | `adaptive_probing` | `false` (`true` for `auto`) | Probe leaves in waves (32, 64, 128, …) and stop early once the top-target heap stops improving (patience `8.0`, tunable via `.with_adaptive_probing_patience(p)`). |
+| `.with_centroid_prune_eps(e)` | `centroid_prune_eps` | `None` | SPANN-style dynamic pruning (non-`DotProduct` metrics only): drop probed leaves beyond the first `max(16, nprobe/16)` whose centroid distance exceeds `(1 + e) × d₀`. |
+| `.with_adaptive_probing(b)` | `adaptive_probing` | `false` (`true` for `auto`) | Probe leaves in waves (32, 64, 128, …) and stop early once the top-target heap stops improving (patience `8.0`, tunable via `.with_adaptive_probing_patience(p)`). Runs when `nprobe > 32` and more than 32 leaves are routed. |
 | `.with_centroid_graph(b)` | `use_centroid_graph` | `false` | Route leaves through the centroid graph built (and persisted for reopen) by `Collection::build_centroid_graph()` when available; structural tree changes invalidate it and search falls back to tree traversal. |
 | `.with_rabitq_scan_threshold(t)` | `rabitq_scan_threshold` | `200_000` | Maximum materialized matching rows eligible for parallel 4-bit RaBitQ brute-force scanning (`RabitqScan`) instead of ANN traversal (also bounded by `rabitq_scan_max_selectivity`). |
 | `.with_rabitq_scan_max_selectivity(s)` | `rabitq_scan_max_selectivity` | `0.015` | Maximum fraction of collection vectors (`0.0..=1.0`) eligible for `RabitqScan` (1.5%). |
@@ -45,10 +45,58 @@ Wider beams look at more clusters (higher recall, more latency). Reranking fixes
 ### Choosing values
 
 - **Start with** `SearchOptions::new(k, 8).with_rerank(10 * k)`. This is a good recall/latency balance for most embeddings.
-- **Recall too low?** Raise `rerank_candidates` first (cheap), then `beam_width`.
-- **Latency too high?** Lower `beam_width` (try 4), and lower `rerank_candidates`.
+- **Recall too low?** Raise `rerank_candidates` first (cheap), then `beam_width` / `nprobe`.
+- **Latency too high?** Lower `beam_width` (try 4) or `nprobe`, and lower `rerank_candidates`.
 - `rerank_candidates` should be ≥ `k`. Without reranking, returned `distance` values are *quantized estimates*, so don't compare them to exact distances you compute yourself.
 - Measure recall on your own data. The repo's `recall_bench` shows how: `cargo run --release -p izzydb-bench --bin recall_bench`.
+
+### Large-scale, high-recall setup
+
+For million-to-billion-vector collections, combine the large tree preset with auto-scaled probing and optional centroid pruning / graph routing:
+
+```rust
+use izzydb::{CollectionConfig, DistanceMetric, SearchOptions, TreeConfig};
+
+let col_cfg = CollectionConfig::new(TreeConfig::large_scale(96, DistanceMetric::L2Squared));
+let mut col = Collection::open("/data/large", col_cfg)?;
+
+// Build/persist the optional leaf-centroid routing graph once (structural tree
+// changes delete it; rebuild after major churn).
+col.build_centroid_graph()?;
+
+let query = vec![0.0_f32; 96];
+let opts = SearchOptions::auto(10)
+    .with_rerank(200)
+    .with_centroid_prune_eps(0.6)
+    .with_centroid_graph(true);
+let hits = col.search(&query, opts, None)?;
+```
+
+`Collection::build_centroid_graph()` persists a compact `f16`/flat-adjacency sidecar that is reloaded on open. Structural tree changes (splits/merges, compaction/vacuum rewrites) invalidate it; searching with `with_centroid_graph(true)` against a missing or stale graph falls back to tree traversal. See [High-Recall, Low-Latency ANN Performance](../perf/2026-12-21-high-recall-low-latency-ann-perf.md) for measured Deep1B shard results and tuning notes.
+
+### Profiling unfiltered ANN searches
+
+`Collection::search_with_ann_profile` runs the same unfiltered path as `search` and fills an `AnnSearchProfile` with per-stage timings (routing, leaf I/O, leaf scan, dedup, rerank, `DocId` resolve), counters (leaves routed/probed, candidates before/after dedup, exact vectors read), and centroid-graph use/fallback flags. `search` itself collects nothing; filtered queries delegate to the filtered path and leave the ANN stage fields unset.
+
+```rust
+use izzydb::AnnSearchProfile;
+
+let mut profile = AnnSearchProfile::default();
+let hits = col.search_with_ann_profile(
+    &query,
+    SearchOptions::auto(10).with_rerank(200),
+    None,
+    &mut profile,
+)?;
+eprintln!(
+    "routing {} ns, leaf io {} ns, scan {} ns, rerank {} ns, exact reads {}",
+    profile.routing_ns,
+    profile.leaf_io_ns,
+    profile.leaf_scan_ns,
+    profile.rerank_ns,
+    profile.exact_vectors_read,
+);
+```
 
 ## Filtered vector search
 

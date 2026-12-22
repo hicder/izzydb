@@ -122,10 +122,10 @@ Attached aggregates under `MatchedPopulation` run once on the winning groups: wi
 
 ## 6. Explain and traces
 
-`Collection::explain(&QueryRequest)` plans without executing (including the grouped request variants). `Collection::run_with_trace` returns the results with a `QueryTrace`: the plan report plus `ExecStats` (regime, facet strategies, range and BSI counters, and estimated versus actual rows per filter node). `FilterPlanTrace` is a view of the same counters. Both methods are hidden from generated docs while the report format may still change.
+`Collection::explain(&QueryRequest)` plans without executing (including the grouped request variants). `Collection::run_with_trace` returns the results with a `QueryTrace`: the plan report plus `ExecStats` (regime, facet strategies, range and BSI counters, and estimated versus actual rows per filter node). `FilterPlanTrace` is a view of the same counters. Vector plan headers also print the resolved routing parameters (`nprobe`, `internal_beam`, `rerank_cap`). Both methods are hidden from generated docs while the report format may still change.
 
 ```text
-Vector k=5 beam=4
+Vector k=5 beam=4 nprobe=4 internal_beam=4 rerank_cap=8
 └─ Adaptive
    ├─ source: Fts body AllTokens "alpha"  est 150
    ├─ rows <= 4096: ExactScan

@@ -40,7 +40,7 @@ Search results always report a `distance` where **smaller is better**, whatever 
 | `soar_lambda` | `0.0` | SOAR orthogonality penalty weight for choosing secondary replica leaves (`1.0` recommended; `0.0` disables). |
 | `enable_rng_pruning` | `false` | SPANN RNG rule when selecting a third or later replica. |
 
-For billion-scale collections use the large preset instead of hand-tuning bounds — posting-list leaves (`min/max_leaf_size` 256/1024), wider fanout (64/256, shallower tree), and boundary/SOAR replication (`max_replicas = 3`, `boundary_epsilon = 0.35`, `soar_lambda = 1.0`, RNG pruning on):
+For billion-scale collections use the large preset instead of hand-tuning bounds — posting-list leaves (`min/max_leaf_size` 256/1024), wider fanout (64/256, shallower tree), wider insert beam and LIRE neighborhood (`insert_beam_width = 8`, `lire_neighbor_count = 16`), and boundary/SOAR replication (`max_replicas = 3`, `boundary_epsilon = 0.35`, `soar_lambda = 1.0`, RNG pruning on):
 
 ```rust
 let tree = TreeConfig::large_scale(96, DistanceMetric::L2Squared);
@@ -55,7 +55,7 @@ let mut tree = TreeConfig::new(768, DistanceMetric::Cosine);
 tree.insert_beam_width = 8;
 ```
 
-`Collection::open` validates them. Constraints: `dim > 0`, `min_leaf_size >= 1`, `min_internal_fanout >= 2`, `min_leaf_size * 2 < max_leaf_size`, `min_internal_fanout * 2 < max_internal_fanout` (this prevents split/merge oscillation), `insert_beam_width >= 1`, and finite `centroid_drift_eps >= 0.0`. Violations return `TreeError::InvalidConfig`.
+`Collection::open` validates them. Constraints: `dim > 0`, `min_leaf_size >= 1`, `min_internal_fanout >= 2`, `min_leaf_size * 2 < max_leaf_size`, `min_internal_fanout * 2 < max_internal_fanout` (this prevents split/merge oscillation), `insert_beam_width >= 1`, `max_replicas` in `1..=8`, finite `centroid_drift_eps >= 0.0`, `boundary_epsilon >= 0.0`, and `soar_lambda >= 0.0`. Violations return `TreeError::InvalidConfig`.
 
 > The defaults are tuned for general use. Change leaf/fanout sizes only if you have measured a reason to.
 
