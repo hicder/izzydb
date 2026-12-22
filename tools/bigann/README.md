@@ -9,11 +9,17 @@ harness against IzzyDB without Docker.
 - `izzydb_ann.py` — `IzzydbANN`, a `BaseANN` adapter that delegates index
   building and search to the Rust helper and keeps a query server process open
   so timing excludes index loading.
-- `izzydb_runner/` — Rust crate with two commands:
+- `izzydb_runner/` — Rust crate with these commands:
   - `build`: streams a BIGANN `.fbin`/`.u8bin` file into Parquet and calls
-    `izzydb_bulk::bulk_import`.
+    `izzydb_bulk::bulk_import` (or imports an existing `--parquet` directly).
   - `serve`: opens the collection and answers batched k-NN queries over a
     binary stdin/stdout protocol.
+  - `build-graph`: builds and persists the centroid-graph sidecar.
+  - `bench`: runs warmup + repeated query sweeps, reporting recall/latency JSON.
+  - `shard-parquet`: extracts one deterministic `splitmix64(id) % num_shards`
+    shard of a Parquet dataset while preserving original `id`s.
+  - `compute-gt`: computes exact L2-squared top-k ground truth for a shard
+    (with optional parent-GT cross-check).
 - `izzydb.yaml` — benchmark algorithm definitions (`beam_width`, `rerank`
   sweeps).
 - `build_runner.sh` — builds `izzydb_runner` into `target/release/`.

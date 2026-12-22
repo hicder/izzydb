@@ -46,18 +46,27 @@ fn clustered_data(rng: &mut SmallRng, dim: usize, n_clusters: usize, per_cluster
     (centers, docs)
 }
 
-fn brute_force(doc_vecs: &HashMap<DocId, Vec<f32>>, query: &[f32], k: usize) -> Vec<DocId> {
-    let q = prepare_vector(query, query.len(), DistanceMetric::L2Squared).unwrap();
+fn brute_force_metric(
+    doc_vecs: &HashMap<DocId, Vec<f32>>,
+    query: &[f32],
+    k: usize,
+    metric: DistanceMetric,
+) -> Vec<DocId> {
+    let q = prepare_vector(query, query.len(), metric).unwrap();
     let mut scored: Vec<(DocId, f32)> = doc_vecs
         .iter()
         .map(|(&id, v)| {
-            let vp = prepare_vector(v, v.len(), DistanceMetric::L2Squared).unwrap();
-            (id, search_distance(DistanceMetric::L2Squared, &q, &vp))
+            let vp = prepare_vector(v, v.len(), metric).unwrap();
+            (id, search_distance(metric, &q, &vp))
         })
         .collect();
     scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     scored.truncate(k);
     scored.into_iter().map(|(id, _)| id).collect()
+}
+
+fn brute_force(doc_vecs: &HashMap<DocId, Vec<f32>>, query: &[f32], k: usize) -> Vec<DocId> {
+    brute_force_metric(doc_vecs, query, k, DistanceMetric::L2Squared)
 }
 
 fn recall_at_10(got: &[DocId], expected: &[DocId]) -> f32 {
@@ -307,4 +316,52 @@ fn centroid_graph_stale_after_mutations_falls_back_and_persists() {
     let hits = col.search(&target.1, graph_opts, None).unwrap();
     assert_eq!(hits.first().map(|h| h.id), Some(target.0), "stale-graph fallback failed: {hits:?}");
     col.verify_invariants().unwrap();
+}
+
+#[test]
+fn v4_fastscan_dim96_l2_and_cosine_recall() {
+    for (metric_idx, metric) in [DistanceMetric::L2Squared, DistanceMetric::Cosine]
+        .into_iter()
+        .enumerate()
+    {
+        let dim = 96;
+        let mut rng = SmallRng::seed_from_u64(9600 + metric_idx as u64);
+        let (centers, doc_vecs) = clustered_data(&mut rng, dim, 16, 30);
+        let docs: Vec<(DocId, Vec<f32>)> = doc_vecs
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i as DocId + 1, v.clone()))
+            .collect();
+        let oracle: HashMap<DocId, Vec<f32>> = docs.iter().cloned().collect();
+        let dir = TempDir::new().unwrap();
+        let mut cfg = clustered_config(dim, 1);
+        cfg.metric = metric;
+        let col = build_collection(&dir, cfg, &docs, false);
+        col.verify_invariants().unwrap();
+
+        let opts = SearchOptions::new(10, 64)
+            .with_nprobe(128)
+            .with_rerank(200);
+        let mut total = 0.0f32;
+        let mut nq = 0usize;
+        for c in &centers {
+            for _ in 0..3 {
+                let q: Vec<f32> = c
+                    .iter()
+                    .map(|&x| x + rng.random_range(-0.2f32..0.2f32))
+                    .collect();
+                let hits = col.search(&q, opts, None).unwrap();
+                let got: Vec<DocId> = hits.iter().map(|h| h.id).collect();
+                assert_no_dups(&got);
+                let expected = brute_force_metric(&oracle, &q, 10, metric);
+                total += recall_at_10(&got, &expected);
+                nq += 1;
+            }
+        }
+        let avg = total / nq as f32;
+        assert!(
+            avg >= 0.95,
+            "{metric:?} dim=96 v4 Fastscan avg recall@10 {avg:.3} below 0.95"
+        );
+    }
 }

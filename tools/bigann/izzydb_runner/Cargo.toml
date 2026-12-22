@@ -14,3 +14,4 @@ arrow-schema = "55.2"
 izzydb = { path = "../../../crates/izzydb" }
 izzydb-bulk = { path = "../../../crates/izzydb-bulk" }
 parquet = { version = "55.2", default-features = false, features = ["arrow", "zstd"] }
+rayon = "1"

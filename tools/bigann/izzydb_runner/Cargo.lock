@@ -695,6 +695,7 @@ dependencies = [
  "izzydb",
  "izzydb-bulk",
  "parquet",
+ "rayon",
 ]
 
 [[package]]
