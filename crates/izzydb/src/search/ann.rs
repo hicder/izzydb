@@ -3,12 +3,14 @@
 use crate::simd::LeafCandidate;
 use izzydb_core::config::{DistanceMetric, NodeId, RowId, TreeConfig};
 use izzydb_core::error::{Result, TreeError};
-use izzydb_core::metric::{prepare_vector_cow, search_distance, search_distances_batch};
+use izzydb_core::metric::{
+    prepare_vector_cow, search_distance, search_distances_batch, search_distances_batch_f16,
+};
 use izzydb_rabitq::{QueryScratch, RabitqQuantizer, pack_query_bits_into};
 use izzydb_storage::node::{AnnMeta, CentroidGraph, FlatCentroidTree, FlatNodeView, LeafNodeView, PackedInternalNode};
 use izzydb_storage::{SegmentTableSnapshot, Storage};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 
 use super::score::RoutingQuery;
 use super::*;
@@ -354,6 +356,7 @@ fn search_at_impl(
     let result = if profile.is_some() {
         finalize_candidates_counted(
             storage,
+            Some(seg_snap),
             &q,
             candidates,
             opts.k,
@@ -366,6 +369,7 @@ fn search_at_impl(
     } else {
         finalize_candidates_counted(
             storage,
+            Some(seg_snap),
             &q,
             candidates,
             opts.k,
@@ -597,6 +601,131 @@ fn apply_centroid_prune(
     }
 }
 
+/// Heap item for bounded top-k `f16` centroid routing (largest distance on top).
+#[derive(Clone, Copy)]
+struct FlatRouteHeapItem {
+    dist: f32,
+    parent_dense: u32,
+    child_idx: u32,
+}
+
+impl PartialEq for FlatRouteHeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for FlatRouteHeapItem {}
+
+impl PartialOrd for FlatRouteHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FlatRouteHeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist
+            .total_cmp(&other.dist)
+            .then_with(|| self.parent_dense.cmp(&other.parent_dense))
+            .then_with(|| self.child_idx.cmp(&other.child_idx))
+    }
+}
+
+#[inline]
+fn cmp_flat_route_winner(a: &(NodeId, f32, u32), b: &(NodeId, f32, u32)) -> Ordering {
+    a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+}
+
+/// Fast flat-arena tree traversal scoring children from in-memory `f16` centroids, keeping a
+/// bounded top-`keep_f16` heap per level and exact-rescoring only those winners in `f32`.
+///
+/// Returns `Ok(None)` when the arena cannot serve the traversal (a frontier child is missing
+/// from the dense index) so the caller falls back to the general RaBitQ/hash-cache path.
+#[allow(clippy::too_many_arguments)]
+fn traverse_flat_f16(
+    flat: &FlatCentroidTree,
+    meta: &AnnMeta,
+    q: &[f32],
+    metric: DistanceMetric,
+    nprobe: usize,
+    internal_beam: usize,
+    dim: usize,
+    root_dense: usize,
+) -> Result<Option<Vec<(NodeId, f32)>>> {
+    let mut frontier_dense: Vec<usize> = Vec::with_capacity(internal_beam.max(1));
+    frontier_dense.push(root_dense);
+    let mut next_dense: Vec<usize> = Vec::new();
+    let mut dists: Vec<f32> = Vec::new();
+    let mut winners: Vec<(NodeId, f32, u32)> = Vec::new();
+    let mut heap: BinaryHeap<FlatRouteHeapItem> = BinaryHeap::new();
+    let mut level = meta.root_level;
+
+    while level > 0 {
+        let level_keep = if level == 1 { nprobe } else { internal_beam };
+        let keep_f16 = level_keep + (level_keep / 8).clamp(16, 64);
+        heap.clear();
+        for &parent_dense in &frontier_dense {
+            let view = flat.get_dense(parent_dense);
+            let child_count = view.child_count();
+            if child_count == 0 {
+                continue;
+            }
+            search_distances_batch_f16(
+                metric,
+                q,
+                view.child_centroids_f16(),
+                dim,
+                &mut dists,
+            );
+            debug_assert_eq!(dists.len(), child_count);
+            for (child_idx, &d) in dists.iter().enumerate() {
+                let item = FlatRouteHeapItem {
+                    dist: d,
+                    parent_dense: parent_dense as u32,
+                    child_idx: child_idx as u32,
+                };
+                if heap.len() < keep_f16 {
+                    heap.push(item);
+                } else if let Some(mut top) = heap.peek_mut()
+                    && item < *top
+                {
+                    *top = item;
+                }
+            }
+        }
+        winners.clear();
+        winners.reserve(heap.len());
+        for item in heap.drain() {
+            let view = flat.get_dense(item.parent_dense as usize);
+            let child_idx = item.child_idx as usize;
+            let exact = search_distance(metric, q, view.child_centroid(child_idx, dim));
+            let node_id = view.child_ids()[child_idx];
+            let dense_idx = view.child_dense_indices()[child_idx];
+            winners.push((node_id, exact, dense_idx));
+        }
+        select_top_k(&mut winners, level_keep, cmp_flat_route_winner);
+        if winners.is_empty() {
+            return Err(TreeError::CorruptedData(format!(
+                "internal frontier empty during search at level {level}"
+            )));
+        }
+        if level == 1 {
+            return Ok(Some(
+                winners.into_iter().map(|(id, d, _)| (id, d)).collect(),
+            ));
+        }
+        if winners.iter().any(|w| w.2 == u32::MAX) {
+            return Ok(None);
+        }
+        next_dense.clear();
+        next_dense.extend(winners.iter().map(|w| w.2 as usize));
+        std::mem::swap(&mut frontier_dense, &mut next_dense);
+        level -= 1;
+    }
+    Ok(Some(Vec::new()))
+}
+
 /// Level-by-level tree traversal (flat arena when available, hash cache otherwise)
 /// returning the top-`nprobe` leaves by exact centroid distance. This is the source
 /// of truth for leaf routing and the fallback when a centroid graph is stale.
@@ -614,6 +743,22 @@ fn traverse_tree_leaves(
     internal_beam: usize,
     dim: usize,
 ) -> Result<Vec<(NodeId, f32)>> {
+    if let Some(flat) = flat_tree
+        && flat.f16_usable
+        && let Some(root_dense) = flat.root_dense_idx(meta.root_id)
+        && let Some(leaves) = traverse_flat_f16(
+            flat,
+            meta,
+            q,
+            config.metric,
+            nprobe,
+            internal_beam,
+            dim,
+            root_dense,
+        )?
+    {
+        return Ok(leaves);
+    }
     let routing_query = RoutingQuery::prepare(storage, quantizer, q, config.metric, meta.root_level);
     let mut frontier: Vec<(NodeId, f32)> = Vec::with_capacity(internal_beam.max(1));
     frontier.push((meta.root_id, 0.0));

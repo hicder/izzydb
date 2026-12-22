@@ -253,6 +253,525 @@ pub fn dot_product_batch(a: &[f32], bs: &[f32], dim: usize, out: &mut [f32]) {
     }
 }
 
+/// Convert an `f32` to IEEE-754 binary16 bits (round-to-nearest-even; finite
+/// overflow saturates to the largest finite binary16, matching centroid ranges).
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp_raw = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x7F_FFFF;
+    if exp_raw == 0xFF {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp_raw - 112; // binary16 biased exponent for normal results
+    if e >= 31 {
+        return sign | 0x7BFF;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        // Subnormal: include the implicit leading bit and shift into place.
+        let m = mant | 0x800000;
+        let shift = (126 - exp_raw) as u32;
+        let half = 1u32 << (shift - 1);
+        let lsb = (m >> shift) & 1;
+        return sign | (((m + half - 1 + lsb) >> shift) as u16);
+    }
+    let rounded = (mant + 0x0FFF + ((mant >> 13) & 1)) >> 13;
+    sign | ((e as u16) << 10) | (rounded as u16)
+}
+
+/// Convert IEEE-754 binary16 bits back to `f32` (exact for all finite values).
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x3FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal: normalize the mantissa.
+        let mut e: i32 = 1;
+        let mut m = mant;
+        while m & 0x400 == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x3FF;
+        return f32::from_bits(sign | (((e + 112) as u32) << 23) | (m << 13));
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+/// Squared Euclidean distance from `a` to each of `count` contiguous `dim`-element `f16`
+/// centroids in `bs_f16` (IEEE-754 binary16 bits), writing `count` results into `out`.
+///
+/// Dispatches SIMD CPU features once per call: AVX-512F evaluates four centroids at a time
+/// with `vcvtph2ps`, AVX2+FMA+F16C uses 8-wide conversions, and other targets fall back to
+/// scalar decoding.
+#[inline]
+pub fn l2_squared_batch_f16(a: &[f32], bs_f16: &[u16], dim: usize, out: &mut [f32]) {
+    if dim == 0 || out.is_empty() {
+        out.fill(0.0);
+        return;
+    }
+    assert!(
+        a.len() >= dim,
+        "l2_squared_batch_f16 query length {} < dim {dim}",
+        a.len()
+    );
+    let expected = out
+        .len()
+        .checked_mul(dim)
+        .expect("l2_squared_batch_f16 output length overflow");
+    assert_eq!(
+        bs_f16.len(),
+        expected,
+        "l2_squared_batch_f16 requires bs_f16.len() == out.len() * dim"
+    );
+    let a = &a[..dim];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx512f") {
+            // Safety: runtime-checked `avx512f`; `bs_f16.len() == out.len() * dim`.
+            unsafe { l2_squared_batch_f16_avx512(a, bs_f16, dim, out) };
+            return;
+        }
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+        {
+            // Safety: runtime-checked `avx2` + `fma` + `f16c`; lengths match.
+            unsafe { l2_squared_batch_f16_avx2(a, bs_f16, dim, out) };
+            return;
+        }
+    }
+    for (dst, b) in out.iter_mut().zip(bs_f16.chunks_exact(dim)) {
+        let mut sum = 0.0f32;
+        for (&x, &h) in a.iter().zip(b.iter()) {
+            let d = x - f16_bits_to_f32(h);
+            sum += d * d;
+        }
+        *dst = sum;
+    }
+}
+
+/// Inner product of `a` with each of `count` contiguous `dim`-element `f16` centroids in
+/// `bs_f16` (IEEE-754 binary16 bits), writing `count` results into `out`.
+#[inline]
+pub fn dot_product_batch_f16(a: &[f32], bs_f16: &[u16], dim: usize, out: &mut [f32]) {
+    if dim == 0 || out.is_empty() {
+        out.fill(0.0);
+        return;
+    }
+    assert!(
+        a.len() >= dim,
+        "dot_product_batch_f16 query length {} < dim {dim}",
+        a.len()
+    );
+    let expected = out
+        .len()
+        .checked_mul(dim)
+        .expect("dot_product_batch_f16 output length overflow");
+    assert_eq!(
+        bs_f16.len(),
+        expected,
+        "dot_product_batch_f16 requires bs_f16.len() == out.len() * dim"
+    );
+    let a = &a[..dim];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx512f") {
+            // Safety: runtime-checked `avx512f`; `bs_f16.len() == out.len() * dim`.
+            unsafe { dot_product_batch_f16_avx512(a, bs_f16, dim, out) };
+            return;
+        }
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+        {
+            // Safety: runtime-checked `avx2` + `fma` + `f16c`; lengths match.
+            unsafe { dot_product_batch_f16_avx2(a, bs_f16, dim, out) };
+            return;
+        }
+    }
+    for (dst, b) in out.iter_mut().zip(bs_f16.chunks_exact(dim)) {
+        let mut sum = 0.0f32;
+        for (&x, &h) in a.iter().zip(b.iter()) {
+            sum += x * f16_bits_to_f32(h);
+        }
+        *dst = sum;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn l2_squared_batch_f16_avx512(a: &[f32], bs_f16: &[u16], dim: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let count = out.len();
+    let ap = a.as_ptr();
+    let bp = bs_f16.as_ptr();
+    let mut c = 0usize;
+    while c + 4 <= count {
+        let b0 = unsafe { bp.add(c * dim) };
+        let b1 = unsafe { bp.add((c + 1) * dim) };
+        let b2 = unsafe { bp.add((c + 2) * dim) };
+        let b3 = unsafe { bp.add((c + 3) * dim) };
+        let mut acc0 = _mm512_setzero_ps();
+        let mut acc1 = _mm512_setzero_ps();
+        let mut acc2 = _mm512_setzero_ps();
+        let mut acc3 = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= dim {
+            unsafe {
+                let va = _mm512_loadu_ps(ap.add(i));
+                let d0 = _mm512_sub_ps(
+                    va,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(b0.add(i) as *const __m256i)),
+                );
+                let d1 = _mm512_sub_ps(
+                    va,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(b1.add(i) as *const __m256i)),
+                );
+                let d2 = _mm512_sub_ps(
+                    va,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(b2.add(i) as *const __m256i)),
+                );
+                let d3 = _mm512_sub_ps(
+                    va,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(b3.add(i) as *const __m256i)),
+                );
+                acc0 = _mm512_fmadd_ps(d0, d0, acc0);
+                acc1 = _mm512_fmadd_ps(d1, d1, acc1);
+                acc2 = _mm512_fmadd_ps(d2, d2, acc2);
+                acc3 = _mm512_fmadd_ps(d3, d3, acc3);
+            }
+            i += 16;
+        }
+        let mut s0 = _mm512_reduce_add_ps(acc0);
+        let mut s1 = _mm512_reduce_add_ps(acc1);
+        let mut s2 = _mm512_reduce_add_ps(acc2);
+        let mut s3 = _mm512_reduce_add_ps(acc3);
+        while i < dim {
+            unsafe {
+                let x = *ap.add(i);
+                let d0 = x - f16_bits_to_f32(*b0.add(i));
+                let d1 = x - f16_bits_to_f32(*b1.add(i));
+                let d2 = x - f16_bits_to_f32(*b2.add(i));
+                let d3 = x - f16_bits_to_f32(*b3.add(i));
+                s0 += d0 * d0;
+                s1 += d1 * d1;
+                s2 += d2 * d2;
+                s3 += d3 * d3;
+            }
+            i += 1;
+        }
+        out[c] = s0;
+        out[c + 1] = s1;
+        out[c + 2] = s2;
+        out[c + 3] = s3;
+        c += 4;
+    }
+    while c < count {
+        let b = bs_f16[c * dim..(c + 1) * dim].as_ptr();
+        let mut acc = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= dim {
+            unsafe {
+                let va = _mm512_loadu_ps(ap.add(i));
+                let vb = _mm512_cvtph_ps(_mm256_loadu_si256(b.add(i) as *const __m256i));
+                let d = _mm512_sub_ps(va, vb);
+                acc = _mm512_fmadd_ps(d, d, acc);
+            }
+            i += 16;
+        }
+        let mut sum = _mm512_reduce_add_ps(acc);
+        while i < dim {
+            unsafe {
+                let d = *ap.add(i) - f16_bits_to_f32(*b.add(i));
+                sum += d * d;
+            }
+            i += 1;
+        }
+        out[c] = sum;
+        c += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_product_batch_f16_avx512(a: &[f32], bs_f16: &[u16], dim: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let count = out.len();
+    let ap = a.as_ptr();
+    let bp = bs_f16.as_ptr();
+    let mut c = 0usize;
+    while c + 4 <= count {
+        let b0 = unsafe { bp.add(c * dim) };
+        let b1 = unsafe { bp.add((c + 1) * dim) };
+        let b2 = unsafe { bp.add((c + 2) * dim) };
+        let b3 = unsafe { bp.add((c + 3) * dim) };
+        let mut acc0 = _mm512_setzero_ps();
+        let mut acc1 = _mm512_setzero_ps();
+        let mut acc2 = _mm512_setzero_ps();
+        let mut acc3 = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= dim {
+            unsafe {
+                let va = _mm512_loadu_ps(ap.add(i));
+                acc0 = _mm512_fmadd_ps(
+                    va,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(b0.add(i) as *const __m256i)),
+                    acc0,
+                );
+                acc1 = _mm512_fmadd_ps(
+                    va,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(b1.add(i) as *const __m256i)),
+                    acc1,
+                );
+                acc2 = _mm512_fmadd_ps(
+                    va,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(b2.add(i) as *const __m256i)),
+                    acc2,
+                );
+                acc3 = _mm512_fmadd_ps(
+                    va,
+                    _mm512_cvtph_ps(_mm256_loadu_si256(b3.add(i) as *const __m256i)),
+                    acc3,
+                );
+            }
+            i += 16;
+        }
+        let mut s0 = _mm512_reduce_add_ps(acc0);
+        let mut s1 = _mm512_reduce_add_ps(acc1);
+        let mut s2 = _mm512_reduce_add_ps(acc2);
+        let mut s3 = _mm512_reduce_add_ps(acc3);
+        while i < dim {
+            unsafe {
+                let x = *ap.add(i);
+                s0 += x * f16_bits_to_f32(*b0.add(i));
+                s1 += x * f16_bits_to_f32(*b1.add(i));
+                s2 += x * f16_bits_to_f32(*b2.add(i));
+                s3 += x * f16_bits_to_f32(*b3.add(i));
+            }
+            i += 1;
+        }
+        out[c] = s0;
+        out[c + 1] = s1;
+        out[c + 2] = s2;
+        out[c + 3] = s3;
+        c += 4;
+    }
+    while c < count {
+        let b = bs_f16[c * dim..(c + 1) * dim].as_ptr();
+        let mut acc = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= dim {
+            unsafe {
+                let va = _mm512_loadu_ps(ap.add(i));
+                let vb = _mm512_cvtph_ps(_mm256_loadu_si256(b.add(i) as *const __m256i));
+                acc = _mm512_fmadd_ps(va, vb, acc);
+            }
+            i += 16;
+        }
+        let mut sum = _mm512_reduce_add_ps(acc);
+        while i < dim {
+            unsafe {
+                sum += *ap.add(i) * f16_bits_to_f32(*b.add(i));
+            }
+            i += 1;
+        }
+        out[c] = sum;
+        c += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn l2_squared_batch_f16_avx2(a: &[f32], bs_f16: &[u16], dim: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let count = out.len();
+    let ap = a.as_ptr();
+    let bp = bs_f16.as_ptr();
+    let mut c = 0usize;
+    while c + 4 <= count {
+        let b0 = unsafe { bp.add(c * dim) };
+        let b1 = unsafe { bp.add((c + 1) * dim) };
+        let b2 = unsafe { bp.add((c + 2) * dim) };
+        let b3 = unsafe { bp.add((c + 3) * dim) };
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 8 <= dim {
+            unsafe {
+                let va = _mm256_loadu_ps(ap.add(i));
+                let d0 = _mm256_sub_ps(
+                    va,
+                    _mm256_cvtph_ps(_mm_loadu_si128(b0.add(i) as *const __m128i)),
+                );
+                let d1 = _mm256_sub_ps(
+                    va,
+                    _mm256_cvtph_ps(_mm_loadu_si128(b1.add(i) as *const __m128i)),
+                );
+                let d2 = _mm256_sub_ps(
+                    va,
+                    _mm256_cvtph_ps(_mm_loadu_si128(b2.add(i) as *const __m128i)),
+                );
+                let d3 = _mm256_sub_ps(
+                    va,
+                    _mm256_cvtph_ps(_mm_loadu_si128(b3.add(i) as *const __m128i)),
+                );
+                acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+                acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+                acc2 = _mm256_fmadd_ps(d2, d2, acc2);
+                acc3 = _mm256_fmadd_ps(d3, d3, acc3);
+            }
+            i += 8;
+        }
+        let mut s0 = unsafe { hsum_avx2(acc0) };
+        let mut s1 = unsafe { hsum_avx2(acc1) };
+        let mut s2 = unsafe { hsum_avx2(acc2) };
+        let mut s3 = unsafe { hsum_avx2(acc3) };
+        while i < dim {
+            unsafe {
+                let x = *ap.add(i);
+                let d0 = x - f16_bits_to_f32(*b0.add(i));
+                let d1 = x - f16_bits_to_f32(*b1.add(i));
+                let d2 = x - f16_bits_to_f32(*b2.add(i));
+                let d3 = x - f16_bits_to_f32(*b3.add(i));
+                s0 += d0 * d0;
+                s1 += d1 * d1;
+                s2 += d2 * d2;
+                s3 += d3 * d3;
+            }
+            i += 1;
+        }
+        out[c] = s0;
+        out[c + 1] = s1;
+        out[c + 2] = s2;
+        out[c + 3] = s3;
+        c += 4;
+    }
+    while c < count {
+        let b = bs_f16[c * dim..(c + 1) * dim].as_ptr();
+        let mut acc = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 8 <= dim {
+            unsafe {
+                let va = _mm256_loadu_ps(ap.add(i));
+                let vb = _mm256_cvtph_ps(_mm_loadu_si128(b.add(i) as *const __m128i));
+                let d = _mm256_sub_ps(va, vb);
+                acc = _mm256_fmadd_ps(d, d, acc);
+            }
+            i += 8;
+        }
+        let mut sum = unsafe { hsum_avx2(acc) };
+        while i < dim {
+            unsafe {
+                let d = *ap.add(i) - f16_bits_to_f32(*b.add(i));
+                sum += d * d;
+            }
+            i += 1;
+        }
+        out[c] = sum;
+        c += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_product_batch_f16_avx2(a: &[f32], bs_f16: &[u16], dim: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let count = out.len();
+    let ap = a.as_ptr();
+    let bp = bs_f16.as_ptr();
+    let mut c = 0usize;
+    while c + 4 <= count {
+        let b0 = unsafe { bp.add(c * dim) };
+        let b1 = unsafe { bp.add((c + 1) * dim) };
+        let b2 = unsafe { bp.add((c + 2) * dim) };
+        let b3 = unsafe { bp.add((c + 3) * dim) };
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 8 <= dim {
+            unsafe {
+                let va = _mm256_loadu_ps(ap.add(i));
+                acc0 = _mm256_fmadd_ps(
+                    va,
+                    _mm256_cvtph_ps(_mm_loadu_si128(b0.add(i) as *const __m128i)),
+                    acc0,
+                );
+                acc1 = _mm256_fmadd_ps(
+                    va,
+                    _mm256_cvtph_ps(_mm_loadu_si128(b1.add(i) as *const __m128i)),
+                    acc1,
+                );
+                acc2 = _mm256_fmadd_ps(
+                    va,
+                    _mm256_cvtph_ps(_mm_loadu_si128(b2.add(i) as *const __m128i)),
+                    acc2,
+                );
+                acc3 = _mm256_fmadd_ps(
+                    va,
+                    _mm256_cvtph_ps(_mm_loadu_si128(b3.add(i) as *const __m128i)),
+                    acc3,
+                );
+            }
+            i += 8;
+        }
+        let mut s0 = unsafe { hsum_avx2(acc0) };
+        let mut s1 = unsafe { hsum_avx2(acc1) };
+        let mut s2 = unsafe { hsum_avx2(acc2) };
+        let mut s3 = unsafe { hsum_avx2(acc3) };
+        while i < dim {
+            unsafe {
+                let x = *ap.add(i);
+                s0 += x * f16_bits_to_f32(*b0.add(i));
+                s1 += x * f16_bits_to_f32(*b1.add(i));
+                s2 += x * f16_bits_to_f32(*b2.add(i));
+                s3 += x * f16_bits_to_f32(*b3.add(i));
+            }
+            i += 1;
+        }
+        out[c] = s0;
+        out[c + 1] = s1;
+        out[c + 2] = s2;
+        out[c + 3] = s3;
+        c += 4;
+    }
+    while c < count {
+        let b = bs_f16[c * dim..(c + 1) * dim].as_ptr();
+        let mut acc = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 8 <= dim {
+            unsafe {
+                let va = _mm256_loadu_ps(ap.add(i));
+                let vb = _mm256_cvtph_ps(_mm_loadu_si128(b.add(i) as *const __m128i));
+                acc = _mm256_fmadd_ps(va, vb, acc);
+            }
+            i += 8;
+        }
+        let mut sum = unsafe { hsum_avx2(acc) };
+        while i < dim {
+            unsafe {
+                sum += *ap.add(i) * f16_bits_to_f32(*b.add(i));
+            }
+            i += 1;
+        }
+        out[c] = sum;
+        c += 1;
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn l2_squared_batch_avx512(a: &[f32], bs: &[f32], dim: usize, out: &mut [f32]) {
@@ -978,6 +1497,41 @@ mod tests {
                     assert!(
                         (dot[idx] - ref_dot).abs() <= dot_tol,
                         "batch dot dim={dim} count={count} idx={idx}: got={} vs ref={ref_dot}",
+                        dot[idx]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_f16_batch_distances_match_scalar_across_lengths_and_counts() {
+        let mut rng = 0x0123_4567_89ab_cdefu64;
+        for dim in [1usize, 7, 16, 64, 96, 100, 128] {
+            for count in [1usize, 3, 4, 5, 17] {
+                let a: Vec<f32> = (0..dim).map(|_| next_f32(&mut rng) * 10.0).collect();
+                let flat_f32: Vec<f32> = (0..count * dim)
+                    .map(|_| next_f32(&mut rng) * 10.0)
+                    .collect();
+                let flat_f16: Vec<u16> = flat_f32.iter().map(|&x| f32_to_f16_bits(x)).collect();
+                let mut l2 = vec![0.0f32; count];
+                let mut dot = vec![0.0f32; count];
+                l2_squared_batch_f16(&a, &flat_f16, dim, &mut l2);
+                dot_product_batch_f16(&a, &flat_f16, dim, &mut dot);
+                for (idx, chunk) in flat_f16.chunks_exact(dim).enumerate() {
+                    let decoded: Vec<f32> = chunk.iter().map(|&h| f16_bits_to_f32(h)).collect();
+                    let ref_l2 = l2_squared_scalar(&a, &decoded);
+                    let ref_dot = dot_product_scalar(&a, &decoded);
+                    let l2_tol = 1e-2f32.max(ref_l2.abs() * 1e-4);
+                    let dot_tol = 1e-2f32.max(ref_dot.abs() * 1e-4);
+                    assert!(
+                        (l2[idx] - ref_l2).abs() <= l2_tol,
+                        "f16 batch l2 dim={dim} count={count} idx={idx}: got={} vs ref={ref_l2}",
+                        l2[idx]
+                    );
+                    assert!(
+                        (dot[idx] - ref_dot).abs() <= dot_tol,
+                        "f16 batch dot dim={dim} count={count} idx={idx}: got={} vs ref={ref_dot}",
                         dot[idx]
                     );
                 }

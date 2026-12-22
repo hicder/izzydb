@@ -20,59 +20,7 @@ use izzydb_core::metric::search_distance;
 /// Sentinel in the flat adjacency array marking unused neighbor slots.
 const NO_NEIGHBOR: u32 = u32::MAX;
 
-/// Convert an `f32` to IEEE-754 binary16 bits (round-to-nearest-even; finite
-/// overflow saturates to the largest finite binary16, matching centroid ranges).
-pub fn f32_to_f16_bits(x: f32) -> u16 {
-    let bits = x.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp_raw = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x7F_FFFF;
-    if exp_raw == 0xFF {
-        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
-    }
-    let e = exp_raw - 112; // binary16 biased exponent for normal results
-    if e >= 31 {
-        return sign | 0x7BFF;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        // Subnormal: include the implicit leading bit and shift into place.
-        let m = mant | 0x800000;
-        let shift = (126 - exp_raw) as u32;
-        let half = 1u32 << (shift - 1);
-        let lsb = (m >> shift) & 1;
-        return sign | (((m + half - 1 + lsb) >> shift) as u16);
-    }
-    let rounded = (mant + 0x0FFF + ((mant >> 13) & 1)) >> 13;
-    sign | ((e as u16) << 10) | (rounded as u16)
-}
-
-/// Convert IEEE-754 binary16 bits back to `f32` (exact for all finite values).
-pub fn f16_bits_to_f32(h: u16) -> f32 {
-    let sign = ((h as u32) & 0x8000) << 16;
-    let exp = ((h >> 10) & 0x1F) as u32;
-    let mant = (h & 0x3FF) as u32;
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        // Subnormal: normalize the mantissa.
-        let mut e: i32 = 1;
-        let mut m = mant;
-        while m & 0x400 == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x3FF;
-        return f32::from_bits(sign | (((e + 112) as u32) << 23) | (m << 13));
-    }
-    if exp == 31 {
-        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
-    }
-    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
-}
+pub use izzydb_core::simd::{f16_bits_to_f32, f32_to_f16_bits};
 
 /// Heap item ordered by ascending distance (for min-heap candidate frontiers).
 #[derive(PartialEq)]

@@ -177,6 +177,93 @@ pub fn pack_query_values(rot: &[f32], q_values: &mut [u8]) -> QuantizedQueryMeta
     }
 }
 
+/// Quantize `rot_q - rot_c` into 4-bit values (`0..=15`) plus scale metadata without
+/// materializing the rotated difference vector.
+///
+/// `rot_c_bytes` is the little-endian `f32` pre-rotated centroid; the result is identical to
+/// computing `rot_diff = rot_q - rot_c` and calling [`pack_query_values`].
+///
+/// ```text
+/// let meta = pack_query_values_from_diff_bytes(
+///     &scratch.rot_q,
+///     leaf.rotated_centroid_bytes,
+///     &mut scratch.q_values,
+/// );
+/// ```
+pub fn pack_query_values_from_diff_bytes(
+    rot_q: &[f32],
+    rot_c_bytes: &[u8],
+    q_values: &mut [u8],
+) -> QuantizedQueryMeta {
+    debug_assert_eq!(rot_q.len(), q_values.len());
+    debug_assert_eq!(rot_q.len() * 4, rot_c_bytes.len());
+    if rot_q.is_empty() {
+        return QuantizedQueryMeta {
+            vl: 0.0,
+            delta: 0.0,
+            sum_q: 0.0,
+        };
+    }
+    if let Some(meta) =
+        crate::simd::try_pack_query_values_diff_simd(rot_q, rot_c_bytes, q_values)
+    {
+        return meta;
+    }
+    pack_query_values_from_diff_bytes_scalar(rot_q, rot_c_bytes, q_values)
+}
+
+fn pack_query_values_from_diff_bytes_scalar(
+    rot_q: &[f32],
+    rot_c_bytes: &[u8],
+    q_values: &mut [u8],
+) -> QuantizedQueryMeta {
+    debug_assert_eq!(rot_q.len(), q_values.len());
+    debug_assert_eq!(rot_q.len() * 4, rot_c_bytes.len());
+    let mut v_min = f32::INFINITY;
+    let mut v_max = f32::NEG_INFINITY;
+    let mut sum_q = 0.0f64;
+    for (&q, chunk) in rot_q.iter().zip(rot_c_bytes.as_chunks::<4>().0) {
+        let val = q - f32::from_le_bytes(*chunk);
+        if val < v_min {
+            v_min = val;
+        }
+        if val > v_max {
+            v_max = val;
+        }
+        sum_q += val as f64;
+    }
+    if rot_q.is_empty() {
+        return QuantizedQueryMeta {
+            vl: 0.0,
+            delta: 0.0,
+            sum_q: 0.0,
+        };
+    }
+    let span = v_max - v_min;
+    if span <= 1e-12 {
+        q_values.fill(0);
+        return QuantizedQueryMeta {
+            vl: v_min,
+            delta: 0.0,
+            sum_q: sum_q as f32,
+        };
+    }
+    let delta = span / 15.0;
+    let inv_delta = 15.0 / span;
+    for (dst, (&q, chunk)) in q_values
+        .iter_mut()
+        .zip(rot_q.iter().zip(rot_c_bytes.as_chunks::<4>().0))
+    {
+        let val = q - f32::from_le_bytes(*chunk);
+        *dst = ((val - v_min) * inv_delta).round().clamp(0.0, 15.0) as u8;
+    }
+    QuantizedQueryMeta {
+        vl: v_min,
+        delta,
+        sum_q: sum_q as f32,
+    }
+}
+
 /// 1-bit RaBitQ quantizer using a deterministic randomized Fast Walsh-Hadamard Transform.
 #[derive(Debug, Clone)]
 pub struct RabitqQuantizer {
@@ -935,6 +1022,57 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn test_pack_query_values_from_diff_bytes_matches_scalar() {
+        let mut rng = SmallRng::seed_from_u64(2027);
+        for len in [64usize, 128, 256, 512] {
+            for trial in 0..24 {
+                let (rot_q, rot_c): (Vec<f32>, Vec<f32>) = if trial == 0 {
+                    // Exact half-integer quantization grid boundaries (span = 15).
+                    let rot_q = (0..len)
+                        .map(|i| match i {
+                            0 => 0.0f32,
+                            1 => 15.0f32,
+                            _ => ((i % 15) as f32) + 0.5,
+                        })
+                        .collect();
+                    (rot_q, vec![0.0f32; len])
+                } else if trial == 1 {
+                    // Constant residual span -> degenerate quantization.
+                    (vec![0.25f32; len], vec![0.25f32; len])
+                } else {
+                    let rot_q: Vec<f32> =
+                        (0..len).map(|_| rng.random_range(-4.0f32..4.0f32)).collect();
+                    let rot_c: Vec<f32> =
+                        (0..len).map(|_| rng.random_range(-2.0f32..2.0f32)).collect();
+                    (rot_q, rot_c)
+                };
+                let rot_c_bytes: Vec<u8> =
+                    rot_c.iter().flat_map(|f| f.to_le_bytes()).collect();
+                let rot_diff: Vec<f32> = rot_q
+                    .iter()
+                    .zip(rot_c.iter())
+                    .map(|(&q, &c)| q - c)
+                    .collect();
+                let mut q_ref = vec![0u8; len];
+                let meta_ref = pack_query_values(&rot_diff, &mut q_ref);
+                let mut q_new = vec![0u8; len];
+                let meta_new =
+                    pack_query_values_from_diff_bytes(&rot_q, &rot_c_bytes, &mut q_new);
+                assert_eq!(q_new, q_ref, "q_values mismatch len={len} trial={trial}");
+                assert_eq!(meta_new.vl.to_bits(), meta_ref.vl.to_bits());
+                assert_eq!(meta_new.delta.to_bits(), meta_ref.delta.to_bits());
+                assert!(
+                    (meta_new.sum_q - meta_ref.sum_q).abs()
+                        <= 1e-3 * meta_ref.sum_q.abs().max(1.0),
+                    "sum_q mismatch len={len} trial={trial}: {} vs {}",
+                    meta_new.sum_q,
+                    meta_ref.sum_q
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_f_error_lower_bound_coverage() {
         let mut rng = SmallRng::seed_from_u64(4242);

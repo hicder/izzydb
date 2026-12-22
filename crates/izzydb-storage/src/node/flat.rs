@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use izzydb_core::config::NodeId;
+use izzydb_core::simd::f32_to_f16_bits;
 
 use super::internal::PackedInternalNode;
 #[allow(unused_imports)]
@@ -70,6 +71,15 @@ pub struct FlatCentroidTree {
     pub child_ids: Vec<NodeId>,
     /// Contiguous flat `[total_children * dim]` child centroids.
     pub child_centroids: Vec<f32>,
+    /// Contiguous flat `[total_children * dim]` child centroids encoded as IEEE-754
+    /// binary16 bits for fast SIMD routing.
+    pub child_centroids_f16: Vec<u16>,
+    /// Dense slice index into [`FlatCentroidTree::slices`] for each entry of `child_ids`,
+    /// or `u32::MAX` when the child is not an internal node in this arena (e.g. a leaf).
+    pub child_dense_idx: Vec<u32>,
+    /// Whether every stored centroid coordinate is finite and within the safe `f16` range
+    /// (`max_abs <= 32768.0`, and not globally tiny); when false, routing uses exact `f32`.
+    pub f16_usable: bool,
     /// Contiguous RaBitQ child codes (8-wide tiled per node; empty where unsupported).
     pub child_codes: Vec<u64>,
     /// Per-child RaBitQ code popcounts, aligned with `child_codes` padding.
@@ -105,24 +115,54 @@ impl FlatCentroidTree {
             index: HashMap::with_capacity(ids.len()),
             child_ids: Vec::new(),
             child_centroids: Vec::new(),
+            child_centroids_f16: Vec::new(),
+            child_dense_idx: Vec::new(),
+            f16_usable: false,
             child_codes: Vec::new(),
             child_code_popcounts: Vec::new(),
             child_res_norm_sqs: Vec::new(),
             child_scales: Vec::new(),
         };
+        let mut max_abs = 0.0f32;
+        let mut all_finite = true;
         for id in ids {
             let node = &internals[&id];
-            tree.append_node(id, node);
+            let (node_max_abs, node_finite) = tree.append_node(id, node);
+            if node_max_abs > max_abs {
+                max_abs = node_max_abs;
+            }
+            all_finite &= node_finite;
         }
+        tree.child_dense_idx = tree
+            .child_ids
+            .iter()
+            .map(|id| tree.index.get(id).copied().map_or(u32::MAX, |idx| idx as u32))
+            .collect();
+        tree.f16_usable =
+            all_finite && max_abs <= 32768.0 && (max_abs == 0.0 || max_abs >= 1e-3);
         tree
     }
 
-    fn append_node(&mut self, node_id: NodeId, node: &PackedInternalNode) {
+    fn append_node(&mut self, node_id: NodeId, node: &PackedInternalNode) -> (f32, bool) {
         let idx = self.slices.len();
         let child_start = self.child_ids.len();
         let has_codes = node.has_rabitq_codes();
         self.child_ids.extend_from_slice(&node.child_ids);
         self.child_centroids.extend_from_slice(&node.child_centroids);
+        let mut max_abs = 0.0f32;
+        let mut all_finite = true;
+        self.child_centroids_f16
+            .reserve(node.child_centroids.len());
+        for &x in &node.child_centroids {
+            if !x.is_finite() {
+                all_finite = false;
+            }
+            let a = x.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+            self.child_centroids_f16.push(f32_to_f16_bits(x));
+        }
         let codes_start = self.child_codes.len();
         let padded_start = self.child_code_popcounts.len();
         debug_assert_eq!(padded_start, self.child_res_norm_sqs.len());
@@ -147,6 +187,7 @@ impl FlatCentroidTree {
             padded_start,
             has_codes,
         });
+        (max_abs, all_finite)
     }
 
     /// Number of internal nodes in the arena.
@@ -161,6 +202,19 @@ impl FlatCentroidTree {
             tree: self,
             slice: self.slices[idx],
         })
+    }
+
+    /// Look up a node view by dense slice index (no hash lookup).
+    pub fn get_dense(&self, dense_idx: usize) -> FlatNodeView<'_> {
+        FlatNodeView {
+            tree: self,
+            slice: self.slices[dense_idx],
+        }
+    }
+
+    /// Dense slice index of `root_id`, if present in this arena.
+    pub fn root_dense_idx(&self, root_id: NodeId) -> Option<usize> {
+        self.index.get(&root_id).copied()
     }
 }
 
@@ -185,6 +239,20 @@ impl<'a> FlatNodeView<'a> {
     pub fn child_centroid(&self, idx: usize, dim: usize) -> &'a [f32] {
         let start = (self.slice.child_start + idx) * dim;
         &self.tree.child_centroids[start..start + dim]
+    }
+
+    /// Contiguous `[child_count * dim]` child centroids encoded as IEEE-754 binary16 bits.
+    pub fn child_centroids_f16(&self) -> &'a [u16] {
+        let dim = self.tree.dim;
+        let start = self.slice.child_start * dim;
+        let len = self.slice.child_count * dim;
+        &self.tree.child_centroids_f16[start..start + len]
+    }
+
+    /// Dense slice indices for each child, or `u32::MAX` for non-internal/absent children.
+    pub fn child_dense_indices(&self) -> &'a [u32] {
+        let start = self.slice.child_start;
+        &self.tree.child_dense_idx[start..start + self.slice.child_count]
     }
 
     /// Whether RaBitQ child codes are populated for this node.
@@ -291,6 +359,23 @@ impl FlatCentroidTree {
         let cstart = slice.child_start * dim;
         self.child_centroids[cstart..cstart + slice.child_count * dim]
             .copy_from_slice(&node.child_centroids);
+        let mut node_usable = true;
+        for (dst, &x) in self.child_centroids_f16[cstart..cstart + slice.child_count * dim]
+            .iter_mut()
+            .zip(node.child_centroids.iter())
+        {
+            if !x.is_finite() || x.abs() > 32768.0 {
+                node_usable = false;
+            }
+            *dst = f32_to_f16_bits(x);
+        }
+        if !node_usable {
+            self.f16_usable = false;
+        }
+        for (slot, &child_id) in node.child_ids.iter().enumerate() {
+            let dense = self.index.get(&child_id).map_or(u32::MAX, |&idx| idx as u32);
+            self.child_dense_idx[slice.child_start + slot] = dense;
+        }
         self.slices[idx].subtree_count = node.subtree_count;
         self.slices[idx].parent_id = node.parent_id;
         self.slices[idx].level = node.level;
