@@ -414,6 +414,21 @@ impl Storage {
     pub fn visit_vectors_pinned(
         &self,
         sorted_rows: &[RowId],
+        visit: impl FnMut(usize, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        if sorted_rows.is_empty() {
+            return Ok(());
+        }
+        let seg_snap = self.segment_snapshot();
+        self.visit_vectors_pinned_with_snapshot(&seg_snap, sorted_rows, visit)
+    }
+
+    /// [`visit_vectors_pinned`] against an already captured [`SegmentTableSnapshot`], avoiding a
+    /// fresh segment-table snapshot acquisition for each rerank wave.
+    pub fn visit_vectors_pinned_with_snapshot(
+        &self,
+        seg_snap: &SegmentTableSnapshot,
+        sorted_rows: &[RowId],
         mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<()>,
     ) -> Result<()> {
         if sorted_rows.is_empty() {
@@ -426,9 +441,8 @@ impl Storage {
             Open(usize),
         }
 
-        let seg_snap = self.segment_snapshot();
         let mut last_seg: Option<(SegmentId, bool)> = None;
-        let mut chunk_keys: Vec<(SegmentId, u32)> = Vec::new();
+        let mut last_chunk: Option<(SegmentId, u32)> = None;
         let mut raw_chunk_keys: Vec<[u8; 8]> = Vec::new();
         let mut open_rows: Vec<RowId> = Vec::new();
         let mut refs: Vec<RowVecRef> = Vec::with_capacity(sorted_rows.len());
@@ -453,11 +467,11 @@ impl Storage {
             if is_chunked {
                 let chunk = row.vector_chunk_idx();
                 let slot = row.vector_chunk_slot();
-                if chunk_keys.last().copied() != Some((seg, chunk)) {
-                    chunk_keys.push((seg, chunk));
+                if last_chunk != Some((seg, chunk)) {
+                    last_chunk = Some((seg, chunk));
                     raw_chunk_keys.push(vector_chunk_key(seg, chunk));
                 }
-                refs.push(RowVecRef::Chunk(chunk_keys.len() - 1, slot));
+                refs.push(RowVecRef::Chunk(raw_chunk_keys.len() - 1, slot));
             } else {
                 let open_idx = open_rows.len();
                 open_rows.push(row);

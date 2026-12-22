@@ -356,6 +356,7 @@ fn search_at_impl(
     let result = if profile.is_some() {
         finalize_candidates_counted(
             storage,
+            Some(seg_snap),
             &q,
             candidates,
             opts.k,
@@ -368,6 +369,7 @@ fn search_at_impl(
     } else {
         finalize_candidates_counted(
             storage,
+            Some(seg_snap),
             &q,
             candidates,
             opts.k,

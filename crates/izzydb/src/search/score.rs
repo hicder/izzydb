@@ -10,7 +10,7 @@ use izzydb_rabitq::{
     pack_query_values_from_diff_bytes,
 };
 use izzydb_storage::node::{LeafNodeView, PackedInternalNode};
-use izzydb_storage::{DBPinnableSlice, Storage};
+use izzydb_storage::{DBPinnableSlice, SegmentTableSnapshot, Storage};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -679,6 +679,7 @@ pub(crate) fn finalize_candidates(
 ) -> Result<Vec<(RowId, f32)>> {
     finalize_candidates_counted(
         storage,
+        None,
         q,
         candidates,
         k,
@@ -690,11 +691,94 @@ pub(crate) fn finalize_candidates(
     )
 }
 
+/// One exact-scored `(RowId, distance)` pair kept in the max-heap of the current best `k` hits.
+///
+/// ```text
+/// // The heap's top is the worst retained hit under `(distance, RowId)` ordering.
+/// let hit = ExactHit { row: RowId::new(0, 7), dist: 1.5 };
+/// ```
+#[derive(Debug, Clone, Copy)]
+struct ExactHit {
+    /// Internal row identifier of the scored vector.
+    row: RowId,
+    /// Exact distance between the query and `row` under the collection metric.
+    dist: f32,
+}
+
+impl PartialEq for ExactHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ExactHit {}
+
+impl Ord for ExactHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist
+            .total_cmp(&other.dist)
+            .then_with(|| self.row.cmp(&other.row))
+    }
+}
+
+impl PartialOrd for ExactHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Fetch and exact-score one row-sorted wave, updating the bounded top-`k` max-heap in place.
+#[allow(clippy::too_many_arguments)]
+fn score_exact_wave(
+    storage: &Storage,
+    seg_snap: Option<&SegmentTableSnapshot>,
+    q: &[f32],
+    rows: &[RowId],
+    dim: usize,
+    metric: DistanceMetric,
+    k: usize,
+    heap: &mut BinaryHeap<ExactHit>,
+) -> Result<()> {
+    let expected_bytes = dim * 4;
+    let visit = |idx: usize, opt_slice: Option<&[u8]>| -> Result<()> {
+        let row_id = rows[idx];
+        let slice = opt_slice.ok_or_else(|| {
+            TreeError::CorruptedData(format!("missing vector {row_id:?} in vector storage"))
+        })?;
+        if slice.len() != expected_bytes {
+            return Err(TreeError::CorruptedData(format!(
+                "vector {row_id:?} expected {expected_bytes} bytes, got {}",
+                slice.len()
+            )));
+        }
+        let item = ExactHit {
+            row: row_id,
+            dist: search_distance_bytes(metric, q, slice),
+        };
+        if heap.len() < k {
+            heap.push(item);
+        } else if let Some(mut top) = heap.peek_mut()
+            && item < *top
+        {
+            *top = item;
+        }
+        Ok(())
+    };
+    if let Some(snap) = seg_snap {
+        storage.visit_vectors_pinned_with_snapshot(snap, rows, visit)
+    } else {
+        storage.visit_vectors_pinned(rows, visit)
+    }
+}
+
 /// [`finalize_candidates`] optionally counting exact vectors read during reranking.
 /// When `already_deduped` is true the caller has already run [`dedup_candidates`] on `candidates`.
+/// When `seg_snap` is provided, vector reads reuse that segment snapshot instead of capturing a
+/// fresh one per wave.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_candidates_counted(
     storage: &Storage,
+    seg_snap: Option<&SegmentTableSnapshot>,
     q: &[f32],
     mut candidates: Vec<LeafCandidate>,
     k: usize,
@@ -704,6 +788,9 @@ pub(crate) fn finalize_candidates_counted(
     mut exact_vectors_read: Option<&mut usize>,
     already_deduped: bool,
 ) -> Result<Vec<(RowId, f32)>> {
+    if k == 0 {
+        return Ok(Vec::new());
+    }
     if !already_deduped {
         dedup_candidates(&mut candidates);
     }
@@ -721,37 +808,52 @@ pub(crate) fn finalize_candidates_counted(
         return Ok(Vec::new());
     }
 
-    // Error-bound-driven reranking: candidates are ordered by estimated distance; fetch exact
-    // vectors in small row-sorted batches and stop once every remaining candidate's lower
-    // bound exceeds the current exact k-th distance `tau_k` (no remaining candidate can enter
-    // the top-k). Typically only a fraction of the shortlist needs exact reads.
+    // Error-bound-driven reranking: probe the first `k.max(32)` candidates unconditionally to
+    // establish a tight exact `tau_k`, then fetch every remaining shortlist candidate whose
+    // lower bound is `<= tau_k` in coalesced row-sorted waves (instead of batching all
+    // candidates and only skipping when an entire suffix's minimum bound exceeds `tau_k`).
     let n = candidates.len();
-    let mut suffix_min_lb = vec![f32::INFINITY; n + 1];
-    for i in (0..n).rev() {
-        suffix_min_lb[i] = suffix_min_lb[i + 1].min(candidates[i].lower_bound);
+    let first_batch = k.max(32).min(n);
+    const MAX_WAVE: usize = 256;
+    let mut rows: Vec<RowId> = Vec::with_capacity(first_batch.max(MAX_WAVE.min(n)));
+    let mut heap: BinaryHeap<ExactHit> = BinaryHeap::with_capacity(k.min(n));
+
+    rows.extend(candidates[..first_batch].iter().map(|c| RowId(c.doc_id)));
+    rows.sort_unstable();
+    if let Some(count) = exact_vectors_read.as_deref_mut() {
+        *count += rows.len();
     }
-    const BATCH: usize = 64;
-    let mut results: Vec<(RowId, f32)> = Vec::new();
-    let mut idx = 0usize;
+    score_exact_wave(storage, seg_snap, q, &rows, dim, metric, k, &mut heap)?;
+
+    let mut idx = first_batch;
     while idx < n {
-        if results.len() >= k && k > 0 {
-            let mut dists: Vec<f32> = results.iter().map(|&(_, d)| d).collect();
-            dists.select_nth_unstable_by(k - 1, |a, b| a.total_cmp(b));
-            let tau_k = dists[k - 1];
-            if suffix_min_lb[idx] > tau_k {
-                break;
+        let tau_k = match heap.peek() {
+            Some(top) if heap.len() == k => top.dist,
+            _ => f32::INFINITY,
+        };
+        rows.clear();
+        while idx < n && rows.len() < MAX_WAVE {
+            let cand = &candidates[idx];
+            idx += 1;
+            if cand.lower_bound <= tau_k {
+                rows.push(RowId(cand.doc_id));
             }
         }
-        let end = (idx + BATCH).min(n);
-        let mut rows: Vec<RowId> = candidates[idx..end].iter().map(|c| RowId(c.doc_id)).collect();
+        if rows.is_empty() {
+            break;
+        }
         rows.sort_unstable();
         if let Some(count) = exact_vectors_read.as_deref_mut() {
             *count += rows.len();
         }
-        results.extend(score_exact_chunk(storage, q, &rows, dim, metric)?);
-        idx = end;
+        score_exact_wave(storage, seg_snap, q, &rows, dim, metric, k, &mut heap)?;
     }
-    select_top_k(&mut results, k, cmp_dist_row);
+
+    let mut results: Vec<(RowId, f32)> = heap
+        .drain()
+        .map(|item| (item.row, item.dist))
+        .collect();
+    results.sort_unstable_by(cmp_dist_row);
     Ok(results)
 }
 
@@ -1078,6 +1180,171 @@ pub(super) fn cmp_cand_dist_id(a: &LeafCandidate, b: &LeafCandidate) -> Ordering
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+    use tempfile::TempDir;
+
+    fn storage_with_vectors(
+        dim: usize,
+        vectors: &[(RowId, Vec<f32>)],
+    ) -> (TempDir, Storage) {
+        let dir = TempDir::new().unwrap();
+        let cfg = izzydb_core::schema::CollectionConfig::new(TreeConfig::new(
+            dim,
+            DistanceMetric::L2Squared,
+        ));
+        let (storage, _manifest, _ann) = Storage::open(dir.path(), &cfg).unwrap();
+        let mut batch = storage.new_batch();
+        for (row, vector) in vectors {
+            batch.put_vector(*row, vector);
+        }
+        storage.write_batch(batch).unwrap();
+        (dir, storage)
+    }
+
+    fn candidate(row: RowId, dist: f32, lower_bound: f32) -> LeafCandidate {
+        LeafCandidate {
+            doc_id: row.raw(),
+            dist,
+            lower_bound,
+        }
+    }
+
+    #[test]
+    fn finalize_prunes_individual_later_candidates_and_preserves_top_k() {
+        let rows: Vec<RowId> = (0..40).map(|i| RowId::new(0, i)).collect();
+        let vectors: Vec<(RowId, Vec<f32>)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &row)| {
+                let x = if i < 32 { i as f32 } else { 100.0 + i as f32 };
+                (row, vec![x, 0.0, 0.0, 0.0])
+            })
+            .collect();
+        let (_dir, storage) = storage_with_vectors(4, &vectors);
+        let q = [0.0f32; 4];
+        let candidates: Vec<LeafCandidate> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &row)| {
+                let lower_bound = if i == 39 {
+                    0.0
+                } else if i >= 32 {
+                    5.0
+                } else {
+                    i as f32 * 0.5
+                };
+                candidate(row, i as f32 * 0.5, lower_bound)
+            })
+            .collect();
+        let mut exact_read = 0usize;
+        let got = finalize_candidates_counted(
+            &storage,
+            None,
+            &q,
+            candidates,
+            3,
+            Some(40),
+            4,
+            DistanceMetric::L2Squared,
+            Some(&mut exact_read),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![(rows[0], 0.0), (rows[1], 1.0), (rows[2], 4.0)]
+        );
+        // Wave 1 always reads 32; only the last candidate (lower_bound = 0.0) survives wave 2.
+        assert_eq!(exact_read, 33);
+    }
+
+    #[test]
+    fn finalize_handles_small_shortlist_and_zero_k() {
+        let rows: Vec<RowId> = (0..10).map(|i| RowId::new(0, i)).collect();
+        let vectors: Vec<(RowId, Vec<f32>)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &row)| (row, vec![i as f32, 0.0, 0.0, 0.0]))
+            .collect();
+        let (_dir, storage) = storage_with_vectors(4, &vectors);
+        let q = [0.0f32; 4];
+        let candidates: Vec<LeafCandidate> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &row)| candidate(row, i as f32 * 0.5, 100.0))
+            .collect();
+        let mut exact_read = 0usize;
+        let got = finalize_candidates_counted(
+            &storage,
+            None,
+            &q,
+            candidates.clone(),
+            3,
+            Some(10),
+            4,
+            DistanceMetric::L2Squared,
+            Some(&mut exact_read),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![(rows[0], 0.0), (rows[1], 1.0), (rows[2], 4.0)]
+        );
+        assert_eq!(exact_read, 10);
+
+        let mut zero_read = 0usize;
+        let empty = finalize_candidates_counted(
+            &storage,
+            None,
+            &q,
+            candidates,
+            0,
+            Some(10),
+            4,
+            DistanceMetric::L2Squared,
+            Some(&mut zero_read),
+            false,
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(zero_read, 0);
+    }
+
+    #[test]
+    fn finalize_coalesces_survivors_across_multiple_waves() {
+        let rows: Vec<RowId> = (0..300).map(|i| RowId::new(0, i)).collect();
+        let vectors: Vec<(RowId, Vec<f32>)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &row)| (row, vec![i as f32, 0.0, 0.0, 0.0]))
+            .collect();
+        let (_dir, storage) = storage_with_vectors(4, &vectors);
+        let q = [0.0f32; 4];
+        let candidates: Vec<LeafCandidate> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &row)| candidate(row, i as f32 * 0.5, 0.0))
+            .collect();
+        let mut exact_read = 0usize;
+        let got = finalize_candidates_counted(
+            &storage,
+            None,
+            &q,
+            candidates,
+            3,
+            Some(300),
+            4,
+            DistanceMetric::L2Squared,
+            Some(&mut exact_read),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![(rows[0], 0.0), (rows[1], 1.0), (rows[2], 4.0)]
+        );
+        assert_eq!(exact_read, 300);
+    }
 
     #[test]
     fn bounded_leaf_queue_matches_btreeset_model() {
