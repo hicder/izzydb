@@ -252,14 +252,14 @@ fn golden_vector_plans() {
         (
             None,
             r#"
-Vector k=5 beam=4
+Vector k=5 beam=4 nprobe=4 internal_beam=4 rerank_cap=8
 └─ Unfiltered
 "#,
         ),
         (
             Some(&fts),
             r#"
-Vector k=5 beam=4
+Vector k=5 beam=4 nprobe=4 internal_beam=4 rerank_cap=8
 └─ Adaptive
    ├─ source: Fts body AllTokens "alpha"  est 150
    ├─ rows <= 4096: ExactScan
@@ -272,7 +272,7 @@ Vector k=5 beam=4
         (
             Some(&leaf),
             r#"
-Vector k=5 beam=4
+Vector k=5 beam=4 nprobe=4 internal_beam=4 rerank_cap=8
 └─ Adaptive
    ├─ source: Range price < 60.0  est 360  [open: Postings x1, sealed+cols: Postings x2, pruned 0]
    ├─ rows <= 4096: ExactScan
@@ -462,7 +462,7 @@ Facet specs=2
             },
         ),
         r#"
-Hybrid k=5 vector_k=5 bm25_candidates=20
+Hybrid k=5 vector_k=5 bm25_candidates=20 nprobe=4 internal_beam=4 rerank_cap=8
 └─ Hybrid
    ├─ shared filter: Postings tenant = "t3"  est 60
    ├─ vector leg: Adaptive
@@ -636,7 +636,7 @@ RankGrouped
             },
         ),
         r#"
-SearchGrouped k=10 beam=4
+SearchGrouped k=10 beam=4 nprobe=4 internal_beam=4 rerank_cap=8
 └─ GroupBy [stock] max_groups=2 group_size=3 null=Group oversample x4 rounds<=3
    ├─ inner: Adaptive
    │  ├─ source: Postings tenant = "t3"  est 60

@@ -2,7 +2,7 @@
 
 use izzydb_core::config::{LocalId, NodeId, RowId};
 use izzydb_core::error::Result;
-use izzydb_rabitq::{EncodeScratch, QuantizedEntry, RabitqQuantizer};
+use izzydb_rabitq::{EncodeScratch, QuantizedEntry, RabitqQuantizer, error_factor_from_factors};
 
 use super::*;
 
@@ -10,7 +10,10 @@ use super::*;
 ///
 /// Arrays (`row_ids`, `code_popcounts`, `res_norm_sqs`, `scales`, `codes`) are padded to
 /// `slot_cap.next_multiple_of(8)` so 8-wide RaBitQ SIMD loops execute cleanly over 64-byte tiles:
-/// `codes[((slot / 8) * rabitq_words + w) * 8 + (slot % 8)]`.
+/// `codes[((slot / 8) * rabitq_words + w) * 8 + (slot % 8)]`. On disk, `encode` transposes
+/// the codes into the v4 Fastscan layout and appends stored per-slot `f_error`s (see
+/// [`PackedLeafNode::encode`]); `decode` transposes back, so in-memory mutation paths are
+/// unchanged. v3 blobs decode identically and are scored by the legacy popcount kernels.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackedLeafNode {
     pub parent_id: Option<NodeId>,
@@ -336,6 +339,21 @@ impl PackedLeafNode {
         self.codes[(tile * rabitq_words + word) * 8 + lane]
     }
 
+    /// Serialize as leaf format v4 (Fastscan):
+    ///
+    /// ```text
+    /// header(24, version=4) | live_mask | row_ids[padded8]
+    /// | transposed codes: per 32-slot block, per 4-dim subquantizer, 16 bytes
+    ///   (byte i packs slot 2i subcode in low nibble, slot 2i+1 in high nibble)
+    /// | res_norm_sqs[padded8] | scales[padded8] | f_errors[padded8]
+    /// | centroid[dim] | rotated_centroid[padded_dim] | popcounts[padded8] | attr_block
+    /// ```
+    ///
+    /// The in-memory 8-wide tiled codes are transposed at encode time, so online
+    /// slot updates (`write_slot_code`) stay O(words) per slot. `f_errors` are derived
+    /// from `(res_norm_sq, scale)` with the confidence multiplier applied once (see
+    /// `izzydb_rabitq::error_factor_from_factors`) and stored per slot for the
+    /// register-level lower-bound pruning in the Fastscan kernels.
     pub fn encode(&self, dim: usize, padded_dim: usize, rabitq_words: usize) -> Vec<u8> {
         let padded_slots = self.slot_cap.next_multiple_of(8);
         let mask_words = self.slot_cap.div_ceil(64);
@@ -351,6 +369,37 @@ impl PackedLeafNode {
         debug_assert_eq!(self.scales.len(), padded_slots);
         debug_assert_eq!(self.codes.len(), padded_slots * rabitq_words);
 
+        // Transpose 1-bit codes into 32-wide nibble blocks: one block per 32 slots,
+        // each holding `groups` subquantizers x 16 packed bytes.
+        let blocks = self.slot_cap.div_ceil(32);
+        let groups = padded_dim / 4;
+        let mut transposed = vec![0u8; blocks * groups * 16];
+        for slot in 0..self.slot_cap {
+            let block = slot / 32;
+            for s in 0..groups {
+                let mut nib = 0u8;
+                for j in 0..4 {
+                    let d = s * 4 + j;
+                    let word = self.entry_code_word(slot, d / 64, rabitq_words);
+                    if (word >> (d % 64)) & 1 != 0 {
+                        nib |= 1 << j;
+                    }
+                }
+                let byte_idx = block * groups * 16 + s * 16 + (slot % 32) / 2;
+                if slot % 2 == 0 {
+                    transposed[byte_idx] |= nib;
+                } else {
+                    transposed[byte_idx] |= nib << 4;
+                }
+            }
+        }
+        // Stored per-slot error factors (confidence applied once, on this side).
+        let f_errors: Vec<f32> = (0..padded_slots)
+            .map(|i| {
+                error_factor_from_factors(self.res_norm_sqs[i], self.scales[i], padded_dim)
+            })
+            .collect();
+
         let attr_len = self.attr_block.len();
         assert!(
             attr_len <= 0x00FF_FFFF,
@@ -358,7 +407,9 @@ impl PackedLeafNode {
         );
         let total = LEAF_HEADER_LEN
             + mask_words * 8
-            + padded_slots * (8 + rabitq_words * 8 + 8)
+            + padded_slots * 8
+            + transposed.len()
+            + padded_slots * 12
             + (dim + padded_dim) * 4
             + pop_bytes
             + attr_len;
@@ -385,9 +436,10 @@ impl PackedLeafNode {
         buf.extend_from_slice(&(attr_len as u32).to_le_bytes()[0..3]);
         write_u64_le(&self.live_mask, &mut buf);
         write_u64_le(&self.row_ids, &mut buf);
-        write_u64_le(&self.codes, &mut buf);
+        buf.extend_from_slice(&transposed);
         write_f32_le(&self.res_norm_sqs, &mut buf);
         write_f32_le(&self.scales, &mut buf);
+        write_f32_le(&f_errors, &mut buf);
         write_f32_le(&self.centroid, &mut buf);
         write_f32_le(&self.rotated_centroid, &mut buf);
         if pop_u32 {
@@ -415,6 +467,37 @@ impl PackedLeafNode {
                 .map(|&c| u16::from_le_bytes(c) as u32)
                 .collect()
         };
+        // Rebuild the in-memory 8-wide tiled codes from either on-disk layout.
+        // (Stored v4 `f_error`s are derived data: re-encoding recomputes them from
+        // `(res_norm_sq, scale)` deterministically, so they are not kept in memory.)
+        let codes = if view.format_version == LEAF_FORMAT_VERSION_V3 {
+            read_u64_le(view.codes_bytes, padded_slots * rabitq_words)?
+        } else {
+            let groups = padded_dim / 4;
+            let mut tiled = vec![0u64; padded_slots * rabitq_words];
+            let mut slot_words = vec![0u64; rabitq_words];
+            for slot in 0..padded_slots {
+                slot_words.fill(0);
+                let block = slot / 32;
+                for s in 0..groups {
+                    let byte = view.codes_bytes
+                        [block * groups * 16 + s * 16 + (slot % 32) / 2];
+                    let nib = if slot % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                    for j in 0..4 {
+                        if (nib >> j) & 1 != 0 {
+                            let d = s * 4 + j;
+                            slot_words[d / 64] |= 1u64 << (d % 64);
+                        }
+                    }
+                }
+                let tile = slot >> 3;
+                let lane = slot & 7;
+                for (w, &word) in slot_words.iter().enumerate() {
+                    tiled[(tile * rabitq_words + w) * 8 + lane] = word;
+                }
+            }
+            tiled
+        };
         Ok(Self {
             parent_id: view.parent_id,
             slot_cap: view.slot_cap,
@@ -427,7 +510,7 @@ impl PackedLeafNode {
             code_popcounts,
             res_norm_sqs: read_f32_le(view.res_norm_sqs_bytes, padded_slots)?,
             scales: read_f32_le(view.scales_bytes, padded_slots)?,
-            codes: read_u64_le(view.codes_bytes, padded_slots * rabitq_words)?,
+            codes,
             attr_block: view.attr_bytes.to_vec(),
         })
     }
@@ -440,6 +523,11 @@ impl PackedLeafNode {
         QuantizedEntry {
             res_norm_sq: self.res_norm_sqs[slot],
             scale: self.scales[slot],
+            f_error: izzydb_rabitq::error_factor_from_factors(
+                self.res_norm_sqs[slot],
+                self.scales[slot],
+                self.rotated_centroid.len(),
+            ),
             code,
         }
     }

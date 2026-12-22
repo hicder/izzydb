@@ -102,6 +102,9 @@ pub const FTS_META_KEY: &[u8] = b"\x01fts_meta";
 pub const ATTR_COUNTS_VERSION_KEY: &[u8] = b"\x01attr_counts_v1";
 pub const DROPPED_SEGMENTS_KEY: &[u8] = b"\x01dropped_segments";
 pub const BULK_IMPORT_MARKER_KEY: &[u8] = b"\x01bulk_import_v3";
+/// Optional persisted centroid graph sidecar (compact f16/CSR form) in the default CF.
+/// Deleted atomically by any tree-structurally-changing transaction commit.
+pub const CENTROID_GRAPH_KEY: &[u8] = b"\x01centroid_graph";
 
 const DB_WRITE_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const ATTR_POSTING_PREFIX_LEN: usize = 3;
@@ -303,6 +306,8 @@ impl Storage {
                     stale_rows: 0,
                     vacuum_epoch: 0,
                     vacuum_cursor: 0,
+                    num_leaf_entries: 0,
+                    max_replicas: vcfg.max_replicas,
                 };
                 let init_leaf = PackedLeafNode::empty(None, vcfg.dim, storage.padded_dim);
                 let mut batch = storage.new_batch();
@@ -445,6 +450,32 @@ impl Storage {
         Ok(())
     }
 
+    /// Load the persisted centroid graph sidecar, if present and decodable.
+    ///
+    /// The graph is an optional routing accelerator whose absence (or a stale/invalid
+    /// blob) simply falls back to tree traversal, so decode failures yield `None`
+    /// rather than failing the open; callers re-validate dim/metric against the
+    /// collection config before use.
+    pub fn get_centroid_graph(&self) -> Option<crate::node::CentroidGraph> {
+        let bytes = self.db.get_pinned(CENTROID_GRAPH_KEY).ok()??;
+        crate::node::CentroidGraph::decode(&bytes).ok()
+    }
+
+    /// Persist the compact centroid graph sidecar in the default CF.
+    pub fn put_centroid_graph(&self, graph: &crate::node::CentroidGraph) -> Result<()> {
+        let mut batch = self.new_batch();
+        batch.put_centroid_graph(graph);
+        self.write_batch(batch)
+    }
+
+    /// Delete the persisted centroid graph sidecar (also done atomically inside
+    /// tree-structurally-changing transaction commits; see `TxContext::commit`).
+    pub fn delete_centroid_graph(&self) -> Result<()> {
+        let mut batch = self.new_batch();
+        batch.delete_centroid_graph();
+        self.write_batch(batch)
+    }
+
     /// Return the cached global routing reference centroid, if initialized.
     #[inline]
     pub fn routing_ref(&self) -> Option<Arc<Vec<f32>>> {
@@ -542,6 +573,7 @@ impl Storage {
             let allowed = k.as_ref() == MANIFEST_KEY
                 || k.as_ref() == ANN_META_KEY
                 || k.as_ref() == ROUTING_REF_KEY
+                || k.as_ref() == CENTROID_GRAPH_KEY
                 || k.as_ref() == SCHEMA_KEY
                 || k.as_ref() == ATTR_COUNTS_VERSION_KEY;
             if !allowed {

@@ -257,6 +257,9 @@ pub(super) fn bulk_append_checked(
             .unwrap_or_else(|| vec![0.0f32; dim]);
         seg_rabitq_ctx = Some((quantizer.clone(), seg_ref));
         let cbytes = combined_mmap.as_bytes();
+        crate::tree_builder::append_secondary_replicas(&mut built, vcfg, dim, |e| {
+            read_vector_at(cbytes, e.vec_idx, dim)
+        });
         let packed_leaves: Vec<(NodeId, PackedLeafNode)> = pool.install(|| {
             built
                 .leaves

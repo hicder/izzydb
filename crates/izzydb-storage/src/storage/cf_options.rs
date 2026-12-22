@@ -21,6 +21,10 @@ pub const DEFAULT_BLOCK_CACHE_BYTES: usize = 128 * 1024 * 1024;
 /// Data block size for large point-lookup column families (16 KiB).
 const LARGE_CF_BLOCK_SIZE: usize = 16 * 1024;
 
+/// Data block size for `cf_leaf_entries` (32 KiB) so a ~20-30 KiB posting-list leaf fits in a
+/// single uncompressed SST block with zero multi-block read amplification.
+const LEAF_CF_BLOCK_SIZE: usize = 32 * 1024;
+
 /// Data block size for the remaining column families (RocksDB default).
 const DEFAULT_CF_BLOCK_SIZE: usize = 4 * 1024;
 
@@ -103,7 +107,7 @@ pub(super) fn cf_tuning(cf_name: &str) -> CfTuning {
         CF_LEAF_ENTRIES => {
             tuning.bloom = false;
             tuning.two_level_index = true;
-            tuning.block_size = LARGE_CF_BLOCK_SIZE;
+            tuning.block_size = LEAF_CF_BLOCK_SIZE;
             tuning.uncompressed = true;
         }
         CF_NODE_SUMMARIES => {

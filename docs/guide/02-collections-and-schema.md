@@ -35,6 +35,18 @@ Search results always report a `distance` where **smaller is better**, whatever 
 | `enable_lire` | `true` | Reassign boundary vectors to better neighbor clusters after a split (SPFresh LIRE). Improves recall under churn. |
 | `lire_neighbor_count` | 8 | Neighbor leaves examined by LIRE. |
 | `centroid_drift_eps` | `1e-3` | Skip propagating centroid updates upward when drift is below this. |
+| `max_replicas` | `1` | Maximum leaf placements per vector (boundary multi-assignment; `1` = single assignment). Validated `1..=8`. |
+| `boundary_epsilon` | `0.0` | SPANN-style relative distance threshold for replica leaves (`0.35` recommended at scale; `0.0` disables). |
+| `soar_lambda` | `0.0` | SOAR orthogonality penalty weight for choosing secondary replica leaves (`1.0` recommended; `0.0` disables). |
+| `enable_rng_pruning` | `false` | SPANN RNG rule when selecting a third or later replica. |
+
+For billion-scale collections use the large preset instead of hand-tuning bounds — posting-list leaves (`min/max_leaf_size` 256/1024), wider fanout (64/256, shallower tree), and boundary/SOAR replication (`max_replicas = 3`, `boundary_epsilon = 0.35`, `soar_lambda = 1.0`, RNG pruning on):
+
+```rust
+let tree = TreeConfig::large_scale(96, DistanceMetric::L2Squared);
+```
+
+Replicated vectors still store their full-precision vector once (in `cf_vector_chunks`); only compact quantized codes are replicated per leaf, and search deduplicates by row. Lower-level knobs are also available as builders: `with_leaf_bounds(min, max)`, `with_internal_fanout(min, max)`, and `with_replication(max_replicas, boundary_epsilon, soar_lambda, enable_rng_pruning)`.
 
 These are public fields; set them directly:
 

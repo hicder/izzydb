@@ -163,13 +163,31 @@ impl Collection {
         })
     }
 
+    /// Resolved routing parameters (`nprobe`, `internal_beam`, `rerank_cap`) for the header.
+    fn routing_suffix(prepared: &Prepared<'_, '_>, options: &SearchOptions) -> String {
+        let Some(index) = &prepared.index else {
+            return String::new();
+        };
+        let nlist = index.shape().leaves;
+        let nprobe = options.resolved_nprobe(nlist);
+        let avg_fanout = crate::search::estimate_avg_internal_fanout(nlist, index.meta.root_level);
+        let internal_beam = options.resolved_internal_beam(nprobe, avg_fanout);
+        let rerank_cap = options.routing_rerank_cap(nprobe);
+        format!(" nprobe={nprobe} internal_beam={internal_beam} rerank_cap={rerank_cap}")
+    }
+
     fn report(&self, prepared: &Prepared<'_, '_>) -> Result<QueryPlanReport> {
         let ctx = &prepared.ctx;
         let filter = prepared.filter.as_ref();
         let renderer = Renderer::new(ctx);
         let (header, plan) = match prepared.request {
             QueryRequest::Search { options, .. } => (
-                format!("Vector k={} beam={}", options.k, options.beam_width),
+                format!(
+                    "Vector k={} beam={}{}",
+                    options.k,
+                    options.beam_width,
+                    Self::routing_suffix(prepared, &options)
+                ),
                 plan_vector(ctx, &CostParams::for_search(&options), &options, filter)?,
             ),
             QueryRequest::Rank { rank_by, top_k, .. } => (
@@ -200,8 +218,10 @@ impl Collection {
                 let shared_filter = filter.map(|f| f.as_source(ctx)).transpose()?;
                 (
                     format!(
-                        "Hybrid k={} vector_k={} bm25_candidates={candidates}",
-                        options.k, options.vector_search.k
+                        "Hybrid k={} vector_k={} bm25_candidates={candidates}{}",
+                        options.k,
+                        options.vector_search.k,
+                        Self::routing_suffix(prepared, &options.vector_search)
                     ),
                     PlanNode::Hybrid {
                         shared_filter,
@@ -217,7 +237,12 @@ impl Collection {
                 let raw_k = grouped_candidates(group_by, &params, options.k);
                 let inner = plan_vector(ctx, &params, &SearchOptions { k: raw_k, ..options }, filter)?;
                 (
-                    format!("SearchGrouped k={} beam={}", options.k, options.beam_width),
+                    format!(
+                        "SearchGrouped k={} beam={}{}",
+                        options.k,
+                        options.beam_width,
+                        Self::routing_suffix(prepared, &options)
+                    ),
                     self.group_plan(ctx, group_by, strategy_for(group_by, &params, false), inner),
                 )
             }

@@ -25,7 +25,7 @@ impl Collection {
         let Some(ref ann) = self.ann else {
             return Ok(VacuumStats::default());
         };
-        let stats = vacuum_ann_storage(
+        let (stats, changed_internals, structural_change) = vacuum_ann_storage(
             &self.storage,
             ann,
             &mut self.manifest,
@@ -34,14 +34,24 @@ impl Collection {
             &mut self.leaf_parent,
             budget,
         )?;
+        self.refresh_flat_centroid_tree(&changed_internals);
+        self.invalidate_centroid_graph_if(structural_change);
         let _ = compaction::retire_eligible_forwarding_segments(self)?;
+        // Retiring segments rewrites RowIds inside leaves via its own transactions;
+        // rebuild the arena and drop the graph snapshot unconditionally here.
+        self.rebuild_flat_centroid_tree();
+        self.centroid_graph = None;
         Ok(stats)
     }
 
     /// Merge eligible sealed segments (high tombstone ratio or undersized), forward RowIds,
     /// sweep ANN references, and retire obsolete segments.
     pub fn compact(&mut self, opts: CompactionOptions) -> Result<CompactionStats> {
-        compaction::run_compact(self, opts, &mut |_| Ok(()))
+        let stats = compaction::run_compact(self, opts, &mut |_| Ok(()))?;
+        // Compaction commits many transactions internally; rebuild derived state.
+        self.rebuild_flat_centroid_tree();
+        self.centroid_graph = None;
+        Ok(stats)
     }
 
     /// Test-only compaction entrypoint invoking `hook` at each phase boundary.
@@ -54,7 +64,10 @@ impl Collection {
     where
         F: FnMut(CompactionHookStage) -> Result<()>,
     {
-        compaction::run_compact(self, opts, hook)
+        let stats = compaction::run_compact(self, opts, hook)?;
+        self.rebuild_flat_centroid_tree();
+        self.centroid_graph = None;
+        Ok(stats)
     }
 
     /// Run background maintenance: build deferred `cf_columns`, vacuum ANN if stale ratio exceeds
@@ -91,7 +104,11 @@ impl Collection {
                 }
                 stats.columns_built += 1;
             }
+            let changed_internals = tx.dirty_internal_ids();
+            let structural_change = tx.tree_structure_changed();
             let (manifest, ann_meta) = tx.commit()?;
+            self.refresh_flat_centroid_tree(&changed_internals);
+            self.invalidate_centroid_graph_if(structural_change);
             self.manifest = manifest;
             self.ann_meta = ann_meta;
         }
@@ -134,7 +151,11 @@ impl Collection {
         );
         let updated = self.fts_index.compact_term_stats(&self.storage, &mut tx)?;
         if updated > 0 {
+            let changed_internals = tx.dirty_internal_ids();
+            let structural_change = tx.tree_structure_changed();
             let (manifest, ann_meta) = tx.commit()?;
+            self.refresh_flat_centroid_tree(&changed_internals);
+            self.invalidate_centroid_graph_if(structural_change);
             self.manifest = manifest;
             self.ann_meta = ann_meta;
         }

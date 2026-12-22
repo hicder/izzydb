@@ -101,7 +101,9 @@ impl RowIndexHook for AnnIndex {
     ) -> Result<()> {
         if had_vector {
             let meta = tx.ann_meta_mut()?;
-            meta.stale_rows += 1;
+            // Conservative upper bound with multi-assignment: every replica becomes stale.
+            // Reset to the exact observed count on vacuum epoch completion.
+            meta.stale_rows += meta.max_replicas.max(1) as u64;
             meta.num_vectors = meta.num_vectors.saturating_sub(1);
         }
         Ok(())
@@ -121,6 +123,8 @@ pub struct ClusteringTree {
     pub(crate) meta: AnnMeta,
     pub(crate) internal_cache: HashMap<NodeId, PackedInternalNode>,
     pub(crate) leaf_parent: HashMap<NodeId, NodeId>,
+    pub(crate) flat_centroid_tree: Option<izzydb_storage::node::FlatCentroidTree>,
+    pub(crate) centroid_graph: Option<izzydb_storage::node::CentroidGraph>,
 }
 
 impl ClusteringTree {
@@ -135,6 +139,14 @@ impl ClusteringTree {
         let storage = Arc::new(storage);
         let ann = AnnIndex::new(config, meta.rabitq_seed)?;
         let (internal_cache, leaf_parent) = load_internal_caches(&storage)?;
+        let flat_centroid_tree = Some(izzydb_storage::node::FlatCentroidTree::build(
+            &internal_cache,
+            ann.config.dim,
+            ann.quantizer.num_words(),
+        ));
+        let centroid_graph = storage.get_centroid_graph().filter(|g| {
+            g.dim == ann.config.dim && g.metric == ann.config.metric
+        });
         Ok(Self {
             storage,
             ann,
@@ -142,6 +154,8 @@ impl ClusteringTree {
             meta,
             internal_cache,
             leaf_parent,
+            flat_centroid_tree,
+            centroid_graph,
         })
     }
 
@@ -196,7 +210,11 @@ impl ClusteringTree {
             lire::run_lire_in_tx(&mut tx, split_pair, &self.ann.config, &self.ann.quantizer)?;
         }
 
+        let changed_internals = tx.dirty_internal_ids();
+        let structural_change = tx.tree_structure_changed();
         let (manifest, ann_meta) = tx.commit()?;
+        self.refresh_flat_centroid_tree(&changed_internals);
+        self.invalidate_centroid_graph_if(structural_change);
         self.manifest = manifest;
         self.meta = ann_meta.expect("ann_meta");
         Ok(())
@@ -216,9 +234,13 @@ impl ClusteringTree {
         );
         tx.tombstone_row(row)?;
         let meta = tx.ann_meta_mut()?;
-        meta.stale_rows += 1;
+        meta.stale_rows += meta.max_replicas.max(1) as u64;
         meta.num_vectors = meta.num_vectors.saturating_sub(1);
+        let changed_internals = tx.dirty_internal_ids();
+        let structural_change = tx.tree_structure_changed();
         let (manifest, ann_meta) = tx.commit()?;
+        self.refresh_flat_centroid_tree(&changed_internals);
+        self.invalidate_centroid_graph_if(structural_change);
         self.manifest = manifest;
         self.meta = ann_meta.expect("ann_meta");
         Ok(true)
@@ -233,7 +255,7 @@ impl ClusteringTree {
     /// Vacuum stale leaf entries and rebalance underflowing leaves up to `budget`.
     pub fn vacuum_ann(&mut self, budget: VacuumBudget) -> Result<VacuumStats> {
         let mut ann_meta = Some(self.meta.clone());
-        let stats = vacuum_ann_storage(
+        let (stats, changed_internals, structural_change) = vacuum_ann_storage(
             &self.storage,
             &self.ann,
             &mut self.manifest,
@@ -243,18 +265,87 @@ impl ClusteringTree {
             budget,
         )?;
         self.meta = ann_meta.expect("ann_meta");
+        self.refresh_flat_centroid_tree(&changed_internals);
+        self.invalidate_centroid_graph_if(structural_change);
         Ok(stats)
     }
 
-    pub fn search(&self, query: &[f32], k: usize, beam_width: usize) -> Result<Vec<(RowId, f32)>> {
-        search::search(
-            &self.storage,
+    /// Refresh the flat centroid arena after a commit, given the internal nodes the
+    /// transaction actually mutated: no-op when none changed, in-place `upsert_node`
+    /// for same-fanout updates, full rebuild only for structural changes.
+    pub(crate) fn refresh_flat_centroid_tree(&mut self, changed_internals: &[NodeId]) {
+        if changed_internals.is_empty() {
+            return;
+        }
+        if let Some(flat) = &mut self.flat_centroid_tree {
+            let mut upserted_all = true;
+            for &id in changed_internals {
+                match self.internal_cache.get(&id) {
+                    Some(node) if flat.upsert_node(id, node) => {}
+                    _ => {
+                        upserted_all = false;
+                        break;
+                    }
+                }
+            }
+            if upserted_all {
+                return;
+            }
+        }
+        self.flat_centroid_tree = Some(izzydb_storage::node::FlatCentroidTree::build(
             &self.internal_cache,
+            self.ann.config.dim,
+            self.ann.quantizer.num_words(),
+        ));
+    }
+
+    /// Drop the in-memory centroid graph after a tree-structurally-changing commit.
+    pub(crate) fn invalidate_centroid_graph_if(&mut self, structural_change: bool) {
+        if structural_change {
+            self.centroid_graph = None;
+        }
+    }
+
+    /// Build the optional in-memory centroid graph over leaf centroids; returns node count.
+    pub fn build_centroid_graph(&mut self) -> Result<usize> {
+        let dim = self.ann.config.dim;
+        let metric = self.ann.config.metric;
+        let mut items: Vec<(NodeId, Vec<f32>)> = Vec::new();
+        for node in self.internal_cache.values() {
+            if node.level == 1 {
+                for (i, &child) in node.child_ids.iter().enumerate() {
+                    items.push((child, node.child_centroid(i, dim).to_vec()));
+                }
+            }
+        }
+        items.sort_unstable_by_key(|&(id, _)| id);
+        items.dedup_by_key(|(id, _)| *id);
+        let leaf_ids: Vec<NodeId> = items.iter().map(|&(id, _)| id).collect();
+        let mut flat: Vec<f32> = Vec::with_capacity(items.len() * dim);
+        for (_, c) in &items {
+            flat.extend_from_slice(c);
+        }
+        let graph = izzydb_storage::node::CentroidGraph::build(&leaf_ids, &flat, dim, metric, 32, 128);
+        let n = graph.len();
+        self.storage.put_centroid_graph(&graph)?;
+        self.centroid_graph = Some(graph);
+        Ok(n)
+    }
+
+    pub fn search(&self, query: &[f32], k: usize, beam_width: usize) -> Result<Vec<(RowId, f32)>> {
+        search::search_at(
+            &self.storage,
+            &self.storage.segment_snapshot(),
+            &self.internal_cache,
+            self.flat_centroid_tree.as_ref(),
+            self.centroid_graph.as_ref(),
             &self.meta,
+            self.leaf_parent.len(),
             &self.ann.quantizer,
             query,
             SearchOptions::new(k, beam_width),
             &self.ann.config,
+            None,
         )
     }
 
@@ -265,14 +356,19 @@ impl ClusteringTree {
         beam_width: usize,
         rerank_candidates: usize,
     ) -> Result<Vec<(RowId, f32)>> {
-        search::search(
+        search::search_at(
             &self.storage,
+            &self.storage.segment_snapshot(),
             &self.internal_cache,
+            self.flat_centroid_tree.as_ref(),
+            self.centroid_graph.as_ref(),
             &self.meta,
+            self.leaf_parent.len(),
             &self.ann.quantizer,
             query,
             SearchOptions::new(k, beam_width).with_rerank(rerank_candidates),
             &self.ann.config,
+            None,
         )
     }
 
@@ -355,6 +451,7 @@ pub(crate) fn prune_and_remap_leaf(
     if dropped > 0 {
         let meta = tx.ann_meta_mut()?;
         meta.stale_rows = meta.stale_rows.saturating_sub(dropped);
+        meta.num_leaf_entries = meta.num_leaf_entries.saturating_sub(dropped);
     }
     leaf.stale_hint = 0;
     Ok((dropped, remapped))
@@ -385,6 +482,76 @@ fn leaf_view_has_stale_or_forwarded(
     false
 }
 
+/// Insert secondary replica copies of `row`/`vec` into boundary leaves selected by
+/// [`izzydb_core::config::select_secondary_leaves`] when multi-assignment is configured.
+///
+/// Replica slots do not move leaf centroids or subtree counts (they are extra posting-list
+/// entries); leaves already containing `row` or at the replica capacity cap are skipped, and
+/// `meta.num_leaf_entries` tracks every slot actually added.
+pub(crate) fn insert_replicas_in_tx(
+    tx: &mut TxContext<'_>,
+    row: RowId,
+    vec: &[f32],
+    config: &TreeConfig,
+    quantizer: &RabitqQuantizer,
+) -> Result<()> {
+    if config.max_replicas <= 1 || config.boundary_epsilon <= 0.0 {
+        return Ok(());
+    }
+    let meta = tx
+        .ann_meta()
+        .ok_or_else(|| TreeError::InvalidConfig("collection has no vector index".into()))?
+        .clone();
+    if meta.root_level == 0 {
+        return Ok(());
+    }
+    let dim = config.dim;
+    let candidates = search::search_leaves_with(
+        |id| tx.get_internal_node_ref(id),
+        &meta,
+        vec,
+        8,
+        config.insert_beam_width.max(8),
+        config,
+    )?;
+    if candidates.len() < 2 {
+        return Ok(());
+    }
+    let cand_ids: Vec<(NodeId, f32)> = candidates;
+    let mut centroids: Vec<f32> = Vec::with_capacity(cand_ids.len() * dim);
+    for &(leaf_id, _) in &cand_ids {
+        let leaf = tx.get_leaf_node(leaf_id)?;
+        centroids.extend_from_slice(&leaf.centroid);
+    }
+    let secondaries = izzydb_core::config::select_secondary_leaves(
+        vec,
+        &cand_ids,
+        &centroids,
+        dim,
+        config.metric,
+        config.max_replicas,
+        config.boundary_epsilon,
+        config.soar_lambda,
+        config.enable_rng_pruning,
+    );
+    let words = quantizer.num_words();
+    let cap = config.leaf_replica_cap();
+    let mut scratch = EncodeScratch::default();
+    let mut code = vec![0u64; words];
+    for leaf_id in secondaries {
+        let mut leaf = tx.get_leaf_node(leaf_id)?;
+        if leaf.entry_count() == 0 || leaf.entry_count() >= cap || leaf.find_slot(row).is_some() {
+            continue;
+        }
+        let (res_norm_sq, scale, popcnt) =
+            quantizer.encode_into_with_popcnt(vec, &leaf.centroid, &mut scratch, &mut code);
+        leaf.upsert_entry(row, None, res_norm_sq, scale, &code, popcnt, words);
+        tx.put_leaf_node(leaf_id, leaf);
+        tx.ann_meta_mut()?.num_leaf_entries += 1;
+    }
+    Ok(())
+}
+
 /// Insert a prepared vector for `row` (already persisted in `cf_vectors` via `tx`) into the ANN tree.
 /// Vacuums stale slots from an overflowing target leaf before splitting.
 pub(crate) fn insert_in_tx(
@@ -407,7 +574,11 @@ pub(crate) fn insert_in_tx(
 
     let mut leaf = tx.get_leaf_node(target_leaf)?;
     let old_centroid = leaf.centroid.clone();
-    tx.ann_meta_mut()?.num_vectors += 1;
+    {
+        let meta = tx.ann_meta_mut()?;
+        meta.num_vectors += 1;
+        meta.num_leaf_entries += 1;
+    }
 
     let words = quantizer.num_words();
     let mut dropped_on_overflow = 0u64;
@@ -494,11 +665,13 @@ pub(crate) fn insert_in_tx(
                 quantizer,
             )?;
         }
+        insert_replicas_in_tx(tx, row, vec, config, quantizer)?;
         Ok(None)
     } else {
         leaf.insert_slot_for_reencode(row, words);
         tx.put_leaf_node(target_leaf, leaf);
         let split_pair = split_node(tx, target_leaf, config, quantizer)?;
+        insert_replicas_in_tx(tx, row, vec, config, quantizer)?;
         Ok(Some(split_pair))
     }
 }

@@ -89,6 +89,8 @@ pub fn search_filtered_with_trace(
         meta,
         quantizer,
         config,
+        flat_tree: None,
+        centroid_graph: None,
     };
     let ctx = index.context(storage, schema, fts_index)?;
     let filter = FilterQuery::new(&ctx, CostParams::for_search(&opts), filter)?;
@@ -116,6 +118,10 @@ pub(crate) struct VectorIndex<'a> {
     pub quantizer: &'a RabitqQuantizer,
     /// Tree dimensions and metric.
     pub config: &'a TreeConfig,
+    /// Optional contiguous flat centroid arena for unfiltered routing.
+    pub flat_tree: Option<&'a izzydb_storage::node::FlatCentroidTree>,
+    /// Optional in-memory centroid graph for leaf routing.
+    pub centroid_graph: Option<&'a izzydb_storage::node::CentroidGraph>,
 }
 
 impl VectorIndex<'_> {
@@ -160,11 +166,15 @@ pub(crate) fn search_planned(
             ctx.storage,
             &ctx.snap,
             index.internal_cache,
+            index.flat_tree,
+            index.centroid_graph,
             index.meta,
+            index.shape().leaves,
             index.quantizer,
             query,
             opts,
             config,
+            None,
         );
     }
     let q = prepare_vector_cow(query, config.dim, config.metric)?;
@@ -256,11 +266,15 @@ fn exec_vector_plan(
                 storage,
                 &ctx.snap,
                 index.internal_cache,
+                index.flat_tree,
+                index.centroid_graph,
                 index.meta,
+                index.shape().leaves,
                 index.quantizer,
                 raw_query,
                 opts,
                 config,
+                None,
             )
         }
         VectorPlan::ExactScan { population } => {
@@ -679,8 +693,10 @@ pub(super) fn search_masked_traversal(
         scratch: &mut scratch,
         dot_q_meta,
         inv_sqrt_padded_dim,
+        padded_dim,
         rabitq_words,
         metric: config.metric,
+        prune_threshold: None,
     };
 
     let target = opts.rerank_candidates.unwrap_or(opts.k).max(opts.k);
@@ -713,6 +729,7 @@ pub(super) fn search_masked_traversal(
         max_expanded,
         opts.descent_gap_scale,
         opts.routing_probe_expand,
+        opts.routing_probe_expand_max_extra,
         routing_query.as_ref(),
     );
     traversal.seed_leaves(
@@ -779,6 +796,8 @@ pub(super) fn search_masked_traversal(
             any_forwarded |= leaf_forwarded;
             score_leaf_view(&view, Some(&mask_buf), &mut score_ctx, &mut candidates);
         }
+        // Replicated/forwarded RowIds across leaves must not count twice toward `target`.
+        dedup_candidates(&mut candidates);
 
         if (candidates.len() >= target && probed_leaves >= opts.beam_width)
             || traversal.is_exhausted()
@@ -849,8 +868,10 @@ pub(super) fn search_post_filter(
         scratch: &mut scratch,
         dot_q_meta,
         inv_sqrt_padded_dim,
+        padded_dim,
         rabitq_words,
         metric: config.metric,
+        prune_threshold: None,
     };
 
     let target = opts.rerank_candidates.unwrap_or(opts.k).max(opts.k);
@@ -870,6 +891,7 @@ pub(super) fn search_post_filter(
     let mut probed_leaves = 0usize;
     let mut batch_target = opts.beam_width;
     let mut verified: Vec<LeafCandidate> = Vec::with_capacity(target.max(opts.beam_width * 16));
+    let mut seen_rows: std::collections::HashSet<RowId> = std::collections::HashSet::new();
     let mut batch_leaves: Vec<NodeId> = Vec::new();
     let mut batch_cands: Vec<LeafCandidate> = Vec::new();
     let mut mask_buf: Vec<u64> = Vec::new();
@@ -885,6 +907,7 @@ pub(super) fn search_post_filter(
         max_expanded,
         opts.descent_gap_scale,
         opts.routing_probe_expand,
+        opts.routing_probe_expand_max_extra,
         routing_query.as_ref(),
     );
     traversal.seed_leaves(
@@ -968,6 +991,10 @@ pub(super) fn search_post_filter(
         if batch_forwarded {
             resolve_and_dedup_forwarded(seg_snap, &dropped, &mut batch_cands);
         }
+        // Skip RowIds already verified from an earlier leaf (replica copies), keeping the
+        // minimum-distance copy of each new row.
+        dedup_candidates(&mut batch_cands);
+        batch_cands.retain(|c| seen_rows.insert(RowId(c.doc_id)));
 
         if let Some(postings) = &mut posting_membership {
             postings.retain_matches(storage, seg_snap, &mut batch_cands)?;
@@ -1105,7 +1132,7 @@ fn verify_chunk(
 /// raw distances would expand nearly every reachable internal node before popping a leaf.
 ///
 /// ```text
-/// let mut traversal = StagedTraversal::new(meta.root_id, meta.root_level, 8, 128, 0.5, 2.0, None);
+/// let mut traversal = StagedTraversal::new(meta.root_id, meta.root_level, 8, 128, 0.5, 2.0, 256, None);
 /// traversal.seed_leaves(&summaries, &internal_cache, q, dim, metric, pruner)?;
 /// traversal.take_leaves(8, 128, &mut out, &summaries, &internal_cache, q, dim, metric, pruner)?;
 /// ```
@@ -1124,8 +1151,10 @@ pub(super) struct StagedTraversal<'q> {
     dists: Vec<f32>,
     /// Per-query parent-to-child distance gaps used to rank internal nodes against leaves.
     gaps: DescentGaps,
-    /// Multiplier for exact centroid re-scoring after RaBitQ child filtering (`probe_expand * beam_width`).
+    /// Multiplier for exact centroid re-scoring after RaBitQ child filtering.
     probe_expand: f32,
+    /// Additive cap on exact centroid re-scoring per expansion.
+    probe_expand_max_extra: usize,
     /// Optional RaBitQ routing state used to pre-filter internal-node child centroids.
     routing_query: Option<&'q RoutingQuery>,
     /// Scratch RaBitQ candidate buffer reused across `score_node` calls.
@@ -1135,6 +1164,7 @@ pub(super) struct StagedTraversal<'q> {
 }
 
 impl<'q> StagedTraversal<'q> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         root_id: NodeId,
         root_level: u8,
@@ -1142,6 +1172,7 @@ impl<'q> StagedTraversal<'q> {
         max_expanded: usize,
         gap_scale: f32,
         probe_expand: f32,
+        probe_expand_max_extra: usize,
         routing_query: Option<&'q RoutingQuery>,
     ) -> Self {
         Self {
@@ -1155,6 +1186,7 @@ impl<'q> StagedTraversal<'q> {
             dists: Vec::new(),
             gaps: DescentGaps::new(root_level, gap_scale),
             probe_expand,
+            probe_expand_max_extra,
             routing_query,
             approx: Vec::new(),
             rabitq_candidates: Vec::new(),
@@ -1324,9 +1356,11 @@ impl<'q> StagedTraversal<'q> {
             }
         }
 
-        let frontier_rerank = ((self.beam_width as f32) * self.probe_expand.max(1.0))
-            .ceil()
-            .max(self.beam_width as f32) as usize;
+        let frontier_rerank = routing_rerank_cap_for(
+            self.beam_width,
+            self.probe_expand,
+            self.probe_expand_max_extra,
+        );
         // `seed_leaves` selects up to `beam_width` winners across the root/frontier, whereas
         // `expand_one` expands a single non-root node (~100 children) into the priority queues.
         let rerank_n = if parents.len() == 1 && parents[0].0 != self.root_id {

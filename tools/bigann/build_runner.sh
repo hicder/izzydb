@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Build the Rust IzzyDB runner used by the BIGANN benchmark adapter.
+# Set IZZYDB_FEATURES=io-uring to enable async io_uring MultiGet reads.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,5 +11,9 @@ CRATE="$HERE/izzydb_runner"
 # can share build artifacts.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
 
-cargo build --release --manifest-path "$CRATE/Cargo.toml"
+if [ -n "${IZZYDB_FEATURES:-}" ]; then
+  cargo build --release --manifest-path "$CRATE/Cargo.toml" --features "$IZZYDB_FEATURES"
+else
+  cargo build --release --manifest-path "$CRATE/Cargo.toml"
+fi
 echo "Built $CARGO_TARGET_DIR/release/izzydb_runner"

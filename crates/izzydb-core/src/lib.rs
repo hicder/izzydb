@@ -15,7 +15,7 @@ pub mod simd;
 pub use config::{
     AttrId, DEFAULT_SEAL_ROWS, DistanceMetric, DocId, FTS_BLOCK_SIZE, LocalId,
     MAX_SEGMENT_ROWS, NodeId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentConfig, SegmentId,
-    SkipChunk, TermId, TreeConfig,
+    SkipChunk, TermId, TreeConfig, leaf_replica_cap, select_secondary_leaves,
 };
 pub use error::{Result, TreeError};
 pub use facet::{

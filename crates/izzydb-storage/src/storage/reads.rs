@@ -31,6 +31,19 @@ use super::*;
 type RabitqOverflowMap = std::collections::HashMap<SegmentId, Arc<[u8]>>;
 
 impl Storage {
+    /// Read options for batched point reads on the search hot path.
+    ///
+    /// Enables RocksDB `async_io` (io_uring-backed overlapping reads) when the `io-uring`
+    /// feature is compiled in, so concurrent leaf/rerank `MultiGet` batches issue in parallel
+    /// in kernel space instead of serializing `pread()` calls. No-op otherwise.
+    pub fn async_read_options(&self) -> ReadOptions {
+        #[allow(unused_mut)]
+        let mut ro = ReadOptions::default();
+        #[cfg(feature = "io-uring")]
+        ro.set_async_io(true);
+        ro
+    }
+
     /// Take a point-in-time RocksDB snapshot and read `(Manifest, SegmentTableSnapshot, cf_id_map)`
     /// at that exact snapshot.
     #[allow(clippy::type_complexity)]
@@ -456,7 +469,8 @@ impl Storage {
             Vec::with_capacity(raw_chunk_keys.len());
         if !raw_chunk_keys.is_empty() {
             let cf = self.cf(CF_VECTOR_CHUNKS)?;
-            for res in self.db.batched_multi_get_cf(cf, raw_chunk_keys.iter(), true) {
+            let ro = self.async_read_options();
+            for res in self.db.batched_multi_get_cf_opt(cf, raw_chunk_keys.iter(), true, &ro) {
                 chunk_slices.push(res.map_err(map_db_err)?);
             }
         }
@@ -605,7 +619,8 @@ impl Storage {
         }
         let cf = self.cf(CF_LEAF_ENTRIES)?;
         let keys: Vec<[u8; 4]> = sorted_leaf_ids.iter().map(|&id| node_key(id)).collect();
-        let results = self.db.batched_multi_get_cf(cf, keys.iter(), true);
+        let ro = self.async_read_options();
+        let results = self.db.batched_multi_get_cf_opt(cf, keys.iter(), true, &ro);
         let mut out = Vec::with_capacity(sorted_leaf_ids.len());
         for res in results {
             out.push(res.map_err(map_db_err)?);

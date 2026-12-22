@@ -76,7 +76,8 @@ pub fn verify_tree_invariants(
     let mut visited_internal = HashSet::new();
     let mut visited_leaves = HashSet::new();
     let mut expected_leaf_parent = HashMap::new();
-    let mut seen_live_rows: HashSet<RowId> = HashSet::new();
+    let mut live_row_counts: HashMap<RowId, usize> = HashMap::new();
+    let mut total_leaf_slots: u64 = 0;
     let mut stale_count = 0u64;
     let mut min_leaf = usize::MAX;
     let mut max_leaf = 0usize;
@@ -116,10 +117,12 @@ pub fn verify_tree_invariants(
                 )));
             }
             let count = leaf.entry_count();
-            if leaf.slot_cap > config.max_leaf_size {
+            total_leaf_slots += count as u64;
+            let replica_cap = config.leaf_replica_cap();
+            if leaf.slot_cap > replica_cap {
                 return Err(TreeError::InvariantViolation(format!(
-                    "leaf {node_id} slot_cap {} > max_leaf_size {}",
-                    leaf.slot_cap, config.max_leaf_size
+                    "leaf {node_id} slot_cap {} > leaf_replica_cap {}",
+                    leaf.slot_cap, replica_cap
                 )));
             }
             if is_root {
@@ -129,16 +132,17 @@ pub fn verify_tree_invariants(
                         config.max_leaf_size
                     )));
                 }
-            } else if count < config.min_leaf_size || count > config.max_leaf_size {
+            } else if count < config.min_leaf_size || count > replica_cap {
                 return Err(TreeError::InvariantViolation(format!(
                     "leaf {node_id} count {count} not in {}..={}",
-                    config.min_leaf_size, config.max_leaf_size
+                    config.min_leaf_size, replica_cap
                 )));
             }
             min_leaf = min_leaf.min(count);
             max_leaf = max_leaf.max(count);
 
             let mut slot_live = 0usize;
+            let mut leaf_seen: HashSet<RowId> = HashSet::new();
             for slot in 0..leaf.slot_cap {
                 if !leaf.is_live(slot) {
                     continue;
@@ -157,11 +161,12 @@ pub fn verify_tree_invariants(
                                 "invalid vector for {resolved:?}"
                             )));
                         }
-                        if !seen_live_rows.insert(resolved) {
+                        if !leaf_seen.insert(resolved) {
                             return Err(TreeError::InvariantViolation(format!(
-                                "duplicate live row {resolved:?} in ANN leaves"
+                                "duplicate live row {resolved:?} within leaf {node_id}"
                             )));
                         }
+                        *live_row_counts.entry(resolved).or_insert(0) += 1;
                     }
                     _ => {
                         stale_count += 1;
@@ -270,17 +275,38 @@ pub fn verify_tree_invariants(
             "orphaned tree nodes unreachable from root".into(),
         ));
     }
-    if seen_live_rows.len() as u64 != disk_meta.num_vectors {
+    if live_row_counts.len() as u64 != disk_meta.num_vectors {
         return Err(TreeError::InvariantViolation(format!(
             "live ANN rows {} != AnnMeta.num_vectors {}",
-            seen_live_rows.len(),
+            live_row_counts.len(),
             disk_meta.num_vectors
         )));
     }
-    if stale_count != disk_meta.stale_rows {
+    let replica_bound = (config.max_replicas.max(disk_meta.max_replicas).max(1)) as usize;
+    for (&row, &count) in &live_row_counts {
+        if count == 0 || count > replica_bound {
+            return Err(TreeError::InvariantViolation(format!(
+                "live row {row:?} replica count {count} outside 1..={replica_bound}"
+            )));
+        }
+    }
+    if disk_meta.max_replicas > 1 {
+        if stale_count > disk_meta.stale_rows {
+            return Err(TreeError::InvariantViolation(format!(
+                "stale ANN slots {stale_count} > AnnMeta.stale_rows upper bound {}",
+                disk_meta.stale_rows
+            )));
+        }
+    } else if stale_count != disk_meta.stale_rows {
         return Err(TreeError::InvariantViolation(format!(
             "stale ANN slots {stale_count} != AnnMeta.stale_rows {}",
             disk_meta.stale_rows
+        )));
+    }
+    if total_leaf_slots != disk_meta.num_leaf_entries {
+        return Err(TreeError::InvariantViolation(format!(
+            "total leaf slots {total_leaf_slots} != AnnMeta.num_leaf_entries {}",
+            disk_meta.num_leaf_entries
         )));
     }
 

@@ -148,6 +148,7 @@ pub(super) unsafe fn score_leaf_neon<const METRIC: u8, const MASKED: bool>(
                 out.push(LeafCandidate {
                     doc_id: doc_ids[lane],
                     dist: dists[lane],
+                    lower_bound: dists[lane],
                 });
             }
         } else {
@@ -156,6 +157,7 @@ pub(super) unsafe fn score_leaf_neon<const METRIC: u8, const MASKED: bool>(
                     out.push(LeafCandidate {
                         doc_id: doc_ids[lane],
                         dist: dists[lane],
+                        lower_bound: dists[lane],
                     });
                 }
             }
@@ -168,6 +170,117 @@ pub(super) unsafe fn score_leaf_neon<const METRIC: u8, const MASKED: bool>(
         while i < n {
             out.push(score_single_entry_scalar::<METRIC>(params, i));
             i += 1;
+        }
+    }
+}
+
+/// Build per-subquantizer Fastscan LUTs (see the x86 kernel for the layout).
+fn fastscan_luts(params: &super::FastscanLeafScoreParams<'_>) -> Vec<u8> {
+    let groups = params.padded_dim / 4;
+    let mut lut = vec![0u8; groups * 16];
+    for s in 0..groups {
+        // DP recurrence: lut[n] = lut[n without lowest set bit] + q[4s + tz(n)].
+        lut[s * 16] = 0;
+        for nib in 1..16usize {
+            let j = nib.trailing_zeros() as usize;
+            lut[s * 16 + nib] = lut[s * 16 + (nib ^ (1 << j))] + params.q_values[s * 4 + j];
+        }
+    }
+    lut
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn score_leaf_fastscan_neon<const METRIC: u8, const MASKED: bool>(
+    params: &super::FastscanLeafScoreParams<'_>,
+    allowed_slots: &[u64],
+    out: &mut Vec<LeafCandidate>,
+) {
+    use std::arch::aarch64::*;
+    use super::scalar::fastscan_slot_dist;
+
+    let n = params.slot_cap;
+    let groups = params.padded_dim / 4;
+    let blocks = n.div_ceil(32);
+    if !MASKED {
+        out.reserve(n);
+    }
+    let lut = fastscan_luts(params);
+    let codes_ptr = params.codes_bytes.as_ptr();
+    let lut_ptr = lut.as_ptr();
+    let mask0f = vdupq_n_u8(0x0F);
+    // p_x comes from the stored popcounts (see the x86 kernels).
+    let read_pop = |slot: usize| -> u32 {
+        if params.popcount_u32 {
+            u32::from_le_bytes(
+                params.code_popcounts_bytes[slot * 4..slot * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        } else {
+            u16::from_le_bytes([
+                params.code_popcounts_bytes[slot * 2],
+                params.code_popcounts_bytes[slot * 2 + 1],
+            ]) as u32
+        }
+    };
+
+    for block in 0..blocks {
+        unsafe {
+            let mut qe_lo = vdupq_n_u16(0);
+            let mut qe_hi = vdupq_n_u16(0);
+            let mut qo_lo = vdupq_n_u16(0);
+            let mut qo_hi = vdupq_n_u16(0);
+            let block_ptr = codes_ptr.add(block * groups * 16);
+            for s in 0..groups {
+                let packed = vld1q_u8(block_ptr.add(s * 16));
+                let lutv = vld1q_u8(lut_ptr.add(s * 16));
+                let even_idx = vandq_u8(packed, mask0f);
+                let odd_idx = vandq_u8(vshrq_n_u8::<4>(packed), mask0f);
+                let even_q = vqtbl1q_u8(lutv, even_idx);
+                let odd_q = vqtbl1q_u8(lutv, odd_idx);
+                qe_lo = vaddq_u16(qe_lo, vmovl_u8(vget_low_u8(even_q)));
+                qe_hi = vaddq_u16(qe_hi, vmovl_u8(vget_high_u8(even_q)));
+                qo_lo = vaddq_u16(qo_lo, vmovl_u8(vget_low_u8(odd_q)));
+                qo_hi = vaddq_u16(qo_hi, vmovl_u8(vget_high_u8(odd_q)));
+            }
+            let mut ew = [0u16; 16];
+            let mut ow = [0u16; 16];
+            vst1q_u16(ew.as_mut_ptr(), qe_lo);
+            vst1q_u16(ew.as_mut_ptr().add(8), qe_hi);
+            vst1q_u16(ow.as_mut_ptr(), qo_lo);
+            vst1q_u16(ow.as_mut_ptr().add(8), qo_hi);
+
+            for lane in 0..32usize {
+                let slot = block * 32 + lane;
+                if slot >= n {
+                    break;
+                }
+                if MASKED && ((allowed_slots[slot / 64] >> (slot % 64)) & 1) == 0 {
+                    continue;
+                }
+                let weighted = if lane & 1 == 0 {
+                    ew[lane / 2] as u32
+                } else {
+                    ow[lane / 2] as u32
+                };
+                let pops = read_pop(slot);
+                let (dist, lb) = fastscan_slot_dist::<METRIC>(params, slot, weighted, pops);
+                if let Some(t) = params.prune_threshold
+                    && lb > t
+                {
+                    continue;
+                }
+                let doc_id = u64::from_le_bytes(
+                    params.doc_ids_bytes[slot * 8..slot * 8 + 8]
+                        .try_into()
+                        .unwrap(),
+                );
+                out.push(LeafCandidate {
+                    doc_id,
+                    dist,
+                    lower_bound: lb,
+                });
+            }
         }
     }
 }

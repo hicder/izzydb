@@ -27,6 +27,14 @@ pub struct ManifestAnnMeta {
     pub stale_rows: u64,
     pub vacuum_epoch: u64,
     pub vacuum_cursor: NodeId,
+    #[serde(default)]
+    pub num_leaf_entries: u64,
+    #[serde(default = "default_max_replicas_one")]
+    pub max_replicas: u8,
+}
+
+fn default_max_replicas_one() -> u8 {
+    1
 }
 
 impl From<&AnnMeta> for ManifestAnnMeta {
@@ -43,6 +51,8 @@ impl From<&AnnMeta> for ManifestAnnMeta {
             stale_rows: m.stale_rows,
             vacuum_epoch: m.vacuum_epoch,
             vacuum_cursor: m.vacuum_cursor,
+            num_leaf_entries: m.num_leaf_entries,
+            max_replicas: m.max_replicas,
         }
     }
 }
@@ -61,6 +71,16 @@ impl ManifestAnnMeta {
             stale_rows: self.stale_rows,
             vacuum_epoch: self.vacuum_epoch,
             vacuum_cursor: self.vacuum_cursor,
+            num_leaf_entries: if self.num_leaf_entries == 0 {
+                self.num_vectors
+            } else {
+                self.num_leaf_entries
+            },
+            max_replicas: if self.max_replicas == 0 {
+                1
+            } else {
+                self.max_replicas
+            },
         })
     }
 }

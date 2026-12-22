@@ -702,15 +702,17 @@ pub(crate) fn apply_point_columns_batch(
             if has_ann {
                 mark_affected_leaves_dirty(&mut tx, &coll.storage, &ctx.leaf_rows)?;
             }
+            let changed_internals = tx.dirty_internal_ids();
+            let structural_change = tx.tree_structure_changed();
             let (m, am) = tx.commit()?;
-            Some((m, am))
+            Some((m, am, changed_internals, structural_change))
         } else {
             None
         };
         (any_changed, committed, ctx)
     };
-    if any_changed && let Some((m, am)) = committed {
-        coll.apply_tx_commit(m, am);
+    if any_changed && let Some((m, am, changed_internals, structural_change)) = committed {
+        coll.apply_tx_commit(m, am, &changed_internals, structural_change);
         invalidate_touched_postings(&coll.storage, &ctx);
     }
     Ok(())

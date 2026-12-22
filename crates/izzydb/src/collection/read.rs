@@ -12,7 +12,7 @@ use izzydb_storage::node::decode_f32_slice;
 
 use crate::filter_plan::FilterPlanTrace;
 use crate::planner::{CostParams, ExecStats, FilterQuery};
-use crate::search::{VectorIndex, search_planned};
+use crate::search::{AnnSearchProfile, VectorIndex, search_at, search_planned};
 use crate::segments::RowResolver;
 use crate::SearchOptions;
 
@@ -124,6 +124,50 @@ impl Collection {
         self.search_with_trace(query, opts, filter, &mut trace)
     }
 
+    /// [`Collection::search`] with opt-in ANN stage profiling.
+    ///
+    /// Unfiltered queries run the same `search_at` execution as the planner's unfiltered
+    /// regime, additionally filling `profile` (see [`AnnSearchProfile`]); filtered queries
+    /// delegate to [`Collection::search_with_trace`] and leave the ANN stage fields unset.
+    /// The unprofiled [`Collection::search`] path collects nothing.
+    ///
+    /// ```text
+    /// let mut profile = AnnSearchProfile::default();
+    /// let hits = collection.search_with_ann_profile(&q, opts, None, &mut profile)?;
+    /// ```
+    pub fn search_with_ann_profile(
+        &self,
+        query: &[f32],
+        opts: SearchOptions,
+        filter: Option<&Filter>,
+        profile: &mut AnnSearchProfile,
+    ) -> Result<Vec<SearchResult>> {
+        let Some(filter) = filter else {
+            let index = self.vector_index()?;
+            let seg_snap = self.storage.segment_snapshot();
+            let row_hits = search_at(
+                &self.storage,
+                &seg_snap,
+                index.internal_cache,
+                index.flat_tree,
+                index.centroid_graph,
+                index.meta,
+                index.shape().leaves,
+                index.quantizer,
+                query,
+                opts,
+                index.config,
+                Some(profile),
+            )?;
+            let resolve_start = std::time::Instant::now();
+            let results = self.resolve_search_results(row_hits)?;
+            profile.resolve_ns += resolve_start.elapsed().as_nanos() as u64;
+            return Ok(results);
+        };
+        let mut trace = FilterPlanTrace::default();
+        self.search_with_trace(query, opts, Some(filter), &mut trace)
+    }
+
     /// [`Collection::search`] with planner and regime diagnostics.
     pub fn search_with_trace(
         &self,
@@ -156,6 +200,8 @@ impl Collection {
             meta,
             quantizer: &ann.quantizer,
             config: &ann.config,
+            flat_tree: self.flat_centroid_tree.as_ref(),
+            centroid_graph: self.centroid_graph.as_ref(),
         })
     }
 

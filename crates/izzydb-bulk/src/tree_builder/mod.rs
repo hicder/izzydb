@@ -1,4 +1,6 @@
 
+use std::collections::HashMap;
+
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
@@ -69,6 +71,8 @@ pub fn build_tree_and_assign(
             stale_rows: 0,
             vacuum_epoch: 0,
             vacuum_cursor: 0,
+            num_leaf_entries: 0,
+            max_replicas: 1,
         };
         let root_leaf = AssignedLeaf {
             leaf_id: 1,
@@ -110,6 +114,8 @@ pub fn build_tree_and_assign(
             stale_rows: 0,
             vacuum_epoch: 0,
             vacuum_cursor: 0,
+            num_leaf_entries: 0,
+            max_replicas: 1,
         };
         let routing_ref =
             (metric != izzydb::config::DistanceMetric::DotProduct).then(|| leaf.centroid.clone());
@@ -129,6 +135,7 @@ pub fn build_tree_and_assign(
         / (dim * 4).max(4);
     let sample_cap = train_sample
         .max(config.max_leaf_size * 4)
+        .max(2_000_000usize.min(n))
         .min(max_sample_by_mem)
         .max(2);
     let sample_n = n.min(sample_cap);
@@ -165,6 +172,8 @@ pub fn build_tree_and_assign(
         stale_rows: 0,
         vacuum_epoch: 0,
         vacuum_cursor: 0,
+        num_leaf_entries: 0,
+        max_replicas: 1,
     };
     let route_cache = tree.build_routing_cache(dim, metric);
 
@@ -209,6 +218,201 @@ pub fn build_tree_and_assign(
 
     tree.repair(vectors_bytes, config, target_leaf_size, pool)?;
     Ok(tree.finalize(dim, metric, rabitq_seed, pool))
+}
+
+/// One spilled secondary-replica record for the external sorter, keyed by
+/// `(leaf_id, row_id)` so emission can merge-join replicas with primaries per leaf
+/// in a single streaming pass (bounded RAM at any scale).
+#[derive(Debug, Clone, Copy)]
+pub struct ReplicaSortItem {
+    /// Target leaf receiving the replica.
+    pub leaf_id: NodeId,
+    /// Replicated row (dense final RowId at import-emit time).
+    pub row_id: RowId,
+    /// Staged vector index of the source entry (same mapping primaries use).
+    pub vec_idx: u32,
+}
+
+impl crate::common::sorter::SortItem for ReplicaSortItem {
+    fn cmp_key(a: &Self, b: &Self) -> std::cmp::Ordering {
+        a.leaf_id
+            .cmp(&b.leaf_id)
+            .then_with(|| a.row_id.raw().cmp(&b.row_id.raw()))
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        16
+    }
+
+    fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        w.write_all(&self.leaf_id.to_le_bytes())?;
+        w.write_all(&self.row_id.raw().to_le_bytes())?;
+        w.write_all(&self.vec_idx.to_le_bytes())
+    }
+
+    fn read_from(r: &mut impl std::io::Read) -> std::io::Result<Option<Self>> {
+        use std::io::ErrorKind;
+        let mut b4 = [0u8; 4];
+        match r.read_exact(&mut b4) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let leaf_id = u32::from_le_bytes(b4);
+        let mut b8 = [0u8; 8];
+        r.read_exact(&mut b8)?;
+        let row_id = RowId::from_raw(u64::from_le_bytes(b8));
+        r.read_exact(&mut b4)?;
+        Ok(Some(Self {
+            leaf_id,
+            row_id,
+            vec_idx: u32::from_le_bytes(b4),
+        }))
+    }
+}
+
+/// Whether boundary/SOAR secondary replication applies to this built tree.
+pub fn replica_selection_enabled(config: &TreeConfig, tree: &BuiltTree) -> bool {
+    config.max_replicas > 1
+        && config.boundary_epsilon > 0.0
+        && tree.meta.root_level > 0
+        && !tree.internal_nodes.is_empty()
+}
+
+/// Target leaf indices for `entry`'s secondary replicas (shared selection core for
+/// both the in-RAM append path and the spilling import-emit path).
+pub fn secondary_replica_targets(
+    tree: &BuiltTree,
+    config: &TreeConfig,
+    dim: usize,
+    internal_map: &HashMap<NodeId, &PackedInternalNode>,
+    leaf_index: &HashMap<NodeId, usize>,
+    _entry: &VecEntry,
+    vec: &[f32],
+) -> Vec<usize> {
+    let Ok(candidates) = izzydb::search::search_leaves_with(
+        |nid| {
+            internal_map.get(&nid).copied().ok_or_else(|| {
+                izzydb::error::TreeError::CorruptedData(format!(
+                    "missing skeleton node {nid}"
+                ))
+            })
+        },
+        &tree.meta,
+        vec,
+        8,
+        16,
+        config,
+    ) else {
+        return Vec::new();
+    };
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
+    let mut centroids: Vec<f32> = Vec::with_capacity(candidates.len() * dim);
+    let mut valid: Vec<(NodeId, f32)> = Vec::with_capacity(candidates.len());
+    for &(lid, d) in &candidates {
+        if let Some(&idx) = leaf_index.get(&lid) {
+            centroids.extend_from_slice(&tree.leaves[idx].centroid);
+            valid.push((lid, d));
+        }
+    }
+    if valid.len() < 2 {
+        return Vec::new();
+    }
+    let secondaries = izzydb::select_secondary_leaves(
+        vec,
+        &valid,
+        &centroids,
+        dim,
+        config.metric,
+        config.max_replicas,
+        config.boundary_epsilon,
+        config.soar_lambda,
+        config.enable_rng_pruning,
+    );
+    let mut targets: Vec<usize> = Vec::with_capacity(secondaries.len());
+    for lid in secondaries {
+        if let Some(&idx) = leaf_index.get(&lid) {
+            targets.push(idx);
+        }
+    }
+    targets
+}
+
+/// Append boundary/SOAR secondary replica entries to `tree.leaves` and recount meta.
+///
+/// Selection runs in parallel over all primary entries (rayon); the apply phase is
+/// grouped by target leaf so per-leaf RowId uniqueness sets exist only for one leaf
+/// at a time (bounded by leaf size, never a full-dataset clone). This in-RAM path
+/// serves the append builder, which already materializes the tree in RAM; the
+/// import path spills replicas through the external sorter instead (see
+/// `pipeline::ann::emit_ann_leaf_ssts`).
+///
+/// `read_vec` maps an entry to its (already metric-prepared) staged vector.
+pub fn append_secondary_replicas<'v>(
+    tree: &mut BuiltTree,
+    config: &TreeConfig,
+    dim: usize,
+    read_vec: impl Fn(&VecEntry) -> &'v [f32] + Sync,
+) {
+    tree.meta.max_replicas = config.max_replicas;
+    if replica_selection_enabled(config, tree) {
+        let internal_map: HashMap<NodeId, &PackedInternalNode> =
+            tree.internal_nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let leaf_index: HashMap<NodeId, usize> = tree
+            .leaves
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.leaf_id, i))
+            .collect();
+        // Phase 1 (parallel, immutable): choose (target_leaf_idx, entry) pairs.
+        let mut additions: Vec<(usize, VecEntry)> = tree
+            .leaves
+            .par_iter()
+            .map(|leaf| {
+                let mut per_leaf: Vec<(usize, VecEntry)> = Vec::new();
+                for entry in &leaf.entries {
+                    let vec = read_vec(entry);
+                    for idx in secondary_replica_targets(
+                        tree,
+                        config,
+                        dim,
+                        &internal_map,
+                        &leaf_index,
+                        entry,
+                        vec,
+                    ) {
+                        per_leaf.push((idx, *entry));
+                    }
+                }
+                per_leaf
+            })
+            .flatten()
+            .collect();
+        // Phase 2 (mutable): grouped apply with per-leaf uniqueness + capacity cap.
+        additions.sort_unstable_by_key(|&(idx, e)| (idx, e.row_id.raw()));
+        let cap = izzydb::leaf_replica_cap(config.max_leaf_size);
+        let mut start = 0usize;
+        while start < additions.len() {
+            let idx = additions[start].0;
+            let mut end = start + 1;
+            while end < additions.len() && additions[end].0 == idx {
+                end += 1;
+            }
+            let mut seen: std::collections::HashSet<RowId> =
+                tree.leaves[idx].entries.iter().map(|e| e.row_id).collect();
+            for &(_, entry) in &additions[start..end] {
+                if seen.contains(&entry.row_id) || tree.leaves[idx].entries.len() >= cap {
+                    continue;
+                }
+                seen.insert(entry.row_id);
+                tree.leaves[idx].entries.push(entry);
+            }
+            start = end;
+        }
+    }
+    tree.meta.num_leaf_entries = tree.leaves.iter().map(|l| l.entries.len() as u64).sum();
 }
 
 fn sample_vec_entries(entries: &[VecEntry], sample_n: usize, seed: u64) -> Vec<VecEntry> {

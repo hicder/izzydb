@@ -15,8 +15,78 @@ pub struct QuantizedEntry {
     pub res_norm_sq: f32,
     /// Precomputed scale `||x - c||_2 / <o_bar, o_rot>` (or `0.0` when residual norm is `0.0`).
     pub scale: f32,
+    /// Theoretical RaBitQ distance error factor `f_error` (see [`error_factor_from_factors`]).
+    pub f_error: f32,
     /// Packed 1-bit RaBitQ code (`padded_dim / 64` `u64` words).
     pub code: Vec<u64>,
+}
+
+/// Confidence multiplier applied **once** to the theoretical RaBitQ error factors so that
+/// `est_dist - f_error * g_error` is a valid lower bound for >= 99% of entries.
+///
+/// It is folded into the per-entry factor ([`error_factor_from_factors`], which is what
+/// Fastscan leaf format v4 persists per slot) and deliberately *not* repeated in
+/// [`query_error_factor`]: the lower-bound error term is `f_error * g_error` (times the
+/// metric scale), so applying the confidence on both sides would square it (the previous
+/// `15.0 * 15.0 = 225x` inflation made pruning useless).
+///
+/// Calibration note: with [`query_error_factor`] returning the plain query-residual norm
+/// `||q - c||` (the query itself is 4-bit quantized during estimation, so no second
+/// `sqrt(1 - o^2) / (o * sqrt(padded_dim - 1))` factor belongs on the query side — that
+/// factor shrank the bound by an extra `1/sqrt(padded_dim - 1)` and made any fixed
+/// confidence unsound at large dims), the required multiplier is dimension-independent.
+/// Measured over dims {64, 96, 128, 768, 1536} x all three metrics (1200 clustered
+/// trials per cell, folding in 4-bit query-plane quantization error), the 99th
+/// percentile of `|est - exact| / (f_raw * g)` ranges 2.40-2.94 with no trend in dim
+/// (the one-sided/signed 99th percentile is ~2.5: at 2.5 aggregate coverage was 99.28%
+/// with a worst cell at 592/600, too close to the threshold for per-cell assertions).
+/// `3.0` sits above the signed 99th percentile with margin — observed coverage
+/// 1194-1200/1200 per cell — while remaining dimension-independent.
+/// Coverage is asserted by `test_f_error_lower_bound_coverage`.
+pub const RABITQ_ERROR_CONFIDENCE: f32 = 3.0;
+
+/// Per-entry RaBitQ error factor derived from stored factors alone:
+///
+/// ```text
+/// o_bar_dot_o = ||x - c|| / scale                       (clamped to [0, 1])
+/// f_error     = ||x - c|| * sqrt(1 - o_bar_dot_o^2)
+///               / (o_bar_dot_o * sqrt(padded_dim - 1)) * RABITQ_ERROR_CONFIDENCE
+/// ```
+///
+/// Returns `0.0` for zero residuals. This is exact given `(res_norm_sq, scale)`, so leaves do
+/// not need to persist a separate `f_error` array.
+pub fn error_factor_from_factors(res_norm_sq: f32, scale: f32, padded_dim: usize) -> f32 {
+    if res_norm_sq <= 0.0 || scale <= 0.0 || padded_dim < 2 {
+        return 0.0;
+    }
+    let norm = res_norm_sq.sqrt();
+    let o = (norm / scale).clamp(0.0, 1.0);
+    if o >= 1.0 || o <= 0.0 {
+        return 0.0;
+    }
+    let denom = (padded_dim - 1) as f32;
+    norm * (1.0 - o * o).max(0.0).sqrt() / (o * denom.sqrt()) * RABITQ_ERROR_CONFIDENCE
+}
+
+/// Per-query RaBitQ error factor `g_error`: the norm of the (rotated) query residual,
+/// `||q - c||` (`||q||` for `DotProduct`), i.e. `res_norm_sq.sqrt()`.
+///
+/// The query is 4-bit quantized during estimation, so the query side carries no
+/// direction-error factor of its own: the estimator error is bounded by
+/// `f_error * ||q - c||` where the entry side ([`error_factor_from_factors`]) supplies
+/// `||x - c|| * sqrt(1 - o^2) / (o * sqrt(padded_dim - 1))` — the `1/sqrt(padded_dim - 1)`
+/// dimension scale belongs there exactly once. Applying it on both sides (the previous
+/// form) made `f * g` scale as `1/(padded_dim - 1)` instead of `1/sqrt(padded_dim - 1)`
+/// and silently under-covered at large dims.
+///
+/// `rot_res`/`padded_dim` are retained for call-site compatibility and ignored.
+/// No confidence multiplier here: [`RABITQ_ERROR_CONFIDENCE`] is applied once on the
+/// per-entry (`f_error`) side, so the product `f_error * g_error` stays calibrated.
+pub fn query_error_factor(_rot_res: &[f32], res_norm_sq: f32, _padded_dim: usize) -> f32 {
+    if res_norm_sq <= 0.0 {
+        return 0.0;
+    }
+    res_norm_sq.sqrt()
 }
 
 /// Reusable scratch buffers for zero-allocation RaBitQ encoding.
@@ -40,6 +110,10 @@ pub struct QueryScratch {
     pub rot_q: Vec<f32>,
     pub rot_diff: Vec<f32>,
     pub planes: [Vec<u64>; 4],
+    /// Per-dimension 4-bit quantized query values (`0..=15`) for Fastscan leaf format v4:
+    /// `q_values[j]` is the quantized rotated query coordinate later folded by the
+    /// transposed-nibble LUT kernels (`vl + delta * q_values[j]` approximates it).
+    pub q_values: Vec<u8>,
 }
 
 impl QueryScratch {
@@ -48,7 +122,58 @@ impl QueryScratch {
             rot_q: Vec::with_capacity(padded_dim),
             rot_diff: vec![0.0f32; padded_dim],
             planes: std::array::from_fn(|_| vec![0u64; num_words]),
+            q_values: vec![0u8; padded_dim],
         }
+    }
+}
+
+/// Quantize rotated query coordinates into 4-bit values (`0..=15`) plus scale metadata,
+/// mirroring [`pack_query_bits_into`] (same `vl`/`delta`/`sum_q` definitions) but retaining
+/// the per-dimension values for Fastscan v4 LUT scoring.
+///
+/// ```text
+/// let meta = pack_query_values(&rot_diff, &mut scratch.q_values);
+/// let approx_j = meta.vl + meta.delta * scratch.q_values[j] as f32;
+/// ```
+pub fn pack_query_values(rot: &[f32], q_values: &mut [u8]) -> QuantizedQueryMeta {
+    debug_assert_eq!(rot.len(), q_values.len());
+    let mut v_min = f32::INFINITY;
+    let mut v_max = f32::NEG_INFINITY;
+    let mut sum_q = 0.0f64;
+    for &val in rot {
+        if val < v_min {
+            v_min = val;
+        }
+        if val > v_max {
+            v_max = val;
+        }
+        sum_q += val as f64;
+    }
+    if rot.is_empty() {
+        return QuantizedQueryMeta {
+            vl: 0.0,
+            delta: 0.0,
+            sum_q: 0.0,
+        };
+    }
+    let span = v_max - v_min;
+    if span <= 1e-12 {
+        q_values.fill(0);
+        return QuantizedQueryMeta {
+            vl: v_min,
+            delta: 0.0,
+            sum_q: sum_q as f32,
+        };
+    }
+    let delta = span / 15.0;
+    let inv_delta = 15.0 / span;
+    for (dst, &val) in q_values.iter_mut().zip(rot.iter()) {
+        *dst = ((val - v_min) * inv_delta).round().clamp(0.0, 15.0) as u8;
+    }
+    QuantizedQueryMeta {
+        vl: v_min,
+        delta,
+        sum_q: sum_q as f32,
     }
 }
 
@@ -240,9 +365,11 @@ impl RabitqQuantizer {
         let mut scratch = EncodeScratch::default();
         let mut code = vec![0u64; self.num_words];
         let (res_norm_sq, scale) = self.encode_into(vec, centroid, &mut scratch, &mut code);
+        let f_error = error_factor_from_factors(res_norm_sq, scale, self.padded_dim);
         QuantizedEntry {
             res_norm_sq,
             scale,
+            f_error,
             code,
         }
     }
@@ -808,4 +935,65 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn test_f_error_lower_bound_coverage() {
+        let mut rng = SmallRng::seed_from_u64(4242);
+        for dim in [64usize, 96, 128, 768, 1536] {
+            let qtz = RabitqQuantizer::new(dim, 7);
+            for metric in [
+                DistanceMetric::L2Squared,
+                DistanceMetric::Cosine,
+                DistanceMetric::DotProduct,
+            ] {
+                let raw_c: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+                let c = prepare_vector(&raw_c, dim, metric).unwrap();
+                let trials = 1200;
+                let mut covered = 0usize;
+                for _ in 0..trials {
+                    let raw_x: Vec<f32> =
+                        c.iter().map(|&ci| ci + rng.random_range(-0.4..0.4)).collect();
+                    let x = prepare_vector(&raw_x, dim, metric).unwrap();
+                    let raw_q: Vec<f32> =
+                        c.iter().map(|&ci| ci + rng.random_range(-0.4..0.4)).collect();
+                    let q = prepare_vector(&raw_q, dim, metric).unwrap();
+                    let cache = if metric == DistanceMetric::DotProduct {
+                        Some(qtz.prepare_dot_query(&q))
+                    } else {
+                        None
+                    };
+                    let state = qtz.prepare_leaf_query(&q, &c, metric, cache.as_ref());
+                    let entry = qtz.encode(&x, &c);
+                    let exact = search_distance(metric, &q, &x);
+                    let est = state.estimate_distance(entry.res_norm_sq, entry.scale, &entry.code);
+                    let (rot_res, res_norm_sq) = if metric == DistanceMetric::DotProduct {
+                        let mut r = Vec::new();
+                        qtz.rotate_into(&q, &mut r);
+                        (r, dot_product(&q, &q))
+                    } else {
+                        let q_res: Vec<f32> =
+                            q.iter().zip(c.iter()).map(|(&a, &b)| a - b).collect();
+                        let mut r = Vec::new();
+                        qtz.rotate_into(&q_res, &mut r);
+                        (r, l2_squared(&q, &c))
+                    };
+                    let g = query_error_factor(&rot_res, res_norm_sq, qtz.padded_dim());
+                    let err_scale = match metric {
+                        DistanceMetric::L2Squared => 2.0f32,
+                        _ => 1.0f32,
+                    };
+                    let err = err_scale * entry.f_error * g;
+                    let lb = est - err;
+                    if lb <= exact + 1e-5 {
+                        covered += 1;
+                    }
+                }
+                let frac = covered as f64 / trials as f64;
+                assert!(
+                    frac >= 0.99,
+                    "dim={dim} metric={metric:?}: lower-bound coverage {frac:.3} below 0.99"
+                );
+            }
+        }
+    }
+
 }

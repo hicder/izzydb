@@ -91,10 +91,14 @@ pub(crate) fn vacuum_ann_storage(
     internal_cache: &mut HashMap<NodeId, PackedInternalNode>,
     leaf_parent: &mut HashMap<NodeId, NodeId>,
     budget: VacuumBudget,
-) -> Result<VacuumStats> {
+) -> Result<(VacuumStats, Vec<NodeId>, bool)> {
     let Some(ref mut meta_ref) = *ann_meta else {
-        return Ok(VacuumStats::default());
+        return Ok((VacuumStats::default(), Vec::new(), false));
     };
+    // Internal nodes mutated across all internal batch commits, plus whether any
+    // batch structurally changed the tree (for flat-arena/graph refresh by callers).
+    let mut changed_internals: Vec<NodeId> = Vec::new();
+    let mut structural_change = false;
 
     let config = &ann.config;
     let quantizer = &ann.quantizer;
@@ -254,6 +258,46 @@ pub(crate) fn vacuum_ann_storage(
                     meta.vacuum_epoch += 1;
                 }
             }
+            changed_internals.extend(tx.dirty_internal_ids());
+            structural_change |= tx.tree_structure_changed();
+            let (new_manifest, new_ann_meta) = tx.commit()?;
+            *manifest = new_manifest;
+            if let Some(m) = new_ann_meta {
+                *meta_ref = m;
+            }
+        }
+
+        if pass_finished_here && meta_ref.max_replicas > 1 {
+            // Full vacuum epoch completed: reset the conservative stale upper bound to the
+            // exact observed stale slot count across all leaves.
+            let seg_snap_now = storage.segment_snapshot();
+            let dropped_now = storage.dropped_segments_snapshot();
+            let mut stale_now = 0u64;
+            for (_, leaf) in storage.all_leaf_nodes()? {
+                for slot in 0..leaf.slot_cap {
+                    if !leaf.is_live(slot) {
+                        continue;
+                    }
+                    let row = leaf.row_id(slot);
+                    let live = matches!(
+                        seg_snap_now.resolve_row(row),
+                        Some(r) if !dropped_now.contains(r.seg())
+                    );
+                    if !live {
+                        stale_now += 1;
+                    }
+                }
+            }
+            let mut tx = TxContext::new(
+                storage,
+                internal_cache,
+                leaf_parent,
+                manifest.clone(),
+                Some(meta_ref.clone()),
+            );
+            tx.ann_meta_mut()?.stale_rows = stale_now;
+            changed_internals.extend(tx.dirty_internal_ids());
+            structural_change |= tx.tree_structure_changed();
             let (new_manifest, new_ann_meta) = tx.commit()?;
             *manifest = new_manifest;
             if let Some(m) = new_ann_meta {
@@ -268,5 +312,5 @@ pub(crate) fn vacuum_ann_storage(
         }
     }
 
-    Ok(stats)
+    Ok((stats, changed_internals, structural_change))
 }

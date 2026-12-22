@@ -21,6 +21,10 @@ fn small_config(dim: usize, metric: DistanceMetric, enable_lire: bool) -> TreeCo
         lire_neighbor_count: 4,
         enable_lire,
         centroid_drift_eps: 1e-4,
+        max_replicas: 1,
+        boundary_epsilon: 0.0,
+        soar_lambda: 0.0,
+        enable_rng_pruning: false,
     }
 }
 

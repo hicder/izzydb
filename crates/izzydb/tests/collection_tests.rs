@@ -25,6 +25,10 @@ fn small_collection_config(
         lire_neighbor_count: 4,
         enable_lire,
         centroid_drift_eps: 1e-4,
+        max_replicas: 1,
+        boundary_epsilon: 0.0,
+        soar_lambda: 0.0,
+        enable_rng_pruning: false,
     };
     CollectionConfig::new(tree)
         .with_attribute("category", AttributeType::String, true)
@@ -335,6 +339,10 @@ fn test_false_positive_cluster_pruning_and_dynamic_expansion() {
         lire_neighbor_count: 4,
         enable_lire: false,
         centroid_drift_eps: 1e-4,
+        max_replicas: 1,
+        boundary_epsilon: 0.0,
+        soar_lambda: 0.0,
+        enable_rng_pruning: false,
     };
     let cfg = CollectionConfig::new(tree)
         .with_attribute("x", AttributeType::Int, true)

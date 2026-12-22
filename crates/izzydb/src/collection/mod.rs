@@ -51,6 +51,8 @@ pub struct Collection {
     pub(crate) fts_index: FtsIndex,
     pub(crate) internal_cache: HashMap<NodeId, PackedInternalNode>,
     pub(crate) leaf_parent: HashMap<NodeId, NodeId>,
+    pub(crate) flat_centroid_tree: Option<izzydb_storage::node::FlatCentroidTree>,
+    pub(crate) centroid_graph: Option<izzydb_storage::node::CentroidGraph>,
 }
 
 impl Collection {
@@ -105,6 +107,21 @@ impl Collection {
             _ => (None, HashMap::new(), HashMap::new()),
         };
         let fts_index = FtsIndex::new().with_parallel_segments(config.fts_parallel_segments);
+        let flat_centroid_tree = ann.as_ref().map(|ann| {
+            izzydb_storage::node::FlatCentroidTree::build(
+                &internal_cache,
+                ann.config.dim,
+                ann.quantizer.num_words(),
+            )
+        });
+        // Reload the persisted centroid graph sidecar when it matches this config.
+        // (Tree-structurally-changing commits delete it atomically, so a loaded
+        // graph here cannot reference deleted leaves.)
+        let centroid_graph = ann.as_ref().and_then(|ann| {
+            storage.get_centroid_graph().filter(|g| {
+                g.dim == ann.config.dim && g.metric == ann.config.metric
+            })
+        });
         Ok(Self {
             storage,
             config,
@@ -117,6 +134,8 @@ impl Collection {
             fts_index,
             internal_cache,
             leaf_parent,
+            flat_centroid_tree,
+            centroid_graph,
         })
     }
 
@@ -134,6 +153,95 @@ impl Collection {
 
     pub fn ann_meta(&self) -> Option<&AnnMeta> {
         self.ann_meta.as_ref()
+    }
+
+    /// Refresh the flat centroid arena after a commit, given the internal nodes the
+    /// transaction actually mutated (captured from `TxContext` before commit).
+    /// Commits that touched no internal node (pure deletes of vectors, attribute-only
+    /// patches) skip the rebuild entirely; same-fanout centroid updates patch the
+    /// arena in place via `upsert_node`; only structural changes (splits/merges,
+    /// fanout or code-presence changes) fall back to a full rebuild.
+    pub(crate) fn refresh_flat_centroid_tree(&mut self, changed_internals: &[NodeId]) {
+        if changed_internals.is_empty() {
+            return;
+        }
+        if let Some(flat) = &mut self.flat_centroid_tree {
+            let mut upserted_all = true;
+            for &id in changed_internals {
+                match self.internal_cache.get(&id) {
+                    Some(node) if flat.upsert_node(id, node) => {}
+                    _ => {
+                        upserted_all = false;
+                        break;
+                    }
+                }
+            }
+            if upserted_all {
+                return;
+            }
+        }
+        self.rebuild_flat_centroid_tree();
+    }
+
+    /// Unconditionally rebuild the flat centroid arena (used after multi-transaction
+    /// maintenance operations such as compaction, where per-transaction dirty sets
+    /// are not threaded through).
+    pub(crate) fn rebuild_flat_centroid_tree(&mut self) {
+        if let Some(ann) = &self.ann {
+            self.flat_centroid_tree = Some(izzydb_storage::node::FlatCentroidTree::build(
+                &self.internal_cache,
+                ann.config.dim,
+                ann.quantizer.num_words(),
+            ));
+        }
+    }
+
+    /// Drop the in-memory centroid graph after a tree-structurally-changing commit
+    /// (the persisted sidecar is deleted atomically by the transaction itself).
+    /// The graph can be rebuilt with [`Collection::build_centroid_graph`].
+    pub(crate) fn invalidate_centroid_graph_if(&mut self, structural_change: bool) {
+        if structural_change {
+            self.centroid_graph = None;
+        }
+    }
+
+    /// Build (or rebuild) the optional in-memory centroid graph over leaf centroids taken
+    /// from level-1 internal nodes. Returns the number of graph nodes.
+    ///
+    /// ```text
+    /// collection.build_centroid_graph()?;
+    /// let hits = collection.search(&q, options.with_centroid_graph(true), None)?;
+    /// ```
+    pub fn build_centroid_graph(&mut self) -> Result<usize> {
+        let Some(ann) = &self.ann else {
+            return Err(TreeError::InvalidConfig(
+                "collection has no vector index".into(),
+            ));
+        };
+        let dim = ann.config.dim;
+        let metric = ann.config.metric;
+        let mut items: Vec<(NodeId, Vec<f32>)> = Vec::new();
+        for node in self.internal_cache.values() {
+            if node.level == 1 {
+                for (i, &child) in node.child_ids.iter().enumerate() {
+                    items.push((child, node.child_centroid(i, dim).to_vec()));
+                }
+            }
+        }
+        items.sort_unstable_by_key(|&(id, _)| id);
+        items.dedup_by_key(|(id, _)| *id);
+        let leaf_ids: Vec<NodeId> = items.iter().map(|&(id, _)| id).collect();
+        let mut flat: Vec<f32> = Vec::with_capacity(items.len() * dim);
+        for (_, c) in &items {
+            flat.extend_from_slice(c);
+        }
+        let graph = izzydb_storage::node::CentroidGraph::build(&leaf_ids, &flat, dim, metric, 32, 128);
+        let n = graph.len();
+        // Persist the compact sidecar so reopening (or a fresh process) can route
+        // through the graph without rebuilding it.
+        self.storage.put_centroid_graph(&graph)?;
+        self.centroid_graph = Some(graph);
+        Ok(n)
     }
 
     pub fn len(&self) -> u64 {
@@ -167,9 +275,17 @@ impl Collection {
         }
     }
 
-    pub(crate) fn apply_tx_commit(&mut self, manifest: Manifest, ann_meta: Option<AnnMeta>) {
+    pub(crate) fn apply_tx_commit(
+        &mut self,
+        manifest: Manifest,
+        ann_meta: Option<AnnMeta>,
+        changed_internals: &[NodeId],
+        structural_change: bool,
+    ) {
         self.manifest = manifest;
         self.ann_meta = ann_meta;
+        self.refresh_flat_centroid_tree(changed_internals);
+        self.invalidate_centroid_graph_if(structural_change);
     }
 
     /// Force sealing the current open segment, if one exists and is non-empty.
@@ -186,7 +302,11 @@ impl Collection {
             self.ann_meta.clone(),
         );
         self.segments.seal(&mut tx, &self.schema, open_seg, &hooks)?;
+        let changed_internals = tx.dirty_internal_ids();
+        let structural_change = tx.tree_structure_changed();
         let (manifest, ann_meta) = tx.commit()?;
+        self.refresh_flat_centroid_tree(&changed_internals);
+        self.invalidate_centroid_graph_if(structural_change);
         self.manifest = manifest;
         self.ann_meta = ann_meta;
         Ok(Some(open_seg))
@@ -259,7 +379,11 @@ impl Collection {
             self.ann_meta.clone(),
         );
         f(&mut tx, &helper)?;
+        let changed_internals = tx.dirty_internal_ids();
+        let structural_change = tx.tree_structure_changed();
         let (manifest, ann_meta) = tx.commit()?;
+        self.refresh_flat_centroid_tree(&changed_internals);
+        self.invalidate_centroid_graph_if(structural_change);
         self.manifest = manifest;
         self.ann_meta = ann_meta;
         Ok(())

@@ -3,7 +3,7 @@
 An embedded, RocksDB-backed hybrid search engine in Rust for vector, full-text, and filtered queries.
 
 - **Segmented storage:** Append-only segments with in-place attribute updates (copy-on-write for vector/FTS changes), background compaction, and lazy vacuuming.
-- **Vector search (optional):** Mutable global clustering tree with RaBitQ quantization and exact reranking — or vectorless collections via `CollectionConfig::without_vectors()`.
+- **Vector search (optional):** Mutable global clustering tree with RaBitQ quantization and exact reranking — or vectorless collections via `CollectionConfig::without_vectors()`. Billion-scale deployments can use `TreeConfig::large_scale(dim, metric)` (posting-list leaves, shallower tree, boundary/SOAR multi-assignment) with decoupled `nprobe`/routing-beam search, centroid pruning, adaptive probing, error-bound reranking, and an optional in-memory centroid graph (`SearchOptions::auto(k)`, `Collection::build_centroid_graph()`).
 - **Filtering & columns:** Typed attributes with inverted indexes, zone maps, bit-sliced numeric ranges, optional dictionary/FSST string compression, and lock-free merge-operator column updates.
 - **Full-text & hybrid:** Block-Max MAXSCORE BM25 with stemming, phrase matching, segment-parallel scoring, and Reciprocal Rank Fusion.
 - **Ranking & sorting:** Composable scoring expressions (boosts, saturation, decay) and multi-key `ORDER BY` with early termination.
@@ -327,6 +327,7 @@ cargo run --release -p izzydb-bench --bin churn_bench
 cargo run --release -p izzydb-bench --bin column_ingest_bench
 cargo run --release -p izzydb-bench --bin column_dict_bench
 cargo run --release -p izzydb-bench --bin column_fsst_bench
+cargo run --release -p izzydb-bench --bin fastscan_leaf_bench -- --dim 96 --leaf-size 512
 ```
 
 `fts_ranked_bench` measures full-text matches on popular and rare terms, returning the top 250 by an integer attribute (`comment_count DESC`) over 10M vectorless documents. The first run generates `target/bench-data/fts_ranked_10000000.parquet`; later runs reuse it and load it with `bulk_import`. Each case is checked against a brute-force scan of the Parquet file. `--db-dir <path>` also keeps the imported collection between runs, `--rows <n>` changes the dataset size (one Parquet file per size), `--runs <n>` sets the number of timed queries per case, and `--case <label>` runs a single case (for example `--case popular`). To profile only the timed search loops, run it under `perf record -D -1 --control fifo:<ctl>,<ack>` with `PERF_CTL_FIFO=<ctl>` and `PERF_ACK_FIFO=<ack>` set, as with `fts_bench`.

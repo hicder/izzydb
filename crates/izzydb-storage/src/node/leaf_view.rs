@@ -7,6 +7,11 @@ use izzydb_core::error::{Result, TreeError};
 use super::*;
 
 /// Zero-copy borrowed view over serialized [`PackedLeafNode`] bytes (e.g. from `DBPinnableSlice`).
+///
+/// `codes_bytes` layout depends on `format_version`: v3 is the 8-wide tiled 1-bit layout,
+/// v4 is the 32-wide transposed-nibble Fastscan layout (see `PackedLeafNode::encode`).
+/// `f_errors_bytes` is populated only for v4 (empty for v3, where the factor is derived
+/// from `(res_norm_sq, scale)` at scoring time).
 #[derive(Debug, Clone, Copy)]
 pub struct LeafNodeView<'a> {
     pub parent_id: Option<NodeId>,
@@ -14,12 +19,17 @@ pub struct LeafNodeView<'a> {
     pub slot_cap: usize,
     pub live_count: usize,
     pub stale_hint: u32,
+    /// On-disk leaf format version (3 or 4).
+    pub format_version: u8,
+    /// `slot_cap.next_multiple_of(8)` — padding for the SoA factor arrays.
     pub padded_slots: usize,
     pub live_mask_bytes: &'a [u8],
     pub row_ids_bytes: &'a [u8],
     pub codes_bytes: &'a [u8],
     pub res_norm_sqs_bytes: &'a [u8],
     pub scales_bytes: &'a [u8],
+    /// Stored per-slot RaBitQ error factors (v4 only; empty for v3).
+    pub f_errors_bytes: &'a [u8],
     pub centroid_bytes: &'a [u8],
     pub rotated_centroid_bytes: &'a [u8],
     pub code_popcounts_bytes: &'a [u8],
@@ -54,12 +64,13 @@ impl<'a> LeafNodeView<'a> {
         let slot_cap = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         let live_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         let stale_hint = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
-        if bytes[20] != LEAF_FORMAT_VERSION {
+        let format_version = bytes[20];
+        if format_version != LEAF_FORMAT_VERSION && format_version != LEAF_FORMAT_VERSION_V3 {
             return Err(TreeError::CorruptedData(format!(
-                "unsupported PackedLeafNode format version {} (expected {LEAF_FORMAT_VERSION}); recreate the collection",
-                bytes[20]
+                "unsupported PackedLeafNode format version {format_version} (expected {LEAF_FORMAT_VERSION_V3} or {LEAF_FORMAT_VERSION}); recreate the collection"
             )));
         }
+        let is_v4 = format_version == LEAF_FORMAT_VERSION;
         let attr_len =
             u32::from_le_bytes([bytes[21], bytes[22], bytes[23], 0]) as usize;
         if mask_words != slot_cap.div_ceil(64) || live_count > slot_cap {
@@ -70,9 +81,20 @@ impl<'a> LeafNodeView<'a> {
 
         let padded_slots = slot_cap.next_multiple_of(8);
         let pop_bytes = padded_slots * if popcount_u32 { 4 } else { 2 };
+        // v4 code section: ceil(slot_cap/32) blocks x (padded_dim/4) subquantizers
+        // x 16 packed bytes per block.
+        let codes_len = if is_v4 {
+            slot_cap.div_ceil(32) * (padded_dim / 4) * 16
+        } else {
+            padded_slots * rabitq_words * 8
+        };
+        let f_errors_len = if is_v4 { padded_slots * 4 } else { 0 };
         let expected = LEAF_HEADER_LEN
             + mask_words * 8
-            + padded_slots * (8 + rabitq_words * 8 + 8)
+            + padded_slots * 8
+            + codes_len
+            + padded_slots * 8
+            + f_errors_len
             + (dim + padded_dim) * 4
             + pop_bytes
             + attr_len;
@@ -88,12 +110,14 @@ impl<'a> LeafNodeView<'a> {
         off += mask_words * 8;
         let row_ids_bytes = &bytes[off..off + padded_slots * 8];
         off += padded_slots * 8;
-        let codes_bytes = &bytes[off..off + padded_slots * rabitq_words * 8];
-        off += padded_slots * rabitq_words * 8;
+        let codes_bytes = &bytes[off..off + codes_len];
+        off += codes_len;
         let res_norm_sqs_bytes = &bytes[off..off + padded_slots * 4];
         off += padded_slots * 4;
         let scales_bytes = &bytes[off..off + padded_slots * 4];
         off += padded_slots * 4;
+        let f_errors_bytes = &bytes[off..off + f_errors_len];
+        off += f_errors_len;
         let centroid_bytes = &bytes[off..off + dim * 4];
         off += dim * 4;
         let rotated_centroid_bytes = &bytes[off..off + padded_dim * 4];
@@ -108,12 +132,14 @@ impl<'a> LeafNodeView<'a> {
             slot_cap,
             live_count,
             stale_hint,
+            format_version,
             padded_slots,
             live_mask_bytes,
             row_ids_bytes,
             codes_bytes,
             res_norm_sqs_bytes,
             scales_bytes,
+            f_errors_bytes,
             centroid_bytes,
             rotated_centroid_bytes,
             code_popcounts_bytes,

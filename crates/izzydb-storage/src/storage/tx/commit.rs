@@ -332,6 +332,12 @@ impl<'a> TxContext<'a> {
         if let Some(ref ref_vec) = self.dirty_routing_ref {
             batch.put_routing_ref(ref_vec);
         }
+        // The persisted centroid graph is a snapshot over leaf centroids/tree shape;
+        // invalidate it atomically with any structural tree change so a reopen can
+        // never resurrect routing edges into deleted leaves.
+        if self.tree_structure_changed() {
+            batch.delete_centroid_graph();
+        }
         for &node_id in &self.dirty_internal {
             match self.internal_nodes.get(&node_id).and_then(|o| o.as_ref()) {
                 Some(node) => batch.put_internal_node(node_id, node),

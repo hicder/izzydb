@@ -33,7 +33,7 @@ pub fn emit_empty_import_ssts(
     bundle_dir: &Path,
     stage_dir: &Path,
     staged: &StagedData,
-    built_tree: Option<&BuiltTree>,
+    mut built_tree: Option<&mut BuiltTree>,
     vec_cfg: Option<&TreeConfig>,
     quantizer: Option<&RabitqQuantizer>,
     schema: &CollectionSchema,
@@ -69,7 +69,7 @@ pub fn emit_empty_import_ssts(
 
     if n_docs == 0 {
         let manifest = Manifest::new(seg_cfg.seal_rows);
-        if let (Some(vcfg), Some(q), Some(tree)) = (vec_cfg, quantizer, built_tree) {
+        if let (Some(vcfg), Some(q), Some(tree)) = (vec_cfg, quantizer, built_tree.as_deref_mut()) {
             let leaf_opts = cf_options_for(CF_LEAF_ENTRIES, &block_cache)?;
             let mut leaf_sink = SstSink::new(
                 bundle_dir.to_path_buf(),
@@ -122,10 +122,11 @@ pub fn emit_empty_import_ssts(
     }
 
     // Emit CF_LEAF_ENTRIES in parallel if vectors are enabled.
-    if let (Some(tree), Some(vcfg), Some(q)) = (built_tree, vec_cfg, quantizer) {
+    if let (Some(tree), Some(vcfg), Some(q)) = (built_tree.as_deref_mut(), vec_cfg, quantizer) {
         let out = emit_ann_leaf_ssts(
             bundle_dir,
             tree,
+            vcfg,
             vcfg.dim,
             q,
             vectors_mmap,
@@ -135,6 +136,7 @@ pub fn emit_empty_import_ssts(
             docs_shards,
             schema,
             target_sst_bytes,
+            memory_budget_bytes,
             pool,
         )?;
         if !out.leaf_ssts.is_empty() {
@@ -154,7 +156,7 @@ pub fn emit_empty_import_ssts(
     };
     let rabitq_ctx: Option<(&RabitqQuantizer, &[f32])> = match quantizer {
         Some(q) => {
-            let ref_slice = built_tree
+            let ref_slice = built_tree.as_deref()
                 .and_then(|t| t.routing_ref.as_deref())
                 .unwrap_or(rabitq_zero_ref.as_slice());
             Some((q, ref_slice))
@@ -200,7 +202,7 @@ pub fn emit_empty_import_ssts(
         live_rows: n_docs as u64,
         total_rows: n_docs as u64,
     };
-    let ann_meta = built_tree.map(|t| t.meta.clone());
+    let ann_meta = built_tree.as_deref().map(|t| t.meta.clone());
 
     // Build ordered default CF SST.
     let def_opts = cf_options_for(DEFAULT_CF_NAME, &block_cache)?;
@@ -221,13 +223,13 @@ pub fn emit_empty_import_ssts(
         def_sink.put(FTS_META_KEY, &fts_meta.encode())?;
     }
     def_sink.put(MANIFEST_KEY, &manifest.encode())?;
-    if let Some(routing_ref) = built_tree.and_then(|t| t.routing_ref.as_ref()) {
+    if let Some(routing_ref) = built_tree.as_deref().and_then(|t| t.routing_ref.as_ref()) {
         def_sink.put(ROUTING_REF_KEY, &encode_f32_slice(routing_ref))?;
     }
     def_sink.put(SCHEMA_KEY, &schema.encode())?;
 
     // 0x02 Internal nodes sorted by node_id ascending.
-    if let (Some(tree), Some(vcfg)) = (built_tree, vec_cfg) {
+    if let (Some(tree), Some(vcfg)) = (built_tree.as_deref(), vec_cfg) {
         let rabitq_words = vcfg.dim.next_power_of_two().max(64) / 64;
         let mut internals: Vec<&(NodeId, PackedInternalNode)> =
             tree.internal_nodes.iter().collect();

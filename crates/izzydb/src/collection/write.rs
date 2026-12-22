@@ -64,7 +64,11 @@ impl Collection {
                 self.config.bit_sliced_index,
                 &cell_ctx,
             )?;
+            let changed_internals = tx.dirty_internal_ids();
+            let structural_change = tx.tree_structure_changed();
             let (manifest, ann_meta) = tx.commit()?;
+            self.refresh_flat_centroid_tree(&changed_internals);
+            self.invalidate_centroid_graph_if(structural_change);
             self.manifest = manifest;
             self.ann_meta = ann_meta;
             invalidate_touched_postings(&self.storage, &cell_ctx);
@@ -118,7 +122,11 @@ impl Collection {
                 self.config.bit_sliced_index,
                 &cell_ctx,
             )?;
+            let changed_internals = tx.dirty_internal_ids();
+            let structural_change = tx.tree_structure_changed();
             let (manifest, ann_meta) = tx.commit()?;
+            self.refresh_flat_centroid_tree(&changed_internals);
+            self.invalidate_centroid_graph_if(structural_change);
             self.manifest = manifest;
             self.ann_meta = ann_meta;
             invalidate_touched_postings(&self.storage, &cell_ctx);
@@ -159,7 +167,11 @@ impl Collection {
                 self.config.bit_sliced_index,
                 &cell_ctx,
             )?;
+            let changed_internals = tx.dirty_internal_ids();
+            let structural_change = tx.tree_structure_changed();
             let (manifest, ann_meta) = tx.commit()?;
+            self.refresh_flat_centroid_tree(&changed_internals);
+            self.invalidate_centroid_graph_if(structural_change);
             self.manifest = manifest;
             self.ann_meta = ann_meta;
             invalidate_touched_postings(&self.storage, &cell_ctx);
@@ -221,7 +233,11 @@ impl Collection {
                 self.config.bit_sliced_index,
                 &cell_ctx,
             )?;
+            let changed_internals = tx.dirty_internal_ids();
+            let structural_change = tx.tree_structure_changed();
             let (manifest, ann_meta) = tx.commit()?;
+            self.refresh_flat_centroid_tree(&changed_internals);
+            self.invalidate_centroid_graph_if(structural_change);
             self.manifest = manifest;
             self.ann_meta = ann_meta;
             invalidate_touched_postings(&self.storage, &cell_ctx);
@@ -251,7 +267,11 @@ impl Collection {
             hook.on_delete(&mut tx, &self.schema, old_row, &old_view, old_view.has_vector())?;
         }
         tx.delete_id_map(id);
+        let changed_internals = tx.dirty_internal_ids();
+        let structural_change = tx.tree_structure_changed();
         let (manifest, ann_meta) = tx.commit()?;
+        self.refresh_flat_centroid_tree(&changed_internals);
+        self.invalidate_centroid_graph_if(structural_change);
         self.manifest = manifest;
         self.ann_meta = ann_meta;
         Ok(true)
@@ -296,7 +316,11 @@ impl Collection {
             }
                 tx.delete_id_map(doc_id);
         }
+        let changed_internals = tx.dirty_internal_ids();
+        let structural_change = tx.tree_structure_changed();
         let (manifest, ann_meta) = tx.commit()?;
+        self.refresh_flat_centroid_tree(&changed_internals);
+        self.invalidate_centroid_graph_if(structural_change);
         self.manifest = manifest;
         self.ann_meta = ann_meta;
         Ok(targets.len() as u64)
@@ -374,7 +398,11 @@ impl Collection {
                     self.config.bit_sliced_index,
                     &cell_ctx,
                 )?;
+                let changed_internals = tx.dirty_internal_ids();
+                let structural_change = tx.tree_structure_changed();
                 let (manifest, ann_meta) = tx.commit()?;
+                self.refresh_flat_centroid_tree(&changed_internals);
+                self.invalidate_centroid_graph_if(structural_change);
                 self.manifest = manifest;
                 self.ann_meta = ann_meta;
                 invalidate_touched_postings(&self.storage, &cell_ctx);
