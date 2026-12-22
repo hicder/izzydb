@@ -7,7 +7,8 @@ pub use quantizer::{
     EncodeScratch, LeafQueryState, Quantized4BitQuery, QuantizedEntry, QuantizedQueryBits,
     QuantizedQueryMeta, QueryScratch, RABITQ_ERROR_CONFIDENCE, RabitqQuantizer,
     error_factor_from_factors, pack_4bit_query, pack_query_bits_from_diff_bytes_into,
-    pack_query_bits_into, pack_query_values, query_error_factor,
+    pack_query_bits_into, pack_query_values, pack_query_values_from_diff_bytes,
+    query_error_factor,
 };
 pub use simd::{
     FastscanLeafScoreParams, LeafCandidate, RabitqLeafScoreParams, score_leaf_fastscan,

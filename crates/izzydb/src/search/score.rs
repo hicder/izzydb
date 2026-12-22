@@ -7,6 +7,7 @@ use izzydb_core::metric::{dot_product, l2_squared, search_distance_bytes};
 use izzydb_rabitq::{
     Quantized4BitQuery, QuantizedQueryMeta, QueryScratch, RabitqQuantizer, pack_4bit_query,
     pack_query_bits_from_diff_bytes_into, pack_query_bits_into, pack_query_values,
+    pack_query_values_from_diff_bytes,
 };
 use izzydb_storage::node::{LeafNodeView, PackedInternalNode};
 use izzydb_storage::{DBPinnableSlice, Storage};
@@ -395,29 +396,30 @@ pub(crate) fn score_leaf_view(
     // Fastscan v4 leaves: 32-wide transposed-nibble scoring with stored per-slot
     // `f_error` lower-bound pruning inside the kernel (no post-pass sqrt per candidate).
     if view.format_version == izzydb_storage::node::LEAF_FORMAT_VERSION {
-        let (q_res_norm_sq, zero_res_dist, rot_src) = match ctx.metric {
+        let (q_res_norm_sq, zero_res_dist, meta) = match ctx.metric {
             DistanceMetric::L2Squared => {
                 let d2 = simd::l2_squared_bytes(ctx.q, view.centroid_bytes);
-                fill_rot_diff_from_centroid_bytes(
+                let meta = pack_query_values_from_diff_bytes(
                     &ctx.scratch.rot_q,
                     view.rotated_centroid_bytes,
-                    &mut ctx.scratch.rot_diff,
+                    &mut ctx.scratch.q_values,
                 );
-                (d2, d2, &ctx.scratch.rot_diff)
+                (d2, d2, meta)
             }
             DistanceMetric::Cosine => {
                 let d2 = simd::l2_squared_bytes(ctx.q, view.centroid_bytes);
                 let zero = (1.0 - simd::dot_product_bytes(ctx.q, view.centroid_bytes)).max(0.0);
-                fill_rot_diff_from_centroid_bytes(
+                let meta = pack_query_values_from_diff_bytes(
                     &ctx.scratch.rot_q,
                     view.rotated_centroid_bytes,
-                    &mut ctx.scratch.rot_diff,
+                    &mut ctx.scratch.q_values,
                 );
-                (d2, zero, &ctx.scratch.rot_diff)
+                (d2, zero, meta)
             }
             DistanceMetric::DotProduct => {
                 let zero = -simd::dot_product_bytes(ctx.q, view.centroid_bytes);
-                (0.0, zero, &ctx.scratch.rot_q)
+                let meta = pack_query_values(&ctx.scratch.rot_q, &mut ctx.scratch.q_values);
+                (0.0, zero, meta)
             }
         };
 
@@ -428,13 +430,8 @@ pub(crate) fn score_leaf_view(
                 dot_product(ctx.q, ctx.q),
                 ctx.padded_dim,
             ),
-            _ => izzydb_rabitq::query_error_factor(
-                &ctx.scratch.rot_diff,
-                q_res_norm_sq,
-                ctx.padded_dim,
-            ),
+            _ => izzydb_rabitq::query_error_factor(&[], q_res_norm_sq, ctx.padded_dim),
         };
-        let meta = pack_query_values(rot_src, &mut ctx.scratch.q_values);
         let params = simd::FastscanLeafScoreParams {
             slot_cap: view.slot_cap,
             padded_dim: ctx.padded_dim,

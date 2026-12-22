@@ -575,6 +575,31 @@ pub(crate) fn try_pack_query_bits_diff_simd(
     None
 }
 
+/// Dispatch helper: vectorizes `pack_query_values_from_diff_bytes` via AVX-512F when supported.
+/// Returns `Some(meta)` when handled by SIMD, or `None` to run the scalar fallback.
+#[inline]
+pub(crate) fn try_pack_query_values_diff_simd(
+    rot_q: &[f32],
+    rot_c_bytes: &[u8],
+    q_values: &mut [u8],
+) -> Option<QuantizedQueryMeta> {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if !rot_q.is_empty()
+            && rot_q.len().is_multiple_of(16)
+            && rot_c_bytes.len() == rot_q.len() * 4
+            && q_values.len() == rot_q.len()
+            && is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512dq")
+        {
+            return Some(unsafe {
+                x86::pack_query_values_diff_avx512(rot_q, rot_c_bytes, q_values)
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
