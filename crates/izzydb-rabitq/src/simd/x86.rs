@@ -495,7 +495,7 @@ pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: 
     let groups = params.padded_dim / 4;
     debug_assert_eq!(groups % 2, 0);
     let blocks = n.div_ceil(32);
-    if !MASKED {
+    if !MASKED && params.prune_threshold.is_none() {
         out.reserve(n);
     }
     let lut = fastscan_luts(params);
@@ -677,7 +677,7 @@ pub(super) unsafe fn score_leaf_fastscan_avx2<const METRIC: u8, const MASKED: bo
     let n = params.slot_cap;
     let groups = params.padded_dim / 4;
     let blocks = n.div_ceil(32);
-    if !MASKED {
+    if !MASKED && params.prune_threshold.is_none() {
         out.reserve(n);
     }
     let lut = fastscan_luts(params);

@@ -7,6 +7,7 @@ use izzydb_core::metric::{prepare_vector_cow, search_distance, search_distances_
 use izzydb_rabitq::{QueryScratch, RabitqQuantizer, pack_query_bits_into};
 use izzydb_storage::node::{AnnMeta, CentroidGraph, FlatCentroidTree, FlatNodeView, LeafNodeView, PackedInternalNode};
 use izzydb_storage::{SegmentTableSnapshot, Storage};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use super::score::RoutingQuery;
@@ -188,6 +189,7 @@ fn search_at_impl(
     };
 
     let target = opts.rerank_candidates.unwrap_or(opts.k).max(opts.k);
+    let mut tracker = KthTracker::new(target);
     let mut score_ctx = LeafScoreContext {
         q: &q,
         scratch: &mut scratch,
@@ -198,8 +200,12 @@ fn search_at_impl(
         metric: config.metric,
         prune_threshold: None,
     };
-    let mut candidates: Vec<LeafCandidate> =
-        Vec::with_capacity(leaves_by_dist.len().min(1024) * config.max_leaf_size);
+    let initial_candidates_cap = target
+        .saturating_mul(8)
+        .max(config.max_leaf_size)
+        .min(4096)
+        .min(leaves_by_dist.len().saturating_mul(config.max_leaf_size));
+    let mut candidates: Vec<LeafCandidate> = Vec::with_capacity(initial_candidates_cap);
     let mut live_mask_buf: Vec<u64> = Vec::new();
     let mut any_forwarded = false;
 
@@ -215,10 +221,10 @@ fn search_at_impl(
         let mut wave_size = 32usize;
         while wave_start < leaves_by_dist.len() {
             let wave_end = (wave_start + wave_size).min(leaves_by_dist.len());
-            let mut wave_ids: Vec<NodeId> =
-                leaves_by_dist[wave_start..wave_end].iter().map(|&(id, _)| id).collect();
-            wave_ids.sort_unstable();
-            wave_ids.dedup();
+            let wave_ids: Vec<NodeId> = leaves_by_dist[wave_start..wave_end]
+                .iter()
+                .map(|&(id, _)| id)
+                .collect();
             if !score_leaf_ids(
                 storage,
                 seg_snap,
@@ -233,6 +239,7 @@ fn search_at_impl(
                 &mut live_mask_buf,
                 &mut any_forwarded,
                 target,
+                &mut tracker,
                 used_graph,
                 profile.as_deref_mut(),
             )? {
@@ -240,8 +247,8 @@ fn search_at_impl(
                 break;
             }
             leaves_scanned += wave_end - wave_start;
-            if candidates.len() >= target && target > 0 {
-                let kth = target_kth_dist(&candidates, target);
+            let kth = tracker.kth();
+            if let Some(kth) = kth {
                 if prev_kth.is_none_or(|p| kth < p) {
                     last_improved_leaf = leaves_scanned;
                     prev_kth = Some(kth);
@@ -249,7 +256,7 @@ fn search_at_impl(
                 score_ctx.prune_threshold = Some(kth);
             }
             if leaves_scanned >= min_wait
-                && candidates.len() >= target
+                && kth.is_some()
                 && leaves_scanned.saturating_sub(last_improved_leaf)
                     > (patience * last_improved_leaf.max(1) as f32).ceil() as usize
             {
@@ -259,9 +266,7 @@ fn search_at_impl(
             wave_size = wave_size.saturating_mul(2);
         }
     } else {
-        let mut leaf_ids: Vec<NodeId> = leaves_by_dist.iter().map(|&(id, _)| id).collect();
-        leaf_ids.sort_unstable();
-        leaf_ids.dedup();
+        let leaf_ids: Vec<NodeId> = leaves_by_dist.iter().map(|&(id, _)| id).collect();
         graph_stale = !score_leaf_ids(
             storage,
             seg_snap,
@@ -276,6 +281,7 @@ fn search_at_impl(
             &mut live_mask_buf,
             &mut any_forwarded,
             target,
+            &mut tracker,
             used_graph,
             profile.as_deref_mut(),
         )?;
@@ -286,6 +292,7 @@ fn search_at_impl(
         // discard partial candidates, re-route through the tree (the source of
         // truth), and score those leaves with missing leaves treated as corruption.
         candidates.clear();
+        tracker.clear();
         any_forwarded = false;
         score_ctx.prune_threshold = None;
         let fallback_routing_start = profile.as_ref().map(|_| std::time::Instant::now());
@@ -308,9 +315,7 @@ fn search_at_impl(
             p.leaves_routed = leaves_by_dist.len();
             p.graph_fell_back = true;
         }
-        let mut leaf_ids: Vec<NodeId> = leaves_by_dist.iter().map(|&(id, _)| id).collect();
-        leaf_ids.sort_unstable();
-        leaf_ids.dedup();
+        let leaf_ids: Vec<NodeId> = leaves_by_dist.iter().map(|&(id, _)| id).collect();
         let _ = score_leaf_ids(
             storage,
             seg_snap,
@@ -325,6 +330,7 @@ fn search_at_impl(
             &mut live_mask_buf,
             &mut any_forwarded,
             target,
+            &mut tracker,
             false,
             profile.as_deref_mut(),
         )?;
@@ -355,9 +361,10 @@ fn search_at_impl(
             dim,
             config.metric,
             Some(&mut exact_read),
+            true,
         )
     } else {
-        finalize_candidates(
+        finalize_candidates_counted(
             storage,
             &q,
             candidates,
@@ -365,6 +372,8 @@ fn search_at_impl(
             opts.rerank_candidates,
             dim,
             config.metric,
+            None,
+            true,
         )
     };
     if let (Some(start), Some(p)) = (rerank_start, profile) {
@@ -380,30 +389,93 @@ fn view_centroids<'a>(view: FlatNodeView<'a>, dim: usize) -> &'a [f32] {
     &view.tree.child_centroids[start..start + n * dim]
 }
 
-/// Distance of the `target`-th smallest estimated candidate distance (1-based `target`).
-fn target_kth_dist(candidates: &[LeafCandidate], target: usize) -> f32 {
-    debug_assert!(candidates.len() >= target && target > 0);
-    let mut dists: Vec<f32> = candidates.iter().map(|c| c.dist).collect();
-    dists.select_nth_unstable_by(target - 1, |a, b| a.total_cmp(b));
-    dists[target - 1]
+/// Fixed-capacity max-heap of the `target` smallest candidate distances seen so far.
+///
+/// Linear-scan leaf scoring pushes each leaf's newly appended candidates once; [`KthTracker::kth`]
+/// then yields the running `target`-th smallest estimated distance in O(1) without partitioning
+/// or allocating the candidate pool per leaf.
+struct KthTracker {
+    target: usize,
+    max_heap: Vec<f32>,
 }
 
-/// Prune the candidate pool to the top-`bound` by estimated distance plus any candidate whose
-/// lower bound beats `threshold` (keeps the pool bounded during long scans).
-fn prune_candidate_pool(candidates: &mut Vec<LeafCandidate>, bound: usize, threshold: f32) {
-    if bound == 0 || candidates.len() <= bound {
-        return;
+impl KthTracker {
+    fn new(target: usize) -> Self {
+        Self {
+            target,
+            max_heap: Vec::with_capacity(target.min(4096)),
+        }
     }
-    candidates.select_nth_unstable_by(bound - 1, cmp_cand_dist_id);
-    let mut tail = candidates.split_off(bound);
-    tail.retain(|c| c.lower_bound <= threshold);
-    candidates.append(&mut tail);
+
+    fn clear(&mut self) {
+        self.max_heap.clear();
+    }
+
+    #[inline]
+    fn push(&mut self, dist: f32) {
+        if self.target == 0 {
+            return;
+        }
+        if self.max_heap.len() < self.target {
+            let idx = self.max_heap.len();
+            self.max_heap.push(dist);
+            sift_up(&mut self.max_heap, idx);
+        } else if dist.total_cmp(&self.max_heap[0]) == Ordering::Less {
+            self.max_heap[0] = dist;
+            sift_down(&mut self.max_heap, 0);
+        }
+    }
+
+    #[inline]
+    fn kth(&self) -> Option<f32> {
+        if self.target > 0 && self.max_heap.len() == self.target {
+            Some(self.max_heap[0])
+        } else {
+            None
+        }
+    }
 }
 
-/// Score the given leaves into `candidates`. Returns `Ok(false)` without scoring
-/// further when a requested leaf blob is missing and `allow_missing` is set (the
-/// stale-centroid-graph signal: the caller falls back to tree traversal); otherwise
-/// a missing leaf is `CorruptedData`.
+#[inline]
+fn sift_up(heap: &mut [f32], mut idx: usize) {
+    while idx > 0 {
+        let parent = (idx - 1) / 2;
+        if heap[idx].total_cmp(&heap[parent]) == Ordering::Greater {
+            heap.swap(idx, parent);
+            idx = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+#[inline]
+fn sift_down(heap: &mut [f32], mut idx: usize) {
+    let len = heap.len();
+    loop {
+        let left = 2 * idx + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let mut largest = left;
+        if right < len && heap[right].total_cmp(&heap[left]) == Ordering::Greater {
+            largest = right;
+        }
+        if heap[largest].total_cmp(&heap[idx]) == Ordering::Greater {
+            heap.swap(idx, largest);
+            idx = largest;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Score the given leaves into `candidates`, preserving their closest-centroid-first order
+/// during scanning while sorting leaf ids only for the RocksDB `MultiGet` lookup. Returns
+/// `Ok(false)` without scoring further when a requested leaf blob is missing and
+/// `allow_missing` is set (the stale-centroid-graph signal: the caller falls back to tree
+/// traversal); otherwise a missing leaf is `CorruptedData`.
 #[allow(clippy::too_many_arguments)]
 fn score_leaf_ids(
     storage: &Storage,
@@ -419,19 +491,36 @@ fn score_leaf_ids(
     live_mask_buf: &mut Vec<u64>,
     any_forwarded: &mut bool,
     target: usize,
+    tracker: &mut KthTracker,
     allow_missing: bool,
     mut profile: Option<&mut AnnSearchProfile>,
 ) -> Result<bool> {
+    let pool_high_water = target.saturating_mul(8).max(2048);
+    // Sort/dedupe ids for `multi_get_leaf_nodes_pinned`, retaining each unique leaf's
+    // earliest position so scoring can follow centroid-distance order.
+    let mut fetch_order: Vec<(NodeId, usize)> = leaf_ids
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(distance_rank, id)| (id, distance_rank))
+        .collect();
+    fetch_order.sort_unstable_by_key(|&(id, distance_rank)| (id, distance_rank));
+    fetch_order.dedup_by_key(|entry| entry.0);
+    let sorted_leaf_ids: Vec<NodeId> = fetch_order.iter().map(|&(id, _)| id).collect();
     if let Some(p) = profile.as_deref_mut() {
-        p.leaves_probed += leaf_ids.len();
+        p.leaves_probed += sorted_leaf_ids.len();
     }
     let io_start = profile.as_ref().map(|_| std::time::Instant::now());
-    let leaf_slices = storage.multi_get_leaf_nodes_pinned(leaf_ids)?;
+    let leaf_slices = storage.multi_get_leaf_nodes_pinned(&sorted_leaf_ids)?;
     if let (Some(start), Some(p)) = (io_start, profile.as_deref_mut()) {
         p.leaf_io_ns += start.elapsed().as_nanos() as u64;
     }
+    let mut score_order: Vec<usize> = (0..fetch_order.len()).collect();
+    score_order.sort_unstable_by_key(|&fetch_pos| fetch_order[fetch_pos].1);
     let scan_start = profile.as_ref().map(|_| std::time::Instant::now());
-    for (leaf_id, opt_slice) in leaf_ids.iter().copied().zip(leaf_slices.iter()) {
+    for fetch_pos in score_order {
+        let leaf_id = sorted_leaf_ids[fetch_pos];
+        let opt_slice = &leaf_slices[fetch_pos];
         let Some(slice) = opt_slice.as_ref() else {
             if allow_missing {
                 if let (Some(start), Some(p)) = (scan_start, profile.as_deref_mut()) {
@@ -447,6 +536,7 @@ fn score_leaf_ids(
         if view.live_count == 0 {
             continue;
         }
+        let prev_len = candidates.len();
         if !need_liveness_mask {
             let allowed_slots = if view.has_tombstones() {
                 view.copy_live_mask_into(live_mask_buf);
@@ -464,11 +554,15 @@ fn score_leaf_ids(
             *any_forwarded |= leaf_forwarded;
             score_leaf_view(&view, Some(live_mask_buf), score_ctx, candidates);
         }
+        for cand in &candidates[prev_len..] {
+            tracker.push(cand.dist);
+        }
         // Maintain the leaf-level lower-bound prune threshold from the running pool.
-        if target > 0 && candidates.len() >= target {
-            let kth = target_kth_dist(candidates, target);
+        if let Some(kth) = tracker.kth() {
             score_ctx.prune_threshold = Some(kth);
-            prune_candidate_pool(candidates, target.saturating_mul(4).max(target), kth);
+            if candidates.len() > pool_high_water {
+                candidates.retain(|c| c.lower_bound <= kth);
+            }
         }
     }
     if let (Some(start), Some(p)) = (scan_start, profile) {

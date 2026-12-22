@@ -7,7 +7,7 @@
 //!   * `serve`  keeps a collection open and answers batched k-NN queries over
 //!     stdin/stdout using a small binary protocol.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,13 +16,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, UInt64Builder};
-use arrow_array::RecordBatch;
+use arrow_array::{
+    Array, FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array, LargeListArray,
+    ListArray, RecordBatch, UInt32Array, UInt64Array,
+};
 use arrow_schema::{DataType, Field, Schema};
 use izzydb::config::DistanceMetric;
 use izzydb::{AnnSearchProfile, Collection, CollectionConfig, SearchOptions, TreeConfig};
 use izzydb_bulk::{BulkImportConfig, bulk_import};
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::file::properties::WriterProperties;
+use rayon::prelude::*;
 
 #[derive(Clone, Copy, Debug)]
 enum DType {
@@ -41,7 +46,7 @@ impl DType {
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  izzydb_runner build --db DIR (--input FILE | --parquet FILE) --dim D --dtype f32|u8 --metric l2|cosine|dot [options]\n  izzydb_runner serve --db DIR --dim D --metric l2|cosine|dot [options]\n  izzydb_runner build-graph --db DIR --dim D --metric l2|cosine|dot [--block-cache-mb N]\n  izzydb_runner bench --db DIR --dim D --metric l2|cosine|dot --queries FILE --gt FILE [--k N --nprobe N --beam-width N --rerank N --routing-probe-expand F --centroid-beam-scale F --max-extra N --centroid-prune-eps F --adaptive-probing B --centroid-graph B --block-cache-mb N --warmup N --reps N --concurrency N --max-queries N --profile-stages B --json-out FILE]"
+        "usage:\n  izzydb_runner build --db DIR (--input FILE | --parquet FILE) --dim D --dtype f32|u8 --metric l2|cosine|dot [options]\n  izzydb_runner serve --db DIR --dim D --metric l2|cosine|dot [options]\n  izzydb_runner build-graph --db DIR --dim D --metric l2|cosine|dot [--block-cache-mb N]\n  izzydb_runner shard-parquet --input FILE --output FILE --dim D --num-shards N --shard S\n  izzydb_runner compute-gt --parquet FILE --queries FILE --output FILE --dim D --k N [--parent-gt FILE --num-shards N --shard S]\n  izzydb_runner bench --db DIR --dim D --metric l2|cosine|dot --queries FILE --gt FILE [--parent-gt FILE --num-shards N --shard S] [--k N --nprobe N --beam-width N --rerank N --routing-probe-expand F --centroid-beam-scale F --max-extra N --centroid-prune-eps F --adaptive-probing B --centroid-graph B --block-cache-mb N --warmup N --reps N --concurrency N --max-queries N --profile-stages B --json-out FILE]"
     );
     std::process::exit(2);
 }
@@ -73,7 +78,11 @@ struct Cli {
     command: String,
     db: PathBuf,
     input: Option<PathBuf>,
+    output: Option<PathBuf>,
     parquet: Option<PathBuf>,
+    parent_gt: Option<PathBuf>,
+    num_shards: Option<u64>,
+    shard: Option<u64>,
     dim: usize,
     dtype: DType,
     metric: DistanceMetric,
@@ -115,7 +124,11 @@ fn parse_cli() -> Cli {
     let Some(command) = args.next() else { usage() };
     let mut db: Option<PathBuf> = None;
     let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
     let mut parquet: Option<PathBuf> = None;
+    let mut parent_gt: Option<PathBuf> = None;
+    let mut num_shards: Option<u64> = None;
+    let mut shard: Option<u64> = None;
     let mut dim: Option<usize> = None;
     let mut dtype = DType::F32;
     let mut metric = DistanceMetric::L2Squared;
@@ -156,7 +169,15 @@ fn parse_cli() -> Cli {
         match arg.as_str() {
             "--db" => db = Some(PathBuf::from(next())),
             "--input" => input = Some(PathBuf::from(next())),
+            "--output" => output = Some(PathBuf::from(next())),
             "--parquet" => parquet = Some(PathBuf::from(next())),
+            "--parent-gt" => parent_gt = Some(PathBuf::from(next())),
+            "--num-shards" => {
+                num_shards = Some(next().parse().unwrap_or_else(|_| usage()));
+            }
+            "--shard" => {
+                shard = Some(next().parse().unwrap_or_else(|_| usage()));
+            }
             "--dim" => {
                 dim = Some(next().parse().unwrap_or_else(|_| usage()));
             }
@@ -265,11 +286,23 @@ fn parse_cli() -> Cli {
         }
     }
 
+    let needs_db = matches!(
+        command.as_str(),
+        "build" | "serve" | "build-graph" | "bench"
+    );
+    if needs_db && db.is_none() {
+        usage();
+    }
+
     Cli {
         command,
-        db: db.unwrap_or_else(|| usage()),
+        db: db.unwrap_or_default(),
         input,
+        output,
         parquet,
+        parent_gt,
+        num_shards,
+        shard,
         dim: dim.unwrap_or_else(|| usage()),
         dtype,
         metric,
@@ -456,6 +489,1005 @@ fn fbin_to_parquet(
     }
     writer.close()?;
     Ok(n)
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn shard_of(doc_id: u64, num_shards: u64) -> u64 {
+    splitmix64(doc_id) % num_shards
+}
+
+fn invalid_data(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+fn validate_id_schema(
+    path: &Path,
+    col: &str,
+    dt: &DataType,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if matches!(
+        dt,
+        DataType::UInt64 | DataType::Int64 | DataType::UInt32 | DataType::Int32
+    ) {
+        Ok(())
+    } else {
+        Err(format!(
+            "parquet file {} id column '{col}' has unsupported Arrow type {dt:?}",
+            path.display()
+        )
+        .into())
+    }
+}
+
+fn validate_vector_schema(
+    path: &Path,
+    col: &str,
+    dt: &DataType,
+    dim: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match dt {
+        DataType::FixedSizeList(inner, size) => {
+            if *size as usize != dim {
+                return Err(format!(
+                    "parquet file {} vector column '{col}' has FixedSizeList size {size}, expected {dim}",
+                    path.display()
+                )
+                .into());
+            }
+            if !matches!(inner.data_type(), DataType::Float32 | DataType::Float64) {
+                return Err(format!(
+                    "parquet file {} vector column '{col}' inner type must be Float32/Float64, got {:?}",
+                    path.display(),
+                    inner.data_type()
+                )
+                .into());
+            }
+            Ok(())
+        }
+        DataType::List(inner) | DataType::LargeList(inner) => {
+            if !matches!(inner.data_type(), DataType::Float32 | DataType::Float64) {
+                return Err(format!(
+                    "parquet file {} vector column '{col}' inner type must be Float32/Float64, got {:?}",
+                    path.display(),
+                    inner.data_type()
+                )
+                .into());
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "parquet file {} vector column '{col}' must be FixedSizeList or List, got {other:?}",
+            path.display()
+        )
+        .into()),
+    }
+}
+
+fn validate_parquet_columns(
+    path: &Path,
+    schema: &Schema,
+    dim: usize,
+    id_col: &str,
+    vec_col: &str,
+) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+    let id_idx = schema.index_of(id_col).map_err(|_| {
+        format!(
+            "parquet file {} missing id column '{id_col}' (schema fields: {:?})",
+            path.display(),
+            schema
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), f.data_type().clone()))
+                .collect::<Vec<_>>()
+        )
+    })?;
+    validate_id_schema(path, id_col, schema.field(id_idx).data_type())?;
+    let vec_idx = schema.index_of(vec_col).map_err(|_| {
+        format!(
+            "parquet file {} missing vector column '{vec_col}' (schema fields: {:?})",
+            path.display(),
+            schema
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), f.data_type().clone()))
+                .collect::<Vec<_>>()
+        )
+    })?;
+    validate_vector_schema(path, vec_col, schema.field(vec_idx).data_type(), dim)?;
+    Ok((id_idx, vec_idx))
+}
+
+enum IdColumn<'a> {
+    U64(&'a UInt64Array),
+    I64(&'a Int64Array),
+    U32(&'a UInt32Array),
+    I32(&'a Int32Array),
+}
+
+impl<'a> IdColumn<'a> {
+    fn new(array: &'a dyn Array) -> Result<Self, Box<dyn std::error::Error>> {
+        let any = array.as_any();
+        if let Some(a) = any.downcast_ref::<UInt64Array>() {
+            return Ok(Self::U64(a));
+        }
+        if let Some(a) = any.downcast_ref::<Int64Array>() {
+            return Ok(Self::I64(a));
+        }
+        if let Some(a) = any.downcast_ref::<UInt32Array>() {
+            return Ok(Self::U32(a));
+        }
+        if let Some(a) = any.downcast_ref::<Int32Array>() {
+            return Ok(Self::I32(a));
+        }
+        Err(format!(
+            "unsupported parquet id array type {:?}",
+            array.data_type()
+        )
+        .into())
+    }
+
+    #[inline]
+    fn get(&self, row: usize) -> io::Result<u64> {
+        match self {
+            Self::U64(a) => {
+                if a.is_null(row) {
+                    return Err(invalid_data("null document id in parquet"));
+                }
+                Ok(a.value(row))
+            }
+            Self::U32(a) => {
+                if a.is_null(row) {
+                    return Err(invalid_data("null document id in parquet"));
+                }
+                Ok(a.value(row) as u64)
+            }
+            Self::I64(a) => {
+                if a.is_null(row) {
+                    return Err(invalid_data("null document id in parquet"));
+                }
+                let v = a.value(row);
+                if v < 0 {
+                    return Err(invalid_data(format!("negative document id {v} in parquet")));
+                }
+                Ok(v as u64)
+            }
+            Self::I32(a) => {
+                if a.is_null(row) {
+                    return Err(invalid_data("null document id in parquet"));
+                }
+                let v = a.value(row);
+                if v < 0 {
+                    return Err(invalid_data(format!("negative document id {v} in parquet")));
+                }
+                Ok(v as u64)
+            }
+        }
+    }
+}
+
+enum VecColumn<'a> {
+    FixedF32 {
+        arr: &'a FixedSizeListArray,
+        values: &'a Float32Array,
+        size: usize,
+    },
+    FixedF64 {
+        arr: &'a FixedSizeListArray,
+        values: &'a Float64Array,
+        size: usize,
+    },
+    ListF32 {
+        arr: &'a ListArray,
+        values: &'a Float32Array,
+    },
+    ListF64 {
+        arr: &'a ListArray,
+        values: &'a Float64Array,
+    },
+    LargeListF32 {
+        arr: &'a LargeListArray,
+        values: &'a Float32Array,
+    },
+    LargeListF64 {
+        arr: &'a LargeListArray,
+        values: &'a Float64Array,
+    },
+}
+
+impl<'a> VecColumn<'a> {
+    fn new(array: &'a dyn Array, _dim: usize) -> Result<Self, Box<dyn std::error::Error>> {
+        let dt = array.data_type();
+        match dt {
+            DataType::FixedSizeList(inner, size) => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<FixedSizeListArray>()
+                    .ok_or_else(|| format!("unexpected FixedSizeList array {dt:?}"))?;
+                let values = arr.values();
+                match inner.data_type() {
+                    DataType::Float32 => {
+                        let values = values
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .ok_or("FixedSizeList values are not Float32")?;
+                        Ok(Self::FixedF32 {
+                            arr,
+                            values,
+                            size: *size as usize,
+                        })
+                    }
+                    DataType::Float64 => {
+                        let values = values
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .ok_or("FixedSizeList values are not Float64")?;
+                        Ok(Self::FixedF64 {
+                            arr,
+                            values,
+                            size: *size as usize,
+                        })
+                    }
+                    other => Err(format!(
+                        "vector column inner type must be Float32/Float64, got {other:?}"
+                    )
+                    .into()),
+                }
+            }
+            DataType::List(inner) => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .ok_or_else(|| format!("unexpected List array {dt:?}"))?;
+                let values = arr.values();
+                match inner.data_type() {
+                    DataType::Float32 => Ok(Self::ListF32 {
+                        arr,
+                        values: values
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .ok_or("List values are not Float32")?,
+                    }),
+                    DataType::Float64 => Ok(Self::ListF64 {
+                        arr,
+                        values: values
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .ok_or("List values are not Float64")?,
+                    }),
+                    other => Err(format!(
+                        "vector column inner type must be Float32/Float64, got {other:?}"
+                    )
+                    .into()),
+                }
+            }
+            DataType::LargeList(inner) => {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<LargeListArray>()
+                    .ok_or_else(|| format!("unexpected LargeList array {dt:?}"))?;
+                let values = arr.values();
+                match inner.data_type() {
+                    DataType::Float32 => Ok(Self::LargeListF32 {
+                        arr,
+                        values: values
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .ok_or("LargeList values are not Float32")?,
+                    }),
+                    DataType::Float64 => Ok(Self::LargeListF64 {
+                        arr,
+                        values: values
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .ok_or("LargeList values are not Float64")?,
+                    }),
+                    other => Err(format!(
+                        "vector column inner type must be Float32/Float64, got {other:?}"
+                    )
+                    .into()),
+                }
+            }
+            other => Err(format!(
+                "vector column must be FixedSizeList or List, got {other:?}"
+            )
+            .into()),
+        }
+    }
+
+    fn append_row(
+        &self,
+        row: usize,
+        dim: usize,
+        vec_b: &mut FixedSizeListBuilder<Float32Builder>,
+    ) -> io::Result<()> {
+        match self {
+            Self::FixedF32 {
+                arr,
+                values,
+                size,
+            } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let start = row * *size;
+                let all: &[f32] = values.values();
+                vec_b
+                    .values()
+                    .append_slice(&all[start..start + *size]);
+                vec_b.append(true);
+            }
+            Self::FixedF64 {
+                arr,
+                values,
+                size,
+            } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let start = row * *size;
+                let all: &[f64] = values.values();
+                for &v in &all[start..start + *size] {
+                    vec_b.values().append_value(v as f32);
+                }
+                vec_b.append(true);
+            }
+            Self::ListF32 { arr, values } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let offsets = arr.value_offsets();
+                let start = offsets[row] as usize;
+                let end = offsets[row + 1] as usize;
+                if end.saturating_sub(start) != dim {
+                    return Err(invalid_data(format!(
+                        "vector row {row} has length {}, expected {dim}",
+                        end.saturating_sub(start)
+                    )));
+                }
+                let all: &[f32] = values.values();
+                vec_b.values().append_slice(&all[start..end]);
+                vec_b.append(true);
+            }
+            Self::ListF64 { arr, values } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let offsets = arr.value_offsets();
+                let start = offsets[row] as usize;
+                let end = offsets[row + 1] as usize;
+                if end.saturating_sub(start) != dim {
+                    return Err(invalid_data(format!(
+                        "vector row {row} has length {}, expected {dim}",
+                        end.saturating_sub(start)
+                    )));
+                }
+                let all: &[f64] = values.values();
+                for &v in &all[start..end] {
+                    vec_b.values().append_value(v as f32);
+                }
+                vec_b.append(true);
+            }
+            Self::LargeListF32 { arr, values } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let offsets = arr.value_offsets();
+                let start = offsets[row] as usize;
+                let end = offsets[row + 1] as usize;
+                if end.saturating_sub(start) != dim {
+                    return Err(invalid_data(format!(
+                        "vector row {row} has length {}, expected {dim}",
+                        end.saturating_sub(start)
+                    )));
+                }
+                let all: &[f32] = values.values();
+                vec_b.values().append_slice(&all[start..end]);
+                vec_b.append(true);
+            }
+            Self::LargeListF64 { arr, values } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let offsets = arr.value_offsets();
+                let start = offsets[row] as usize;
+                let end = offsets[row + 1] as usize;
+                if end.saturating_sub(start) != dim {
+                    return Err(invalid_data(format!(
+                        "vector row {row} has length {}, expected {dim}",
+                        end.saturating_sub(start)
+                    )));
+                }
+                let all: &[f64] = values.values();
+                for &v in &all[start..end] {
+                    vec_b.values().append_value(v as f32);
+                }
+                vec_b.append(true);
+            }
+        }
+        Ok(())
+    }
+
+    fn append_flat(&self, row: usize, dim: usize, out: &mut Vec<f32>) -> io::Result<()> {
+        match self {
+            Self::FixedF32 {
+                arr,
+                values,
+                size,
+            } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let start = row * *size;
+                let all: &[f32] = values.values();
+                out.extend_from_slice(&all[start..start + *size]);
+            }
+            Self::FixedF64 {
+                arr,
+                values,
+                size,
+            } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let start = row * *size;
+                let all: &[f64] = values.values();
+                out.extend(all[start..start + *size].iter().map(|&v| v as f32));
+            }
+            Self::ListF32 { arr, values } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let offsets = arr.value_offsets();
+                let start = offsets[row] as usize;
+                let end = offsets[row + 1] as usize;
+                if end.saturating_sub(start) != dim {
+                    return Err(invalid_data(format!(
+                        "vector row {row} has length {}, expected {dim}",
+                        end.saturating_sub(start)
+                    )));
+                }
+                let all: &[f32] = values.values();
+                out.extend_from_slice(&all[start..end]);
+            }
+            Self::ListF64 { arr, values } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let offsets = arr.value_offsets();
+                let start = offsets[row] as usize;
+                let end = offsets[row + 1] as usize;
+                if end.saturating_sub(start) != dim {
+                    return Err(invalid_data(format!(
+                        "vector row {row} has length {}, expected {dim}",
+                        end.saturating_sub(start)
+                    )));
+                }
+                let all: &[f64] = values.values();
+                out.extend(all[start..end].iter().map(|&v| v as f32));
+            }
+            Self::LargeListF32 { arr, values } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let offsets = arr.value_offsets();
+                let start = offsets[row] as usize;
+                let end = offsets[row + 1] as usize;
+                if end.saturating_sub(start) != dim {
+                    return Err(invalid_data(format!(
+                        "vector row {row} has length {}, expected {dim}",
+                        end.saturating_sub(start)
+                    )));
+                }
+                let all: &[f32] = values.values();
+                out.extend_from_slice(&all[start..end]);
+            }
+            Self::LargeListF64 { arr, values } => {
+                if arr.is_null(row) {
+                    return Err(invalid_data("null vector value in parquet"));
+                }
+                let offsets = arr.value_offsets();
+                let start = offsets[row] as usize;
+                let end = offsets[row + 1] as usize;
+                if end.saturating_sub(start) != dim {
+                    return Err(invalid_data(format!(
+                        "vector row {row} has length {}, expected {dim}",
+                        end.saturating_sub(start)
+                    )));
+                }
+                let all: &[f64] = values.values();
+                out.extend(all[start..end].iter().map(|&v| v as f32));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn cmd_shard_parquet(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let input = cli.input.as_ref().ok_or("shard-parquet requires --input")?;
+    let output = cli.output.as_ref().ok_or("shard-parquet requires --output")?;
+    let num_shards = cli
+        .num_shards
+        .ok_or("shard-parquet requires --num-shards")?;
+    let shard = cli.shard.ok_or("shard-parquet requires --shard")?;
+    if num_shards == 0 || shard >= num_shards {
+        return Err(format!("invalid shard {shard} for num_shards {num_shards}").into());
+    }
+    let dim = cli.dim;
+
+    let file = File::open(input)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|e| format!("read parquet metadata {}: {e}", input.display()))?;
+    let arrow_schema = builder.schema().clone();
+    let total_rows = builder.metadata().file_metadata().num_rows() as u64;
+    eprintln!(
+        "shard-parquet input={} rows={total_rows} row_groups={} schema={arrow_schema:?}",
+        input.display(),
+        builder.metadata().num_row_groups()
+    );
+    let (id_idx, vec_idx) =
+        validate_parquet_columns(input, &arrow_schema, dim, "id", "vector")?;
+    let mut projected = vec![id_idx, vec_idx];
+    projected.sort_unstable();
+    projected.dedup();
+    let mask = ProjectionMask::roots(builder.parquet_schema(), projected);
+    let reader = builder
+        .with_projection(mask)
+        .with_batch_size(8192)
+        .build()
+        .map_err(|e| format!("build parquet reader {}: {e}", input.display()))?;
+
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, false)),
+                dim as i32,
+            ),
+            false,
+        ),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_size(65_536)
+        .build();
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let out_file = File::create(output)?;
+    let mut writer = ArrowWriter::try_new(out_file, out_schema.clone(), Some(props))?;
+
+    let start = Instant::now();
+    let mut last_report = start;
+    let mut scanned = 0u64;
+    let mut written = 0u64;
+    let mut min_id: Option<u64> = None;
+    let mut max_id: Option<u64> = None;
+
+    for batch_res in reader {
+        let batch = batch_res
+            .map_err(|e| format!("read parquet batch {}: {e}", input.display()))?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let id_arr = batch
+            .column_by_name("id")
+            .ok_or("parquet batch missing id column")?;
+        let vec_arr = batch
+            .column_by_name("vector")
+            .ok_or("parquet batch missing vector column")?;
+        let id_col = IdColumn::new(id_arr.as_ref())?;
+        let vec_col = VecColumn::new(vec_arr.as_ref(), dim)?;
+
+        let mut id_b = UInt64Builder::with_capacity(batch.num_rows());
+        let mut vec_b = FixedSizeListBuilder::new(Float32Builder::new(), dim as i32)
+            .with_field(Field::new("item", DataType::Float32, false));
+        let mut batch_written = 0usize;
+        for row in 0..batch.num_rows() {
+            let doc_id = id_col.get(row)?;
+            if shard_of(doc_id, num_shards) != shard {
+                continue;
+            }
+            id_b.append_value(doc_id);
+            vec_col.append_row(row, dim, &mut vec_b)?;
+            min_id = Some(min_id.map_or(doc_id, |m| m.min(doc_id)));
+            max_id = Some(max_id.map_or(doc_id, |m| m.max(doc_id)));
+            batch_written += 1;
+        }
+        scanned += batch.num_rows() as u64;
+        if batch_written > 0 {
+            written += batch_written as u64;
+            let out_batch = RecordBatch::try_new(
+                out_schema.clone(),
+                vec![Arc::new(id_b.finish()), Arc::new(vec_b.finish())],
+            )?;
+            writer.write(&out_batch)?;
+        }
+        if last_report.elapsed().as_secs() >= 5 {
+            let elapsed = start.elapsed().as_secs_f64();
+            let pct = if total_rows > 0 {
+                scanned as f64 / total_rows as f64 * 100.0
+            } else {
+                0.0
+            };
+            eprintln!(
+                "  shard-parquet scanned {scanned}/{total_rows} ({pct:.1}%), wrote {written}, elapsed {elapsed:.1}s ({:.1}M rows/s)",
+                scanned as f64 / 1e6 / elapsed.max(1e-9)
+            );
+            last_report = Instant::now();
+        }
+    }
+    writer.close()?;
+    let elapsed = start.elapsed().as_secs_f64();
+    let min_id_s = min_id.map_or_else(|| "none".to_string(), |v| v.to_string());
+    let max_id_s = max_id.map_or_else(|| "none".to_string(), |v| v.to_string());
+    println!(
+        "shard-parquet scanned={scanned} written={written} min_id={min_id_s} max_id={max_id_s} shard={shard}/{num_shards} elapsed={elapsed:.2}s"
+    );
+    eprintln!(
+        "shard-parquet done: scanned={scanned} written={written} min_id={min_id_s} max_id={max_id_s} output={} elapsed={elapsed:.2}s",
+        output.display()
+    );
+    Ok(())
+}
+
+fn read_parquet_vectors(
+    path: &Path,
+    dim: usize,
+) -> Result<(Vec<u32>, Vec<f32>), Box<dyn std::error::Error>> {
+    let file = File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|e| format!("read parquet metadata {}: {e}", path.display()))?;
+    let arrow_schema = builder.schema().clone();
+    let total_rows = builder.metadata().file_metadata().num_rows() as u64;
+    eprintln!(
+        "loading parquet vectors: {} rows={total_rows} row_groups={} schema={arrow_schema:?}",
+        path.display(),
+        builder.metadata().num_row_groups()
+    );
+    let (id_idx, vec_idx) = validate_parquet_columns(path, &arrow_schema, dim, "id", "vector")?;
+    let mut projected = vec![id_idx, vec_idx];
+    projected.sort_unstable();
+    projected.dedup();
+    let mask = ProjectionMask::roots(builder.parquet_schema(), projected);
+    let reader = builder
+        .with_projection(mask)
+        .with_batch_size(8192)
+        .build()
+        .map_err(|e| format!("build parquet reader {}: {e}", path.display()))?;
+
+    let rows_cap = usize::try_from(total_rows).unwrap_or(0);
+    let mut doc_ids: Vec<u32> = Vec::with_capacity(rows_cap);
+    let mut vectors: Vec<f32> = Vec::with_capacity(rows_cap.saturating_mul(dim));
+    let start = Instant::now();
+    let mut last_report = start;
+    let mut loaded = 0u64;
+    for batch_res in reader {
+        let batch = batch_res
+            .map_err(|e| format!("read parquet batch {}: {e}", path.display()))?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let id_arr = batch
+            .column_by_name("id")
+            .ok_or("parquet batch missing id column")?;
+        let vec_arr = batch
+            .column_by_name("vector")
+            .ok_or("parquet batch missing vector column")?;
+        let id_col = IdColumn::new(id_arr.as_ref())?;
+        let vec_col = VecColumn::new(vec_arr.as_ref(), dim)?;
+        for row in 0..batch.num_rows() {
+            let doc_id = id_col.get(row)?;
+            if doc_id > u32::MAX as u64 {
+                return Err(format!("document id {doc_id} exceeds u32 range").into());
+            }
+            doc_ids.push(doc_id as u32);
+            vec_col.append_flat(row, dim, &mut vectors)?;
+        }
+        loaded += batch.num_rows() as u64;
+        if last_report.elapsed().as_secs() >= 5 {
+            eprintln!(
+                "  loaded {loaded}/{total_rows} vectors in {:.1}s",
+                start.elapsed().as_secs_f64()
+            );
+            last_report = Instant::now();
+        }
+    }
+    if vectors.len() != doc_ids.len().saturating_mul(dim) {
+        return Err("internal error: loaded vector array length mismatch".into());
+    }
+    eprintln!(
+        "loaded {} vectors ({} MiB) from {} in {:.2}s",
+        doc_ids.len(),
+        vectors.len() as f64 * 4.0 / 1_048_576.0,
+        path.display(),
+        start.elapsed().as_secs_f64()
+    );
+    Ok((doc_ids, vectors))
+}
+
+struct TopK {
+    k: usize,
+    items: Vec<(f32, u32)>,
+    worst_idx: usize,
+    worst_dist: f32,
+    worst_id: u32,
+    dists: Vec<f32>,
+}
+
+impl TopK {
+    fn new(k: usize) -> Self {
+        Self {
+            k,
+            items: Vec::with_capacity(k),
+            worst_idx: 0,
+            worst_dist: f32::INFINITY,
+            worst_id: u32::MAX,
+            dists: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn recompute_worst(&mut self) {
+        let mut worst_idx = 0usize;
+        let mut worst_dist = self.items[0].0;
+        let mut worst_id = self.items[0].1;
+        for (idx, &(dist, id)) in self.items.iter().enumerate().skip(1) {
+            if dist > worst_dist || (dist == worst_dist && id > worst_id) {
+                worst_idx = idx;
+                worst_dist = dist;
+                worst_id = id;
+            }
+        }
+        self.worst_idx = worst_idx;
+        self.worst_dist = worst_dist;
+        self.worst_id = worst_id;
+    }
+
+    #[inline]
+    fn consider(&mut self, dist: f32, id: u32) {
+        if !dist.is_finite() {
+            return;
+        }
+        if self.items.len() < self.k {
+            self.items.push((dist, id));
+            if self.items.len() == self.k {
+                self.recompute_worst();
+            }
+            return;
+        }
+        if dist < self.worst_dist || (dist == self.worst_dist && id < self.worst_id) {
+            self.items[self.worst_idx] = (dist, id);
+            self.recompute_worst();
+        }
+    }
+}
+
+type QueryTopK = Vec<(f32, u32)>;
+
+fn compute_exact_gt(
+    queries: &[f32],
+    nq: usize,
+    dim: usize,
+    vectors: &[f32],
+    doc_ids: &[u32],
+    k: usize,
+) -> Result<Vec<QueryTopK>, Box<dyn std::error::Error>> {
+    let n_vectors = doc_ids.len();
+    if k == 0 || k > n_vectors {
+        return Err(format!("k={k} invalid for {n_vectors} vectors").into());
+    }
+    const Q_TILE: usize = 64;
+    const V_CHUNK: usize = 2048;
+    let num_tiles = nq.div_ceil(Q_TILE);
+    let start = Instant::now();
+    let tiles_done = AtomicUsize::new(0);
+    eprintln!(
+        "compute-gt: brute-force exact L2^2 top-{k} over {n_vectors} vectors x {nq} queries (q_tile={Q_TILE}, v_chunk={V_CHUNK}, rayon_threads={})",
+        rayon::current_num_threads()
+    );
+    let tile_results: Vec<Vec<QueryTopK>> = (0..num_tiles)
+        .into_par_iter()
+        .map(|tile| {
+            let q_start = tile * Q_TILE;
+            let q_end = (q_start + Q_TILE).min(nq);
+            let mut states: Vec<TopK> = (q_start..q_end).map(|_| TopK::new(k)).collect();
+            let mut chunk_start = 0usize;
+            while chunk_start < n_vectors {
+                let chunk_end = (chunk_start + V_CHUNK).min(n_vectors);
+                let count = chunk_end - chunk_start;
+                let flat = &vectors[chunk_start * dim..chunk_end * dim];
+                let ids = &doc_ids[chunk_start..chunk_end];
+                for (local, state) in states.iter_mut().enumerate() {
+                    let qi = q_start + local;
+                    let q = &queries[qi * dim..(qi + 1) * dim];
+                    let mut dists = std::mem::take(&mut state.dists);
+                    izzydb::metric::search_distances_batch(
+                        DistanceMetric::L2Squared,
+                        q,
+                        flat,
+                        dim,
+                        &mut dists,
+                    );
+                    for (j, &d) in dists[..count].iter().enumerate() {
+                        if d <= state.worst_dist {
+                            state.consider(d, ids[j]);
+                        }
+                    }
+                    state.dists = dists;
+                }
+                chunk_start = chunk_end;
+            }
+            let mut out = Vec::with_capacity(states.len());
+            for mut state in states {
+                state
+                    .items
+                    .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                out.push(state.items);
+            }
+            let done = tiles_done.fetch_add(1, Ordering::Relaxed) + 1;
+            if done.is_multiple_of(8) || done == num_tiles {
+                eprintln!(
+                    "  compute-gt: {done}/{num_tiles} query tiles done in {:.1}s",
+                    start.elapsed().as_secs_f64()
+                );
+            }
+            out
+        })
+        .collect();
+    let results: Vec<QueryTopK> = tile_results.into_iter().flatten().collect();
+    eprintln!(
+        "computed exact top-{k} for {nq} queries over {n_vectors} vectors in {:.2}s",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(results)
+}
+
+fn cmd_compute_gt(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let parquet = cli.parquet.as_ref().ok_or("compute-gt requires --parquet")?;
+    let queries_path = cli
+        .queries
+        .as_ref()
+        .ok_or("compute-gt requires --queries")?;
+    let output = cli.output.as_ref().ok_or("compute-gt requires --output")?;
+    let dim = cli.dim;
+    let k = cli.k;
+    if k == 0 {
+        return Err("compute-gt requires --k >= 1".into());
+    }
+    let start = Instant::now();
+    let (doc_ids, vectors) = read_parquet_vectors(parquet, dim)?;
+    let (queries, nq, _qdim) = read_fbin_queries(queries_path, dim, None)?;
+    let results = compute_exact_gt(&queries, nq, dim, &vectors, &doc_ids, k)?;
+
+    let expected_bytes = 8 + nq * k * 8;
+    let mut buf: Vec<u8> = Vec::with_capacity(expected_bytes);
+    buf.extend_from_slice(&(nq as u32).to_le_bytes());
+    buf.extend_from_slice(&(k as u32).to_le_bytes());
+    for row in &results {
+        if row.len() != k {
+            return Err(format!("internal: query result len {} != k {k}", row.len()).into());
+        }
+        for &(_, id) in row {
+            buf.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+    for row in &results {
+        for &(dist, _) in row {
+            buf.extend_from_slice(&dist.to_le_bytes());
+        }
+    }
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = BufWriter::with_capacity(1 << 20, File::create(output)?);
+    file.write_all(&buf)?;
+    file.flush()?;
+    println!(
+        "compute-gt wrote {} queries x {} to {} ({} bytes) in {:.2}s",
+        nq,
+        k,
+        output.display(),
+        buf.len(),
+        start.elapsed().as_secs_f64()
+    );
+
+    if let Some(parent_path) = &cli.parent_gt {
+        let num_shards = cli.num_shards.unwrap_or(64);
+        let shard = cli.shard.unwrap_or(0);
+        if num_shards == 0 || shard >= num_shards {
+            return Err(format!("invalid shard {shard} for num_shards {num_shards}").into());
+        }
+        if k < 100 {
+            return Err("--parent-gt cross-check requires --k >= 100".into());
+        }
+        let (parent_flat, parent_nq, parent_k) = read_gt(parent_path)?;
+        if parent_nq < nq {
+            return Err(format!(
+                "parent ground truth {} has {parent_nq} queries, need {nq}",
+                parent_path.display()
+            )
+            .into());
+        }
+        let mut doc_index: HashMap<u32, u32> = HashMap::with_capacity(doc_ids.len());
+        for (idx, &id) in doc_ids.iter().enumerate() {
+            doc_index.insert(id, idx as u32);
+        }
+        let mut parent_shard_docs = 0usize;
+        let mut matched = 0usize;
+        let mut ties = 0usize;
+        let mut mismatched = 0usize;
+        let mut queries_with_parent_gt = 0usize;
+        let mut logged_mismatches = 0usize;
+        for qi in 0..nq {
+            let row = &parent_flat[qi * parent_k..(qi + 1) * parent_k];
+            let exact = &results[qi];
+            let exact_ids: HashSet<u32> = exact.iter().map(|&(_, id)| id).collect();
+            let kth_dist = exact.last().map(|&(d, _)| d).unwrap_or(f32::INFINITY);
+            let mut had = false;
+            for &doc in row {
+                if shard_of(doc as u64, num_shards) != shard {
+                    continue;
+                }
+                had = true;
+                parent_shard_docs += 1;
+                if exact_ids.contains(&doc) {
+                    matched += 1;
+                    continue;
+                }
+                let Some(&vec_idx) = doc_index.get(&doc) else {
+                    mismatched += 1;
+                    if logged_mismatches < 5 {
+                        eprintln!(
+                            "  parent-gt mismatch: query {qi} doc {doc} missing from shard vectors"
+                        );
+                        logged_mismatches += 1;
+                    }
+                    continue;
+                };
+                let q = &queries[qi * dim..(qi + 1) * dim];
+                let idx = vec_idx as usize;
+                let v = &vectors[idx * dim..(idx + 1) * dim];
+                let d = izzydb::metric::l2_squared(q, v);
+                let tol = 1e-5f32 * kth_dist.abs().max(1.0);
+                if d <= kth_dist + tol {
+                    ties += 1;
+                } else {
+                    mismatched += 1;
+                    if logged_mismatches < 5 {
+                        eprintln!(
+                            "  parent-gt mismatch: query {qi} doc {doc} dist {d} > kth {kth_dist} (tol {tol})"
+                        );
+                        logged_mismatches += 1;
+                    }
+                }
+            }
+            if had {
+                queries_with_parent_gt += 1;
+            }
+        }
+        println!(
+            "parent-gt cross-check: matched={matched} ties={ties} mismatched={mismatched} parent_shard_docs={parent_shard_docs} queries_with_parent_gt={queries_with_parent_gt} total_queries={nq}"
+        );
+        if mismatched > 0 {
+            return Err(format!(
+                "parent-gt cross-check failed: {mismatched} non-tie mismatches"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn cmd_build(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
@@ -803,8 +1835,77 @@ impl StagesAgg {
     }
 }
 
+struct ParentGtFilter {
+    per_query: Vec<Vec<u32>>,
+    queries_with_docs: usize,
+}
+
+fn load_parent_gt_filter(
+    path: &Path,
+    nq: usize,
+    num_shards: u64,
+    shard: u64,
+) -> Result<ParentGtFilter, Box<dyn std::error::Error>> {
+    if num_shards == 0 || shard >= num_shards {
+        return Err(format!("invalid shard {shard} for num_shards {num_shards}").into());
+    }
+    let (parent_flat, parent_nq, parent_k) = read_gt(path)?;
+    if parent_nq < nq {
+        return Err(format!(
+            "parent ground truth {} has {parent_nq} rows, need {nq}",
+            path.display()
+        )
+        .into());
+    }
+    let mut per_query = Vec::with_capacity(nq);
+    let mut queries_with_docs = 0usize;
+    for qi in 0..nq {
+        let row = &parent_flat[qi * parent_k..(qi + 1) * parent_k];
+        let filtered: Vec<u32> = row
+            .iter()
+            .copied()
+            .filter(|&id| shard_of(id as u64, num_shards) == shard)
+            .collect();
+        if !filtered.is_empty() {
+            queries_with_docs += 1;
+        }
+        per_query.push(filtered);
+    }
+    Ok(ParentGtFilter {
+        per_query,
+        queries_with_docs,
+    })
+}
+
+#[inline]
+fn filtered_parent_recall(hits_ids: &[u64], filtered: &[u32]) -> Option<f64> {
+    if filtered.is_empty() {
+        return None;
+    }
+    let matched = filtered
+        .iter()
+        .filter(|&&id| hits_ids.contains(&(id as u64)))
+        .count();
+    Some(matched as f64 / filtered.len() as f64)
+}
+
+fn opt_f64_json(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{x:.6}"),
+        None => "null".to_string(),
+    }
+}
+
+fn opt_u64_json(v: Option<u64>) -> String {
+    match v {
+        Some(x) => x.to_string(),
+        None => "null".to_string(),
+    }
+}
+
 struct RepResult {
     recall: f64,
+    filtered_recall: Option<f64>,
     lat_ms: Vec<f64>,
     wall_qps: f64,
     duplicate_violations: usize,
@@ -846,6 +1947,15 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let gt_topk: Vec<HashSet<u32>> = (0..nq)
         .map(|i| gt_flat[i * gt_k..i * gt_k + take].iter().copied().collect())
         .collect();
+    let parent_gt_filter = if let Some(path) = &cli.parent_gt {
+        let num_shards = cli
+            .num_shards
+            .ok_or("--parent-gt requires --num-shards")?;
+        let shard = cli.shard.ok_or("--parent-gt requires --shard")?;
+        Some(load_parent_gt_filter(path, nq, num_shards, shard)?)
+    } else {
+        None
+    };
 
     let mut col = Collection::open(&cli.db, collection_config(cli))?;
     if cli.centroid_graph && col.storage().get_centroid_graph().is_none() {
@@ -894,6 +2004,8 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             let wall_start = Instant::now();
             let mut lat_ms = Vec::with_capacity(nq);
             let mut recall_sum = 0.0f64;
+            let mut filtered_sum = 0.0f64;
+            let mut filtered_count = 0usize;
             let mut violations = 0usize;
             let mut stages = StagesAgg::default();
             for (qi, gt_row) in gt_topk.iter().enumerate() {
@@ -906,10 +2018,21 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let (r, v) = recall_and_check(&ids, gt_row, cli.k);
                 recall_sum += r;
                 violations += v;
+                if let Some(pg) = &parent_gt_filter
+                    && let Some(fr) = filtered_parent_recall(&ids, &pg.per_query[qi])
+                {
+                    filtered_sum += fr;
+                    filtered_count += 1;
+                }
             }
             let wall = wall_start.elapsed().as_secs_f64();
             reps.push(RepResult {
                 recall: recall_sum / nq as f64,
+                filtered_recall: if filtered_count > 0 {
+                    Some(filtered_sum / filtered_count as f64)
+                } else {
+                    None
+                },
                 lat_ms,
                 wall_qps: nq as f64 / wall.max(1e-9),
                 duplicate_violations: violations,
@@ -919,6 +2042,8 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             let wall_start = Instant::now();
             let mut lat_ms = Vec::with_capacity(nq);
             let mut recall_sum = 0.0f64;
+            let mut filtered_sum = 0.0f64;
+            let mut filtered_count = 0usize;
             let mut violations = 0usize;
             for (qi, gt_row) in gt_topk.iter().enumerate() {
                 let t0 = Instant::now();
@@ -928,10 +2053,21 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let (r, v) = recall_and_check(&ids, gt_row, cli.k);
                 recall_sum += r;
                 violations += v;
+                if let Some(pg) = &parent_gt_filter
+                    && let Some(fr) = filtered_parent_recall(&ids, &pg.per_query[qi])
+                {
+                    filtered_sum += fr;
+                    filtered_count += 1;
+                }
             }
             let wall = wall_start.elapsed().as_secs_f64();
             reps.push(RepResult {
                 recall: recall_sum / nq as f64,
+                filtered_recall: if filtered_count > 0 {
+                    Some(filtered_sum / filtered_count as f64)
+                } else {
+                    None
+                },
                 lat_ms,
                 wall_qps: nq as f64 / wall.max(1e-9),
                 duplicate_violations: violations,
@@ -943,47 +2079,67 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             let col_ref = &col;
             let gt_ref = &gt_topk;
             let queries_ref = &queries;
-            let parts: Vec<(Vec<f64>, f64, usize)> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(cli.concurrency);
-                for _ in 0..cli.concurrency {
-                    let next = &next;
-                    handles.push(scope.spawn(move || {
-                        let mut lat_ms: Vec<f64> = Vec::new();
-                        let mut recall_sum = 0.0f64;
-                        let mut violations = 0usize;
-                        loop {
-                            let qi = next.fetch_add(1, Ordering::Relaxed);
-                            if qi >= nq {
-                                break;
+            let parent_ref = parent_gt_filter.as_ref();
+            let parts: Vec<(Vec<f64>, f64, usize, f64, usize)> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(cli.concurrency);
+                    for _ in 0..cli.concurrency {
+                        let next = &next;
+                        handles.push(scope.spawn(move || {
+                            let mut lat_ms: Vec<f64> = Vec::new();
+                            let mut recall_sum = 0.0f64;
+                            let mut filtered_sum = 0.0f64;
+                            let mut filtered_count = 0usize;
+                            let mut violations = 0usize;
+                            loop {
+                                let qi = next.fetch_add(1, Ordering::Relaxed);
+                                if qi >= nq {
+                                    break;
+                                }
+                                let t0 = Instant::now();
+                                let qslice = &queries_ref[qi * dim..(qi + 1) * dim];
+                                let hits = col_ref.search(qslice, opts, None).expect("bench search");
+                                lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                let ids: Vec<u64> = hits.iter().map(|h| h.id).collect();
+                                let (r, v) = recall_and_check(&ids, &gt_ref[qi], cli.k);
+                                recall_sum += r;
+                                violations += v;
+                                if let Some(pg) = parent_ref
+                                    && let Some(fr) =
+                                        filtered_parent_recall(&ids, &pg.per_query[qi])
+                                {
+                                    filtered_sum += fr;
+                                    filtered_count += 1;
+                                }
                             }
-                            let t0 = Instant::now();
-                            let qslice = &queries_ref[qi * dim..(qi + 1) * dim];
-                            let hits = col_ref.search(qslice, opts, None).expect("bench search");
-                            lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                            let ids: Vec<u64> = hits.iter().map(|h| h.id).collect();
-                            let (r, v) = recall_and_check(&ids, &gt_ref[qi], cli.k);
-                            recall_sum += r;
-                            violations += v;
-                        }
-                        (lat_ms, recall_sum, violations)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("bench worker panicked"))
-                    .collect()
-            });
+                            (lat_ms, recall_sum, violations, filtered_sum, filtered_count)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("bench worker panicked"))
+                        .collect()
+                });
             let wall = wall_start.elapsed().as_secs_f64();
             let mut lat_ms: Vec<f64> = Vec::with_capacity(nq);
             let mut recall_sum = 0.0f64;
+            let mut filtered_sum = 0.0f64;
+            let mut filtered_count = 0usize;
             let mut violations = 0usize;
-            for (mut l, r, v) in parts {
+            for (mut l, r, v, fs, fc) in parts {
                 lat_ms.append(&mut l);
                 recall_sum += r;
                 violations += v;
+                filtered_sum += fs;
+                filtered_count += fc;
             }
             reps.push(RepResult {
                 recall: recall_sum / nq as f64,
+                filtered_recall: if filtered_count > 0 {
+                    Some(filtered_sum / filtered_count as f64)
+                } else {
+                    None
+                },
                 lat_ms,
                 wall_qps: nq as f64 / wall.max(1e-9),
                 duplicate_violations: violations,
@@ -995,6 +2151,7 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     #[derive(Clone)]
     struct RepStats {
         recall: f64,
+        filtered_recall: Option<f64>,
         p50: f64,
         p90: f64,
         p95: f64,
@@ -1016,6 +2173,7 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         };
         stats.push(RepStats {
             recall: rep.recall,
+            filtered_recall: rep.filtered_recall,
             p50: percentile(&sorted, 50.0),
             p90: percentile(&sorted, 90.0),
             p95: percentile(&sorted, 95.0),
@@ -1028,6 +2186,16 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     let agg_recall = median_of(stats.iter().map(|s| s.recall).collect());
+    let agg_filtered_recall = if parent_gt_filter.is_some() {
+        let values: Vec<f64> = stats.iter().filter_map(|s| s.filtered_recall).collect();
+        if values.is_empty() {
+            None
+        } else {
+            Some(median_of(values))
+        }
+    } else {
+        None
+    };
     let agg_p50 = median_of(stats.iter().map(|s| s.p50).collect());
     let agg_p90 = median_of(stats.iter().map(|s| s.p90).collect());
     let agg_p95 = median_of(stats.iter().map(|s| s.p95).collect());
@@ -1109,9 +2277,10 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         .enumerate()
         .map(|(i, s)| {
             format!(
-                "{{\"rep\":{i},\"n\":{},\"recall_at_k\":{:.6},\"p50_ms\":{:.6},\"p90_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"mean_ms\":{:.6},\"min_ms\":{:.6},\"max_ms\":{:.6},\"qps\":{:.3},\"duplicate_violations\":{}}}",
+                "{{\"rep\":{i},\"n\":{},\"recall_at_k\":{:.6},\"filtered_parent_gt_recall\":{},\"p50_ms\":{:.6},\"p90_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"mean_ms\":{:.6},\"min_ms\":{:.6},\"max_ms\":{:.6},\"qps\":{:.3},\"duplicate_violations\":{}}}",
                 reps[i].lat_ms.len(),
                 s.recall,
+                opt_f64_json(s.filtered_recall),
                 s.p50,
                 s.p90,
                 s.p95,
@@ -1124,11 +2293,21 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             )
         })
         .collect();
+    let parent_gt_json = cli
+        .parent_gt
+        .as_ref()
+        .map(|p| format!("\"{}\"", json_escape(&p.display().to_string())))
+        .unwrap_or_else(|| "null".to_string());
+    let filtered_gt_queries_json =
+        opt_usize_json(parent_gt_filter.as_ref().map(|pg| pg.queries_with_docs));
     let json = format!(
-        "{{\"db\":\"{}\",\"queries\":\"{}\",\"gt\":\"{}\",\"k\":{},\"nprobe\":{},\"beam_width\":{},\"rerank\":{},\"routing_probe_expand\":{},\"centroid_beam_scale\":{},\"max_extra\":{},\"centroid_prune_eps\":{},\"adaptive_probing\":{},\"centroid_graph\":{},\"block_cache_mb\":{},\"warmup\":{},\"reps\":{},\"concurrency\":{},\"max_queries\":{},\"profile_stages\":{},\"nq\":{},\"dim\":{},\"gt_k\":{},\"recall_at_k\":{:.6},\"p50_ms\":{:.6},\"p90_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"mean_ms\":{:.6},\"p50_spread_pct\":{:.4},\"qps\":{:.3},\"duplicate_violations\":{},\"vmrss_mb\":{},\"vmhwm_mb\":{},\"percentile_method\":\"nearest-rank ceil(p/100*n)-1 on sorted per-query ms\",\"stages\":{},\"rep_stats\":[{}]}}\n",
+        "{{\"db\":\"{}\",\"queries\":\"{}\",\"gt\":\"{}\",\"parent_gt\":{},\"num_shards\":{},\"shard\":{},\"k\":{},\"nprobe\":{},\"beam_width\":{},\"rerank\":{},\"routing_probe_expand\":{},\"centroid_beam_scale\":{},\"max_extra\":{},\"centroid_prune_eps\":{},\"adaptive_probing\":{},\"centroid_graph\":{},\"block_cache_mb\":{},\"warmup\":{},\"reps\":{},\"concurrency\":{},\"max_queries\":{},\"profile_stages\":{},\"nq\":{},\"dim\":{},\"gt_k\":{},\"recall_at_k\":{:.6},\"filtered_parent_gt_recall\":{},\"filtered_parent_gt_queries\":{},\"p50_ms\":{:.6},\"p90_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"mean_ms\":{:.6},\"p50_spread_pct\":{:.4},\"qps\":{:.3},\"duplicate_violations\":{},\"vmrss_mb\":{},\"vmhwm_mb\":{},\"percentile_method\":\"nearest-rank ceil(p/100*n)-1 on sorted per-query ms\",\"stages\":{},\"rep_stats\":[{}]}}\n",
         json_escape(&cli.db.display().to_string()),
         json_escape(&queries_path.display().to_string()),
         json_escape(&gt_path.display().to_string()),
+        parent_gt_json,
+        opt_u64_json(cli.num_shards),
+        opt_u64_json(cli.shard),
         cli.k,
         opt_usize_json(cli.nprobe),
         beam_width,
@@ -1149,6 +2328,8 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         dim,
         gt_k,
         agg_recall,
+        opt_f64_json(agg_filtered_recall),
+        filtered_gt_queries_json,
         agg_p50,
         agg_p90,
         agg_p95,
@@ -1164,12 +2345,13 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     println!(
-        "bench nq={nq} k={} nprobe={} rerank={} recall@{:.4}={:.6} p50={:.4}ms p99={:.4}ms mean={:.4}ms qps={:.1} spread={:.2}% dup_violations={}",
+        "bench nq={nq} k={} nprobe={} rerank={} recall@{:.4}={:.6} filtered_parent_gt_recall={} p50={:.4}ms p99={:.4}ms mean={:.4}ms qps={:.1} spread={:.2}% dup_violations={}",
         cli.k,
         opt_usize_json(cli.nprobe),
         opt_usize_json(cli.rerank),
         cli.k,
         agg_recall,
+        opt_f64_json(agg_filtered_recall),
         agg_p50,
         agg_p99,
         agg_mean,
@@ -1203,6 +2385,8 @@ fn main() {
         "build" => cmd_build(&cli),
         "serve" => cmd_serve(&cli),
         "build-graph" => cmd_build_graph(&cli),
+        "shard-parquet" => cmd_shard_parquet(&cli),
+        "compute-gt" => cmd_compute_gt(&cli),
         "bench" => cmd_bench(&cli),
         _ => usage(),
     };

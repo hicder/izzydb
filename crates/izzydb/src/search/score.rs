@@ -369,12 +369,99 @@ pub(crate) struct LeafScoreContext<'a> {
     pub prune_threshold: Option<f32>,
 }
 
+/// Fill `rot_diff` with `rot_q - rot_c` from the leaf's pre-rotated centroid bytes.
+///
+/// Fastscan v4 scoring consumes the rotated query residual directly and does not build the v3
+/// bit-planes, so the residual must be materialized explicitly for every v4 leaf.
+#[inline]
+fn fill_rot_diff_from_centroid_bytes(rot_q: &[f32], rot_c_bytes: &[u8], rot_diff: &mut Vec<f32>) {
+    debug_assert_eq!(rot_q.len() * 4, rot_c_bytes.len());
+    rot_diff.resize(rot_q.len(), 0.0);
+    for ((d, &q), chunk) in rot_diff
+        .iter_mut()
+        .zip(rot_q.iter())
+        .zip(rot_c_bytes.as_chunks::<4>().0.iter())
+    {
+        *d = q - f32::from_le_bytes(*chunk);
+    }
+}
+
 pub(crate) fn score_leaf_view(
     view: &LeafNodeView<'_>,
     allowed_slots: Option<&[u64]>,
     ctx: &mut LeafScoreContext<'_>,
     candidates: &mut Vec<LeafCandidate>,
 ) {
+    // Fastscan v4 leaves: 32-wide transposed-nibble scoring with stored per-slot
+    // `f_error` lower-bound pruning inside the kernel (no post-pass sqrt per candidate).
+    if view.format_version == izzydb_storage::node::LEAF_FORMAT_VERSION {
+        let (q_res_norm_sq, zero_res_dist, rot_src) = match ctx.metric {
+            DistanceMetric::L2Squared => {
+                let d2 = simd::l2_squared_bytes(ctx.q, view.centroid_bytes);
+                fill_rot_diff_from_centroid_bytes(
+                    &ctx.scratch.rot_q,
+                    view.rotated_centroid_bytes,
+                    &mut ctx.scratch.rot_diff,
+                );
+                (d2, d2, &ctx.scratch.rot_diff)
+            }
+            DistanceMetric::Cosine => {
+                let d2 = simd::l2_squared_bytes(ctx.q, view.centroid_bytes);
+                let zero = (1.0 - simd::dot_product_bytes(ctx.q, view.centroid_bytes)).max(0.0);
+                fill_rot_diff_from_centroid_bytes(
+                    &ctx.scratch.rot_q,
+                    view.rotated_centroid_bytes,
+                    &mut ctx.scratch.rot_diff,
+                );
+                (d2, zero, &ctx.scratch.rot_diff)
+            }
+            DistanceMetric::DotProduct => {
+                let zero = -simd::dot_product_bytes(ctx.q, view.centroid_bytes);
+                (0.0, zero, &ctx.scratch.rot_q)
+            }
+        };
+
+        // RaBitQ query error factor for this leaf (see `izzydb_rabitq::query_error_factor`).
+        let g_error = match ctx.metric {
+            DistanceMetric::DotProduct => izzydb_rabitq::query_error_factor(
+                &ctx.scratch.rot_q,
+                dot_product(ctx.q, ctx.q),
+                ctx.padded_dim,
+            ),
+            _ => izzydb_rabitq::query_error_factor(
+                &ctx.scratch.rot_diff,
+                q_res_norm_sq,
+                ctx.padded_dim,
+            ),
+        };
+        let meta = pack_query_values(rot_src, &mut ctx.scratch.q_values);
+        let params = simd::FastscanLeafScoreParams {
+            slot_cap: view.slot_cap,
+            padded_dim: ctx.padded_dim,
+            doc_ids_bytes: view.row_ids_bytes,
+            codes_bytes: view.codes_bytes,
+            res_norm_sqs_bytes: view.res_norm_sqs_bytes,
+            scales_bytes: view.scales_bytes,
+            code_popcounts_bytes: view.code_popcounts_bytes,
+            popcount_u32: view.popcount_u32,
+            f_errors_bytes: view.f_errors_bytes,
+            q_values: &ctx.scratch.q_values,
+            vl: meta.vl,
+            delta: meta.delta,
+            sum_q: meta.sum_q,
+            inv_sqrt_padded_dim: ctx.inv_sqrt_padded_dim,
+            q_res_norm_sq,
+            zero_res_dist,
+            metric: ctx.metric,
+            g_error,
+            prune_threshold: ctx.prune_threshold,
+        };
+        simd::score_leaf_fastscan_masked(&params, allowed_slots, candidates);
+        return;
+    }
+
+    // Legacy v3 leaves: build 4 bit-planes from `rot_q - rot_c` and score with the
+    // popcount kernel, then apply per-slot `f_error` lower-bound pruning.
     let (q_res_norm_sq, zero_res_dist, q_meta) = match ctx.metric {
         DistanceMetric::L2Squared => {
             let d2 = simd::l2_squared_bytes(ctx.q, view.centroid_bytes);
@@ -403,16 +490,14 @@ pub(crate) fn score_leaf_view(
         }
     };
 
-    // The AVX-512 in-register diff-pack fast path (dim <= 128) leaves `rot_diff` empty;
-    // materialize it here so `g_error` and the Fastscan v4 query values below are real.
+    // The AVX-512 in-register diff-pack fast path (dim 65..=128) leaves `rot_diff` empty;
+    // materialize it here so `g_error` is computed from real values.
     if ctx.scratch.rot_diff.len() != ctx.padded_dim {
-        let bytes = view.rotated_centroid_bytes;
-        ctx.scratch.rot_diff.clear();
-        ctx.scratch.rot_diff.reserve(ctx.padded_dim);
-        for (i, &qv) in ctx.scratch.rot_q.iter().enumerate() {
-            let c = f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
-            ctx.scratch.rot_diff.push(qv - c);
-        }
+        fill_rot_diff_from_centroid_bytes(
+            &ctx.scratch.rot_q,
+            view.rotated_centroid_bytes,
+            &mut ctx.scratch.rot_diff,
+        );
     }
 
     // RaBitQ query error factor for this leaf (see `izzydb_rabitq::query_error_factor`).
@@ -432,40 +517,6 @@ pub(crate) fn score_leaf_view(
         DistanceMetric::L2Squared => 2.0,
         _ => 1.0,
     };
-
-    // Fastscan v4 leaves: 32-wide transposed-nibble scoring with stored per-slot
-    // `f_error` lower-bound pruning inside the kernel (no post-pass sqrt per candidate).
-    if view.format_version == izzydb_storage::node::LEAF_FORMAT_VERSION {
-        let rot_src: &[f32] = if ctx.metric == DistanceMetric::DotProduct {
-            &ctx.scratch.rot_q
-        } else {
-            &ctx.scratch.rot_diff
-        };
-        let meta = pack_query_values(rot_src, &mut ctx.scratch.q_values);
-        let params = simd::FastscanLeafScoreParams {
-            slot_cap: view.slot_cap,
-            padded_dim: ctx.padded_dim,
-            doc_ids_bytes: view.row_ids_bytes,
-            codes_bytes: view.codes_bytes,
-            res_norm_sqs_bytes: view.res_norm_sqs_bytes,
-            scales_bytes: view.scales_bytes,
-            code_popcounts_bytes: view.code_popcounts_bytes,
-            popcount_u32: view.popcount_u32,
-            f_errors_bytes: view.f_errors_bytes,
-            q_values: &ctx.scratch.q_values,
-            vl: meta.vl,
-            delta: meta.delta,
-            sum_q: meta.sum_q,
-            inv_sqrt_padded_dim: ctx.inv_sqrt_padded_dim,
-            q_res_norm_sq,
-            zero_res_dist,
-            metric: ctx.metric,
-            g_error,
-            prune_threshold: ctx.prune_threshold,
-        };
-        simd::score_leaf_fastscan_masked(&params, allowed_slots, candidates);
-        return;
-    }
 
     // Score into a scratch buffer so each candidate can be annotated with its RaBitQ lower
     // bound (from its slot's stored factors) and pruned before joining the candidate pool.
@@ -638,10 +689,12 @@ pub(crate) fn finalize_candidates(
         dim,
         metric,
         None,
+        false,
     )
 }
 
 /// [`finalize_candidates`] optionally counting exact vectors read during reranking.
+/// When `already_deduped` is true the caller has already run [`dedup_candidates`] on `candidates`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_candidates_counted(
     storage: &Storage,
@@ -652,8 +705,11 @@ pub(crate) fn finalize_candidates_counted(
     dim: usize,
     metric: DistanceMetric,
     mut exact_vectors_read: Option<&mut usize>,
+    already_deduped: bool,
 ) -> Result<Vec<(RowId, f32)>> {
-    dedup_candidates(&mut candidates);
+    if !already_deduped {
+        dedup_candidates(&mut candidates);
+    }
     let Some(rerank_k) = rerank_candidates else {
         select_top_k(&mut candidates, k, cmp_cand_dist_id);
         return Ok(candidates
