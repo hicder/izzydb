@@ -396,6 +396,8 @@ fn empty_built_tree(dim: usize, metric: izzydb::config::DistanceMetric, rabitq_s
             stale_rows: 0,
             vacuum_epoch: 0,
             vacuum_cursor: 0,
+            num_leaf_entries: 0,
+            max_replicas: 1,
         },
         routing_ref: None,
         internal_nodes: Vec::new(),
@@ -582,6 +584,118 @@ fn nearest_sibling(
         })
 }
 
+/// Lloyd refinement (2 iterations) over actual partition vectors: within each
+/// sibling group (same level-1 parent), reassign each entry to its nearest leaf
+/// centroid, bounded so no leaf drops below `min_leaf` or exceeds `max_leaf`,
+/// then recompute touched centroids. This tightens leaves whose initial routing
+/// came from thin skeleton-sample centroids to the true full-data clusters.
+fn lloyd_refine_partition(
+    leaves: &mut [WorkLeaf],
+    vectors: &[f32],
+    dim: usize,
+    metric: izzydb::config::DistanceMetric,
+    min_leaf: usize,
+    max_leaf: usize,
+    pool: &rayon::ThreadPool,
+) {
+    use std::collections::{HashMap, HashSet};
+    for _iter in 0..2 {
+        let mut by_parent: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+        for (i, leaf) in leaves.iter().enumerate() {
+            if leaf.alive && !leaf.entries.is_empty() {
+                by_parent.entry(leaf.parent).or_default().push(i);
+            }
+        }
+        let mut changed = false;
+        for (_parent, group) in by_parent {
+            if group.len() < 2 {
+                continue;
+            }
+            // Assignment phase (immutable): nearest sibling centroid per entry.
+            // Parallel over the group's entries on the caller's pool. The
+            // indexed collect preserves entry order, so the sequential bounded
+            // apply phase below sees moves in the same order as the former
+            // sequential loop and accepts the same subset.
+            let mut work: Vec<(usize, WorkEntry)> = Vec::new();
+            for &src in &group {
+                work.extend(leaves[src].entries.iter().map(|&e| (src, e)));
+            }
+            let bests: Vec<Option<usize>> = pool.install(|| {
+                work.par_iter()
+                    .map(|&(src, entry)| {
+                        let v = vec_ref(vectors, entry.rec_idx, dim);
+                        let mut best = src;
+                        let mut best_d = f32::INFINITY;
+                        for &cand in &group {
+                            let d = cluster_distance(metric, v, &leaves[cand].centroid);
+                            if d < best_d {
+                                best_d = d;
+                                best = cand;
+                            }
+                        }
+                        (best != src).then_some(best)
+                    })
+                    .collect()
+            });
+            let moves: Vec<(usize, WorkEntry, usize)> = work
+                .into_iter()
+                .zip(bests)
+                .filter_map(|((src, entry), best)| best.map(|b| (src, entry, b)))
+                .collect();
+            if moves.is_empty() {
+                continue;
+            }
+            // Bounded apply phase: simulated counts enforce [min_leaf, max_leaf].
+            let mut counts: HashMap<usize, usize> = group
+                .iter()
+                .map(|&lid| (lid, leaves[lid].entries.len()))
+                .collect();
+            let mut accepted: Vec<(usize, WorkEntry, usize)> = Vec::new();
+            for (src, entry, dst) in moves {
+                if counts[&src] <= min_leaf || counts[&dst] >= max_leaf {
+                    continue;
+                }
+                *counts.get_mut(&src).unwrap() -= 1;
+                *counts.get_mut(&dst).unwrap() += 1;
+                accepted.push((src, entry, dst));
+            }
+            if accepted.is_empty() {
+                continue;
+            }
+            let mut removals: HashMap<usize, HashSet<u32>> = HashMap::new();
+            let mut additions: HashMap<usize, Vec<WorkEntry>> = HashMap::new();
+            for (src, entry, dst) in &accepted {
+                removals.entry(*src).or_default().insert(entry.rec_idx);
+                additions.entry(*dst).or_default().push(*entry);
+            }
+            let mut touched: HashSet<usize> = HashSet::new();
+            for (&src, gone) in &removals {
+                leaves[src].entries.retain(|e| !gone.contains(&e.rec_idx));
+                touched.insert(src);
+            }
+            for (&dst, adds) in &additions {
+                leaves[dst].entries.extend(adds.iter().copied());
+                leaves[dst].entries.sort_unstable_by_key(|e| e.doc_order);
+                touched.insert(dst);
+            }
+            for &lid in &touched {
+                if leaves[lid].alive && !leaves[lid].entries.is_empty() {
+                    let refs: Vec<&[f32]> = leaves[lid]
+                        .entries
+                        .iter()
+                        .map(|e| vec_ref(vectors, e.rec_idx, dim))
+                        .collect();
+                    leaves[lid].centroid = compute_mean_centroid(&refs, dim, metric);
+                }
+            }
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn repair_partition_leaves(
     initial: Vec<(Option<usize>, Vec<WorkEntry>)>,
@@ -698,6 +812,8 @@ fn repair_partition_leaves(
             )));
         }
     }
+    // Tighten centroids/assignments against the actual partition vectors.
+    lloyd_refine_partition(&mut leaves, vectors, dim, metric, min_leaf, max_leaf, pool);
     Ok(leaves)
 }
 
@@ -758,6 +874,7 @@ pub(crate) fn build_tree_partitioned(
         / (dim * 4).max(4);
     let sample_cap = train_sample
         .max(config.max_leaf_size * 4)
+        .max(2_000_000usize.min(n))
         .min(max_sample_by_mem)
         .max(2);
     let sample_n = n.min(sample_cap);
@@ -806,6 +923,8 @@ pub(crate) fn build_tree_partitioned(
         stale_rows: 0,
         vacuum_epoch: 0,
         vacuum_cursor: 0,
+        num_leaf_entries: 0,
+        max_replicas: 1,
     };
     let route_cache = tree.build_routing_cache(dim, metric);
 

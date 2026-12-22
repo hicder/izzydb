@@ -12,11 +12,11 @@ use crate::codec::{
 use crate::node::{AnnMeta, PackedInternalNode, PackedLeafNode, encode_f32_slice};
 
 use super::{
-    ANN_META_KEY, CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_FTS_POSITIONS, CF_FTS_POSTINGS,
-    CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_LEAF_ENTRIES,
-    CF_NODE_SUMMARIES, CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS,
-    DROPPED_SEGMENTS_KEY, FTS_META_KEY, MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY, Storage,
-    doc_key, node_key, tagged_key,
+    ANN_META_KEY, CENTROID_GRAPH_KEY, CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_FTS_POSITIONS,
+    CF_FTS_POSTINGS, CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_LEAF_ENTRIES, CF_NODE_SUMMARIES,
+    CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS, DROPPED_SEGMENTS_KEY,
+    FTS_META_KEY, MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY, Storage, doc_key, node_key,
+    tagged_key,
 };
 
 /// Typed wrapper around `rocksdb::WriteBatch` for atomic v3 storage mutations.
@@ -55,6 +55,14 @@ impl<'a> StorageBatch<'a> {
 
     pub fn put_routing_ref(&mut self, ref_vec: &[f32]) {
         self.batch.put(ROUTING_REF_KEY, encode_f32_slice(ref_vec));
+    }
+
+    pub fn put_centroid_graph(&mut self, graph: &crate::node::CentroidGraph) {
+        self.batch.put(CENTROID_GRAPH_KEY, graph.encode());
+    }
+
+    pub fn delete_centroid_graph(&mut self) {
+        self.batch.delete(CENTROID_GRAPH_KEY);
     }
 
     pub fn put_schema(&mut self, schema: &CollectionSchema) {

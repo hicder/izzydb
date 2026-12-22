@@ -157,6 +157,12 @@ pub(super) fn rebalance_underflowing_leaf(
     }
     combined.sort_unstable_by_key(|&(rid, _)| rid);
     combined.dedup_by_key(|(rid, _)| *rid);
+    // Duplicate RowIds across the two leaves were replica copies: merging drops one slot each.
+    let dup_dropped = (total - combined.len()) as u64;
+    if dup_dropped > 0 {
+        let meta = tx.ann_meta_mut()?;
+        meta.num_leaf_entries = meta.num_leaf_entries.saturating_sub(dup_dropped);
+    }
     let total = combined.len();
 
     let mut scratch = EncodeScratch::default();

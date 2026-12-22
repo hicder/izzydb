@@ -69,7 +69,7 @@ pub use fts_index::{FtsIndex, LivenessMaskProvider};
 pub use config::{
     AttrId, DEFAULT_SEAL_ROWS, DistanceMetric, DocId, LocalId, MAX_SEGMENT_ROWS,
     NodeId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentConfig, SegmentId, SkipChunk, TermId,
-    TreeConfig,
+    TreeConfig, leaf_replica_cap, select_secondary_leaves,
 };
 pub use error::{Result, TreeError};
 pub use facet::{
@@ -92,7 +92,9 @@ pub use schema::{
     AttributeConfig, AttributeType, AttributeValue, Attributes, CollectionConfig, CollectionSchema,
     FullTextSearchConfig, Language, ScalarValue, Tokenizer,
 };
-pub use search::SearchOptions;
+pub use search::{
+    AnnSearchProfile, SearchOptions, auto_nprobe, internal_beam_for, routing_rerank_cap_for,
+};
 pub use tree::{
     AnnIndex, ClusteringTree, MaintenanceOptions, MaintenanceStats, VacuumBudget, VacuumStats,
 };

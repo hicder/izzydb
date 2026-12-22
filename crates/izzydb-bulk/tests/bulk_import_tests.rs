@@ -40,6 +40,10 @@ fn small_tree_cfg(dim: usize, metric: DistanceMetric) -> TreeConfig {
         lire_neighbor_count: 4,
         enable_lire: true,
         centroid_drift_eps: 1e-4,
+        max_replicas: 1,
+        boundary_epsilon: 0.0,
+        soar_lambda: 0.0,
+        enable_rng_pruning: false,
     }
 }
 
@@ -419,6 +423,10 @@ fn test_vectors_only_recall_parity_and_invariants() {
         lire_neighbor_count: 8,
         enable_lire: true,
         centroid_drift_eps: 1e-3,
+        max_replicas: 1,
+        boundary_epsilon: 0.0,
+        soar_lambda: 0.0,
+        enable_rng_pruning: false,
     });
 
     // Build oracle via upsert.
@@ -1837,4 +1845,94 @@ fn test_partitioned_import_with_attributes_small_budget() {
         oracle.resolve_filter_doc_ids(&filter).unwrap(),
         col.resolve_filter_doc_ids(&filter).unwrap()
     );
+}
+
+#[test]
+fn test_bulk_replicas_import_and_append_invariants() {
+    let dir = TempDir::new().unwrap();
+    let dim = 16;
+    let mut rng = SmallRng::seed_from_u64(777);
+    let centers: Vec<Vec<f32>> = (0..8)
+        .map(|_| (0..dim).map(|_| rng.random_range(-2.0f32..2.0f32)).collect())
+        .collect();
+    let mk_rows = |rng: &mut SmallRng, start: u64, n: usize| -> Vec<TestRow> {
+        (0..n)
+            .map(|i| {
+                let c = &centers[i % centers.len()];
+                TestRow {
+                    id: start + i as u64,
+                    vec: c.iter().map(|&x| x + rng.random_range(-0.15f32..0.15f32)).collect(),
+                    attrs: Attributes::new(),
+                }
+            })
+            .collect()
+    };
+    let rows_a = mk_rows(&mut rng, 0, 600);
+    let rows_b = mk_rows(&mut rng, 1000, 200);
+
+    let cfg = CollectionConfig::new(TreeConfig {
+        dim,
+        metric: DistanceMetric::L2Squared,
+        min_internal_fanout: 4,
+        max_internal_fanout: 16,
+        min_leaf_size: 8,
+        max_leaf_size: 32,
+        insert_beam_width: 4,
+        lire_neighbor_count: 8,
+        enable_lire: true,
+        centroid_drift_eps: 1e-3,
+        max_replicas: 2,
+        boundary_epsilon: 0.35,
+        soar_lambda: 1.0,
+        enable_rng_pruning: true,
+    });
+
+    let pq_a = dir.path().join("a.parquet");
+    let pq_b = dir.path().join("b.parquet");
+    write_full_parquet(&pq_a, &rows_a, dim, 100, false, None);
+    write_full_parquet(&pq_b, &rows_b, dim, 100, false, None);
+
+    let bulk_dir = dir.path().join("bulk");
+    let rep = bulk_import(
+        &bulk_dir,
+        &[pq_a],
+        BulkImportConfig::new(cfg.clone(), "id", "vector", dir.path().join("w_a"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep.docs_imported, 600);
+
+    let col = Collection::open(&bulk_dir, cfg.clone()).unwrap();
+    col.verify_invariants().unwrap();
+    let meta = col.ann_meta().unwrap();
+    assert_eq!(meta.max_replicas, 2);
+    assert!(
+        meta.num_leaf_entries > meta.num_vectors,
+        "bulk import should emit boundary replicas: entries={} vectors={}",
+        meta.num_leaf_entries,
+        meta.num_vectors
+    );
+    drop(col);
+
+    bulk_append(
+        &bulk_dir,
+        &[pq_b],
+        BulkImportConfig::new(cfg.clone(), "id", "vector", dir.path().join("w_b"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+
+    let col = Collection::open(&bulk_dir, cfg).unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(col.len(), 800);
+    let q = rows_b[0].vec.clone();
+    let hits = col
+        .search(&q, SearchOptions::new(10, 32).with_rerank(100), None)
+        .unwrap();
+    let ids: Vec<DocId> = hits.iter().map(|h| h.id).collect();
+    let uniq: HashSet<DocId> = ids.iter().copied().collect();
+    assert_eq!(uniq.len(), ids.len(), "duplicate hits after bulk append: {ids:?}");
+    assert!(ids.contains(&rows_b[0].id));
 }

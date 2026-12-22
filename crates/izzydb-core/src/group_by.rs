@@ -584,6 +584,10 @@ mod tests {
             lire_neighbor_count: 4,
             enable_lire: true,
             centroid_drift_eps: 1e-4,
+            max_replicas: 1,
+            boundary_epsilon: 0.0,
+            soar_lambda: 0.0,
+            enable_rng_pruning: false,
         })
         .with_attribute("doc", AttributeType::Uint, true)
         .with_attribute("price", AttributeType::Float, false)

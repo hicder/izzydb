@@ -355,12 +355,18 @@ fn apply_leaf_moves_in_tx(
     }
 
     let root_id = tx.ann_meta().map(|m| m.root_id).unwrap_or(0);
+    let old_total_slots: u64 = leaf_objs
+        .values()
+        .map(|l| l.entry_count() as u64)
+        .sum();
+    let mut new_total_slots: u64 = 0;
     let mut scratch = EncodeScratch::default();
     for leaf_id in touched_leaves {
         let mut leaf = leaf_objs.remove(&leaf_id).unwrap();
         let row_ids = leaf_row_ids.remove(&leaf_id).unwrap();
         let old_c = leaf.centroid.clone();
         let count = row_ids.len();
+        new_total_slots += count as u64;
 
         if count == 0 {
             leaf.centroid = vec![0.0; dim];
@@ -410,6 +416,18 @@ fn apply_leaf_moves_in_tx(
         if count > config.max_leaf_size || (leaf_id != root_id && count < config.min_leaf_size) {
             maintenance.push_back(leaf_id);
         }
+    }
+
+    // Moves normally preserve the total slot count; a move into a leaf that already holds a
+    // replica of the same RowId drops the source copy (see plan Component 4.4).
+    if new_total_slots != old_total_slots {
+        let meta = tx.ann_meta_mut()?;
+        meta.num_leaf_entries = if new_total_slots >= old_total_slots {
+            meta.num_leaf_entries + (new_total_slots - old_total_slots)
+        } else {
+            meta.num_leaf_entries
+                .saturating_sub(old_total_slots - new_total_slots)
+        };
     }
 
     Ok(())

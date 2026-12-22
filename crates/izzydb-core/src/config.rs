@@ -363,6 +363,14 @@ pub struct TreeConfig {
     pub enable_lire: bool,
     /// Skip propagating centroid updates upward when drift <= this threshold.
     pub centroid_drift_eps: f32,
+    /// Maximum leaf placements per vector (`1` disables multi-assignment replication).
+    pub max_replicas: u8,
+    /// SPANN-style relative distance threshold for boundary replication (`0.0` disables).
+    pub boundary_epsilon: f32,
+    /// SOAR orthogonality-amplification penalty weight (`0.0` disables).
+    pub soar_lambda: f32,
+    /// Apply RNG pruning when selecting a third or later replica.
+    pub enable_rng_pruning: bool,
 }
 
 impl TreeConfig {
@@ -379,7 +387,72 @@ impl TreeConfig {
             lire_neighbor_count: 8,
             enable_lire: true,
             centroid_drift_eps: 1e-3,
+            max_replicas: 1,
+            boundary_epsilon: 0.0,
+            soar_lambda: 0.0,
+            enable_rng_pruning: false,
         }
+    }
+
+    /// Large-scale preset for billion-scale collections: bigger posting-list leaves,
+    /// a shallower 3-level tree, and boundary/SOAR multi-assignment enabled.
+    ///
+    /// ```text
+    /// let cfg = TreeConfig::large_scale(96, DistanceMetric::L2Squared);
+    /// assert_eq!(cfg.max_leaf_size, 1024);
+    /// assert_eq!(cfg.max_replicas, 3);
+    /// ```
+    pub fn large_scale(dim: usize, metric: DistanceMetric) -> Self {
+        Self {
+            dim,
+            metric,
+            min_internal_fanout: 64,
+            max_internal_fanout: 256,
+            min_leaf_size: 256,
+            max_leaf_size: 1024,
+            insert_beam_width: 8,
+            lire_neighbor_count: 16,
+            enable_lire: true,
+            centroid_drift_eps: 1e-3,
+            max_replicas: 3,
+            boundary_epsilon: 0.35,
+            soar_lambda: 1.0,
+            enable_rng_pruning: true,
+        }
+    }
+
+    /// Override leaf size bounds.
+    pub fn with_leaf_bounds(mut self, min_leaf_size: usize, max_leaf_size: usize) -> Self {
+        self.min_leaf_size = min_leaf_size;
+        self.max_leaf_size = max_leaf_size;
+        self
+    }
+
+    /// Override internal-node fanout bounds.
+    pub fn with_internal_fanout(mut self, min_internal_fanout: usize, max_internal_fanout: usize) -> Self {
+        self.min_internal_fanout = min_internal_fanout;
+        self.max_internal_fanout = max_internal_fanout;
+        self
+    }
+
+    /// Configure boundary/SOAR multi-assignment replication.
+    pub fn with_replication(
+        mut self,
+        max_replicas: u8,
+        boundary_epsilon: f32,
+        soar_lambda: f32,
+        enable_rng_pruning: bool,
+    ) -> Self {
+        self.max_replicas = max_replicas;
+        self.boundary_epsilon = boundary_epsilon;
+        self.soar_lambda = soar_lambda;
+        self.enable_rng_pruning = enable_rng_pruning;
+        self
+    }
+
+    /// Hard per-leaf entry cap accounting for replicated entries: `ceil(max_leaf_size * 1.5)`.
+    pub fn leaf_replica_cap(&self) -> usize {
+        leaf_replica_cap(self.max_leaf_size)
     }
 
     /// Validate configuration invariants.
@@ -421,12 +494,184 @@ impl TreeConfig {
                 "centroid_drift_eps must be finite and >= 0.0".into(),
             ));
         }
+        if !(1..=8).contains(&self.max_replicas) {
+            return Err(TreeError::InvalidConfig(format!(
+                "max_replicas must be in 1..=8, got {}",
+                self.max_replicas
+            )));
+        }
+        if !self.boundary_epsilon.is_finite() || self.boundary_epsilon < 0.0 {
+            return Err(TreeError::InvalidConfig(
+                "boundary_epsilon must be finite and >= 0.0".into(),
+            ));
+        }
+        if !self.soar_lambda.is_finite() || self.soar_lambda < 0.0 {
+            return Err(TreeError::InvalidConfig(
+                "soar_lambda must be finite and >= 0.0".into(),
+            ));
+        }
         Ok(())
     }
+}
+
+/// Hard per-leaf entry cap accounting for replicated entries: `ceil(max_leaf_size * 1.5)`
+/// (never below `max_leaf_size`).
+pub fn leaf_replica_cap(max_leaf_size: usize) -> usize {
+    max_leaf_size.max(max_leaf_size.saturating_mul(3).div_ceil(2))
+}
+
+/// Select secondary replica leaves for `vec` from nearby candidate leaves.
+///
+/// `candidates` holds `(leaf_id, distance)` pairs (any order) and `centroids` is the flat
+/// row-major `[candidates.len() * dim]` centroid slice aligned with `candidates`.
+/// The nearest candidate is the primary and is never returned. Qualifying secondaries must
+/// satisfy the boundary rule `d_j <= d_0 + boundary_epsilon * max(|d_0|, 1e-12)`; they are
+/// then ranked by SOAR score `d_j + soar_lambda * (<r0_hat, x - c_j>)^2` (plain distance when
+/// `soar_lambda == 0`) and, when RNG pruning is enabled, additionally required to be closer
+/// to `x` than to every already-selected centroid (primary included).
+///
+/// ```text
+/// // x is equidistant from leaves 10 and 11, far from 12: only 11 qualifies.
+/// let secondaries = select_secondary_leaves(&x, &[(10, 1.0), (11, 1.1), (12, 5.0)],
+///     &centroids, dim, DistanceMetric::L2Squared, 2, 0.35, 1.0, true);
+/// assert_eq!(secondaries, vec![11]);
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn select_secondary_leaves(
+    vec: &[f32],
+    candidates: &[(NodeId, f32)],
+    centroids: &[f32],
+    dim: usize,
+    metric: DistanceMetric,
+    max_replicas: u8,
+    boundary_epsilon: f32,
+    soar_lambda: f32,
+    enable_rng_pruning: bool,
+) -> Vec<NodeId> {
+    if max_replicas <= 1 || boundary_epsilon <= 0.0 || candidates.len() < 2 || dim == 0 {
+        return Vec::new();
+    }
+    debug_assert_eq!(centroids.len(), candidates.len() * dim);
+    debug_assert_eq!(vec.len(), dim);
+    let primary_idx = candidates
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.1.total_cmp(&b.1.1).then_with(|| a.1.0.cmp(&b.1.0)))
+        .map(|(i, _)| i)
+        .expect("candidates non-empty");
+    let d0 = candidates[primary_idx].1;
+    let allowance = boundary_epsilon * d0.abs().max(1e-12);
+    let primary_centroid = &centroids[primary_idx * dim..(primary_idx + 1) * dim];
+
+    // Unit primary residual r0_hat = (x - c0) / ||x - c0|| for SOAR scoring.
+    let mut r0_hat: Vec<f32> = Vec::new();
+    if soar_lambda > 0.0 {
+        let norm_sq: f32 = vec
+            .iter()
+            .zip(primary_centroid.iter())
+            .map(|(&x, &c)| (x - c) * (x - c))
+            .sum();
+        if norm_sq > 0.0 {
+            let inv = 1.0 / norm_sq.sqrt();
+            r0_hat = vec
+                .iter()
+                .zip(primary_centroid.iter())
+                .map(|(&x, &c)| (x - c) * inv)
+                .collect();
+        }
+    }
+
+    let mut scored: Vec<(f32, f32, NodeId, usize)> = Vec::new(); // (score, dist, id, idx)
+    for (idx, &(id, d)) in candidates.iter().enumerate() {
+        if idx == primary_idx || d - d0 > allowance {
+            continue;
+        }
+        let score = if r0_hat.is_empty() {
+            d
+        } else {
+            let cj = &centroids[idx * dim..(idx + 1) * dim];
+            let proj: f32 = r0_hat
+                .iter()
+                .zip(vec.iter().zip(cj.iter()))
+                .map(|(&r, (&x, &c))| r * (x - c))
+                .sum();
+            d + soar_lambda * proj * proj
+        };
+        scored.push((score, d, id, idx));
+    }
+    scored.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let limit = (max_replicas - 1) as usize;
+    let mut selected: Vec<usize> = vec![primary_idx];
+    let mut out: Vec<NodeId> = Vec::new();
+    for (_, d, id, idx) in scored {
+        if out.len() >= limit {
+            break;
+        }
+        if enable_rng_pruning && max_replicas > 2 {
+            let cj = &centroids[idx * dim..(idx + 1) * dim];
+            let rng_ok = selected.iter().all(|&sel| {
+                let cs = &centroids[sel * dim..(sel + 1) * dim];
+                d < crate::metric::cluster_distance(metric, cj, cs)
+            });
+            if !rng_ok {
+                continue;
+            }
+        }
+        selected.push(idx);
+        out.push(id);
+    }
+    out
 }
 
 impl Default for TreeConfig {
     fn default() -> Self {
         Self::new(128, DistanceMetric::L2Squared)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_scale_preset_and_validation() {
+        let cfg = TreeConfig::large_scale(96, DistanceMetric::L2Squared);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.min_leaf_size, 256);
+        assert_eq!(cfg.max_leaf_size, 1024);
+        assert_eq!(cfg.min_internal_fanout, 64);
+        assert_eq!(cfg.max_internal_fanout, 256);
+        assert_eq!(cfg.max_replicas, 3);
+        assert_eq!(cfg.leaf_replica_cap(), 1536);
+        let bad = TreeConfig::new(8, DistanceMetric::L2Squared).with_replication(0, 0.35, 1.0, true);
+        assert!(bad.validate().is_err());
+        let bad2 = TreeConfig::new(8, DistanceMetric::L2Squared).with_replication(9, 0.35, 1.0, true);
+        assert!(bad2.validate().is_err());
+        let small = TreeConfig::new(8, DistanceMetric::Cosine);
+        assert_eq!(small.max_replicas, 1);
+        assert_eq!(small.leaf_replica_cap(), 240);
+    }
+
+    #[test]
+    fn secondary_selection_boundary_and_rng() {
+        // dim=2; primary at origin, secondary near the boundary, far leaf excluded.
+        let x = [0.1f32, 0.0];
+        let centroids = [0.0f32, 0.0, 0.2, 0.0, 5.0, 5.0];
+        let dist = |c: &[f32]| crate::metric::cluster_distance(DistanceMetric::L2Squared, &x, c);
+        let d0 = dist(&centroids[0..2]);
+        let d1 = dist(&centroids[2..4]);
+        let d2 = dist(&centroids[4..6]);
+        let cands = [(10u32, d0), (11u32, d1), (12u32, d2)];
+        let got = select_secondary_leaves(&x, &cands, &centroids, 2, DistanceMetric::L2Squared, 2, 0.35, 0.0, false);
+        assert!((d0 - 0.01).abs() < 1e-6);
+        assert_eq!(got, vec![11]);
+        // Disabled knobs select nothing.
+        assert!(select_secondary_leaves(&x, &cands, &centroids, 2, DistanceMetric::L2Squared, 1, 0.35, 1.0, true).is_empty());
+        assert!(select_secondary_leaves(&x, &cands, &centroids, 2, DistanceMetric::L2Squared, 3, 0.0, 1.0, true).is_empty());
     }
 }

@@ -27,6 +27,10 @@ fn build_model_config(with_vectors: bool, seal_rows: u32) -> CollectionConfig {
             lire_neighbor_count: 4,
             enable_lire: true,
             centroid_drift_eps: 1e-4,
+            max_replicas: 1,
+            boundary_epsilon: 0.0,
+            soar_lambda: 0.0,
+            enable_rng_pruning: false,
         })
     } else {
         CollectionConfig::without_vectors()
@@ -356,8 +360,11 @@ fn check_queries_parity(
 }
 
 fn run_model_fuzz(seed: u64, with_vectors: bool, seal_rows: u32, steps: usize) {
+    run_model_fuzz_with_config(seed, with_vectors, build_model_config(with_vectors, seal_rows), steps);
+}
+
+fn run_model_fuzz_with_config(seed: u64, with_vectors: bool, cfg: CollectionConfig, steps: usize) {
     let dir = TempDir::new().unwrap();
-    let cfg = build_model_config(with_vectors, seal_rows);
     let mut col = Collection::open(dir.path(), cfg.clone()).unwrap();
     let mut oracle: BTreeMap<DocId, Document> = BTreeMap::new();
     let mut rng = SmallRng::seed_from_u64(seed);
@@ -552,4 +559,17 @@ fn randomized_state_machine_model_with_vectors() {
 #[test]
 fn randomized_state_machine_model_vectorless() {
     run_model_fuzz(9988_7766, false, 5, 100);
+}
+
+#[test]
+fn randomized_state_machine_model_with_replicas() {
+    // Boundary/SOAR multi-assignment (max_replicas=2) + adaptive probing exercised through
+    // the same randomized mutation/query state machine; `verify_invariants` runs per step.
+    let mut cfg = build_model_config(true, 7);
+    let tree = cfg.vector.as_mut().expect("vector config");
+    tree.max_replicas = 2;
+    tree.boundary_epsilon = 0.35;
+    tree.soar_lambda = 1.0;
+    tree.enable_rng_pruning = true;
+    run_model_fuzz_with_config(20_261_124, true, cfg, 140);
 }

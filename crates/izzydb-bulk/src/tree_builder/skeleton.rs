@@ -28,6 +28,12 @@ pub(super) struct SkelInternal {
     pub(super) alive: bool,
 }
 
+/// Minimum training samples per skeleton leaf. The skeleton only builds coarse partitions
+/// at this granularity (two-stage build); fine-grained balanced splits down to
+/// `target_leaf_size` happen in partition Phase-2 repair / `SkelTree::repair` over the
+/// actual dataset vectors, avoiding sample starvation at billion scale.
+pub(super) const SKELETON_MIN_SAMPLES_PER_LEAF: usize = 16;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_skeleton_leaves(
     sample_refs: &[&[f32]],
@@ -57,6 +63,7 @@ pub(super) fn build_skeleton_leaves(
                         (indices.len() as f64) * (total_n as f64) / (sample_n as f64);
                     let force_split = force_root && indices.len() >= 2;
                     if (projected > target_leaf_size as f64 || force_split)
+                        && (force_split || indices.len() >= 2 * SKELETON_MIN_SAMPLES_PER_LEAF)
                         && indices.len() >= 2
                     {
                         let min_split =
@@ -480,8 +487,117 @@ impl SkelTree {
             self.leaves[lid].weight = self.leaves[lid].entries.len() as u64;
         }
 
+        // Lloyd refinement over the actual dataset vectors (see partition.rs):
+        // sibling-group reassignment bounded by [min_leaf, max_leaf].
+        self.lloyd_refine(vectors_bytes, config, pool);
+
         self.repair_internals(config)?;
         Ok(())
+    }
+
+    /// Two Lloyd iterations: within each sibling group (same parent internal),
+    /// reassign entries to the nearest leaf centroid over the actual vectors,
+    /// honouring leaf size bounds, then recompute touched centroids/weights.
+    fn lloyd_refine(
+        &mut self,
+        vectors_bytes: &[u8],
+        config: &TreeConfig,
+        pool: &rayon::ThreadPool,
+    ) {
+        use std::collections::{HashMap, HashSet};
+        let dim = config.dim;
+        let metric = config.metric;
+        let min_leaf = config.min_leaf_size;
+        let max_leaf = config.max_leaf_size;
+        for _iter in 0..2 {
+            let mut by_parent: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+            for (i, leaf) in self.leaves.iter().enumerate() {
+                if leaf.alive && !leaf.entries.is_empty() {
+                    by_parent.entry(leaf.parent).or_default().push(i);
+                }
+            }
+            let mut changed = false;
+            for (_parent, group) in by_parent {
+                if group.len() < 2 {
+                    continue;
+                }
+                // Assignment phase in parallel over the group's entries.
+                let flat: Vec<(usize, VecEntry)> = group
+                    .iter()
+                    .flat_map(|&src| self.leaves[src].entries.iter().map(move |e| (src, *e)))
+                    .collect();
+                let centroids: Vec<Vec<f32>> =
+                    group.iter().map(|&lid| self.leaves[lid].centroid.clone()).collect();
+                let moves: Vec<(usize, VecEntry, usize)> = pool.install(|| {
+                    flat
+                        .par_iter()
+                        .filter_map(|&(src, entry)| {
+                            let v = read_vector_at(vectors_bytes, entry.vec_idx, dim);
+                            let mut best_pos = group.iter().position(|&lid| lid == src).unwrap();
+                            let mut best_d = f32::INFINITY;
+                            for (pos, cent) in centroids.iter().enumerate() {
+                                let d = cluster_distance(metric, v, cent);
+                                if d < best_d {
+                                    best_d = d;
+                                    best_pos = pos;
+                                }
+                            }
+                            let dst = group[best_pos];
+                            (dst != src).then_some((src, entry, dst))
+                        })
+                        .collect()
+                });
+                if moves.is_empty() {
+                    continue;
+                }
+                let mut counts: HashMap<usize, usize> = group
+                    .iter()
+                    .map(|&lid| (lid, self.leaves[lid].entries.len()))
+                    .collect();
+                let mut accepted: Vec<(usize, VecEntry, usize)> = Vec::new();
+                for (src, entry, dst) in moves {
+                    if counts[&src] <= min_leaf || counts[&dst] >= max_leaf {
+                        continue;
+                    }
+                    *counts.get_mut(&src).unwrap() -= 1;
+                    *counts.get_mut(&dst).unwrap() += 1;
+                    accepted.push((src, entry, dst));
+                }
+                if accepted.is_empty() {
+                    continue;
+                }
+                let mut removals: HashMap<usize, HashSet<u32>> = HashMap::new();
+                let mut additions: HashMap<usize, Vec<VecEntry>> = HashMap::new();
+                for (src, entry, dst) in &accepted {
+                    removals.entry(*src).or_default().insert(entry.vec_idx);
+                    additions.entry(*dst).or_default().push(*entry);
+                }
+                let mut touched: HashSet<usize> = HashSet::new();
+                for (&src, gone) in &removals {
+                    self.leaves[src].entries.retain(|e| !gone.contains(&e.vec_idx));
+                    touched.insert(src);
+                }
+                for (&dst, adds) in &additions {
+                    self.leaves[dst].entries.extend(adds.iter().copied());
+                    touched.insert(dst);
+                }
+                for &lid in &touched {
+                    if self.leaves[lid].alive && !self.leaves[lid].entries.is_empty() {
+                        let refs: Vec<&[f32]> = self.leaves[lid]
+                            .entries
+                            .iter()
+                            .map(|e| read_vector_at(vectors_bytes, e.vec_idx, dim))
+                            .collect();
+                        self.leaves[lid].centroid = compute_mean_centroid(&refs, dim, metric);
+                        self.leaves[lid].weight = self.leaves[lid].entries.len() as u64;
+                    }
+                }
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     pub(super) fn detach_leaf(&mut self, lid: usize) {
@@ -898,6 +1014,8 @@ impl SkelTree {
             stale_rows: 0,
             vacuum_epoch: 0,
             vacuum_cursor: 0,
+            num_leaf_entries: 0,
+            max_replicas: 1,
         };
 
         let routing_ref = if metric != DistanceMetric::DotProduct && !packed_internals.is_empty() {

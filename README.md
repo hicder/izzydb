@@ -2,13 +2,13 @@
 
 An embedded, RocksDB-backed hybrid search engine in Rust. Keep vectors, full-text indexes, and typed attributes in one persistent library — no server required — and query them together.
 
-- **Vector search:** Approximate nearest-neighbor search with exact reranking, filtered vector search, and support for vectorless collections (`CollectionConfig::without_vectors()`).
+<- **Vector search:** Approximate nearest-neighbor search with exact reranking, filtered vector search, and support for vectorless collections (`CollectionConfig::without_vectors()`). Billion-scale deployments can use `TreeConfig::large_scale(dim, metric)` (posting-list leaves, shallower tree, boundary/SOAR multi-assignment) with decoupled `nprobe`/routing-beam search, centroid pruning, adaptive probing, error-bound reranking, and an optional in-memory centroid graph (`SearchOptions::auto(k)`, `Collection::build_centroid_graph()`).
 - **Full-text search:** BM25 relevance with Unicode word segmentation (plus optional CJK tokenizers via the `fts-cjk` feature), pre-tokenized arrays, stemming, stopword removal, ASCII folding, phrase matching, and prefix/autocomplete queries.
 - **Hybrid search:** Combine vector and BM25 results with Reciprocal Rank Fusion and tunable weights, optionally in a single request with facets.
 - **Structured filters:** Typed attributes (strings, integers, floats, booleans, arrays) with equality, range, set membership, null checks, token/phrase predicates, and arbitrary boolean combinations.
 - **Ranking & sorting:** Composable relevance expressions — multi-field weights, boosts, saturation, decay — and multi-key `ORDER BY` with early termination.
 - **Facets & analytics:** Exact terms, range, stats, and histogram facets (including disjunctive multi-select), grouped search, and standalone `GROUP BY` aggregations.
-- **Built for real workloads:** Crash-safe atomic RocksDB persistence, in-place attribute updates without rewriting vectors or text, background compaction and lazy vacuuming, optional dictionary/FSST string compression, and parallel offline Parquet bulk import/append with a CLI.
+- **Built for real workloads:** Crash-safe atomic RocksDB persistence in append-only segments, in-place attribute updates without rewriting vectors or text (copy-on-write for vector/FTS changes), background compaction and lazy vacuuming, optional dictionary/FSST string compression, and parallel offline Parquet bulk import/append with a CLI.
 - **Fast by default:** Runtime-dispatched SIMD (AVX2, AVX-512, NEON) for vector search and text scoring, tunable block cache, and optional `O_DIRECT` / `io-uring`.
 
 ## Workspace Crates
@@ -328,6 +328,7 @@ cargo run --release -p izzydb-bench --bin churn_bench
 cargo run --release -p izzydb-bench --bin column_ingest_bench
 cargo run --release -p izzydb-bench --bin column_dict_bench
 cargo run --release -p izzydb-bench --bin column_fsst_bench
+cargo run --release -p izzydb-bench --bin fastscan_leaf_bench -- --dim 96 --leaf-size 512
 ```
 
 `fts_ranked_bench` measures full-text matches on popular and rare terms, returning the top 250 by an integer attribute (`comment_count DESC`) over 10M vectorless documents. The first run generates `target/bench-data/fts_ranked_10000000.parquet`; later runs reuse it and load it with `bulk_import`. Each case is checked against a brute-force scan of the Parquet file. `--db-dir <path>` also keeps the imported collection between runs, `--rows <n>` changes the dataset size (one Parquet file per size), `--runs <n>` sets the number of timed queries per case, and `--case <label>` runs a single case (for example `--case popular`). To profile only the timed search loops, run it under `perf record -D -1 --control fifo:<ctl>,<ack>` with `PERF_CTL_FIFO=<ctl>` and `PERF_ACK_FIFO=<ack>` set, as with `fts_bench`.

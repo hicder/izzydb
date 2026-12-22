@@ -58,6 +58,31 @@ impl <'a> TxContext<'a> {
         self.dirty_internal.insert(node_id);
     }
 
+    /// Internal node ids whose overlay entry was put/deleted in this transaction
+    /// (read-only fetches via `get_internal_node` do not count). Callers capture this
+    /// before `commit` to incrementally refresh derived in-memory indexes (flat
+    /// centroid arena, centroid graph) instead of rebuilding them unconditionally.
+    pub fn dirty_internal_ids(&self) -> Vec<NodeId> {
+        self.dirty_internal.iter().copied().collect()
+    }
+
+    /// Leaf node ids whose overlay entry was put/deleted in this transaction.
+    pub fn dirty_leaf_ids(&self) -> Vec<NodeId> {
+        self.dirty_leaf.iter().copied().collect()
+    }
+
+    /// Whether this transaction structurally changed the ANN tree (any internal-node
+    /// mutation, or a leaf deletion): derived routing structures built over the tree
+    /// (persisted centroid graph) must be invalidated in the same commit.
+    pub fn tree_structure_changed(&self) -> bool {
+        if !self.dirty_internal.is_empty() {
+            return true;
+        }
+        self.dirty_leaf
+            .iter()
+            .any(|id| matches!(self.leaf_nodes.get(id), Some(None)))
+    }
+
     /// Return the active global routing reference centroid (`dirty_routing_ref` or cached on `Storage`).
     pub fn routing_ref(&self) -> Option<Vec<f32>> {
         if let Some(ref v) = self.dirty_routing_ref {

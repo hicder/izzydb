@@ -18,8 +18,9 @@ pub use leaf_attrs::{
     LeafAttrView, NodeSummary,
 };
 pub use node::{
-    AnnMeta, LeafNodeView, PackedInternalNode, PackedLeafNode, TreeMeta, borrow_f32_slice,
-    decode_f32_into, decode_f32_slice, encode_f32_slice,
+    AnnMeta, CentroidGraph, FlatCentroidTree, FlatInternalSlice, FlatNodeView, LeafNodeView,
+    PackedInternalNode, PackedLeafNode, TreeMeta, borrow_f32_slice, decode_f32_into,
+    decode_f32_slice, encode_f32_slice,
 };
 pub use rabitq_chunks::{
     RABITQ_MASK_BYTES, RabitqChunkBuilder, RabitqChunkView, rabitq_slot_stride,

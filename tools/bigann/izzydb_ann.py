@@ -143,6 +143,28 @@ class IzzydbANN(BaseANN):
                 "--enable-lire",
                 str(bool(self._index_params["enable_lire"])).lower(),
             ]
+        if "large_scale" in self._index_params:
+            cmd += [
+                "--large-scale",
+                str(bool(self._index_params["large_scale"])).lower(),
+            ]
+        for flag, key in [
+            ("--max-replicas", "max_replicas"),
+            ("--boundary-epsilon", "boundary_epsilon"),
+            ("--soar-lambda", "soar_lambda"),
+        ]:
+            if key in self._index_params:
+                cmd += [flag, str(self._index_params[key])]
+        if "enable_rng_pruning" in self._index_params:
+            cmd += [
+                "--enable-rng-pruning",
+                str(bool(self._index_params["enable_rng_pruning"])).lower(),
+            ]
+        if "centroid_graph" in self._index_params:
+            cmd += [
+                "--centroid-graph",
+                str(bool(self._index_params["centroid_graph"])).lower(),
+            ]
         print("Starting IzzyDB query server:", " ".join(cmd))
         self._proc = subprocess.Popen(
             cmd,
@@ -152,7 +174,9 @@ class IzzydbANN(BaseANN):
         self._dataset = dataset
         # Ping with an empty request so startup/index load finishes before the
         # benchmark starts timing queries.
-        self._proc.stdin.write(struct.pack("<IIIif", 0, 0, 1, 0, 12.0))
+        self._proc.stdin.write(
+            struct.pack("<IIIififIffi", 0, 0, 1, 0, 2.0, -1, 0.5, 256, float("nan"), 0, 0)
+        )
         self._proc.stdin.flush()
         hdr = self._read_exact(8)
         nq, k = struct.unpack("<II", hdr)
@@ -218,6 +242,28 @@ class IzzydbANN(BaseANN):
                 "--enable-lire",
                 str(bool(self._index_params["enable_lire"])).lower(),
             ]
+        if "large_scale" in self._index_params:
+            cmd += [
+                "--large-scale",
+                str(bool(self._index_params["large_scale"])).lower(),
+            ]
+        for flag, key in [
+            ("--max-replicas", "max_replicas"),
+            ("--boundary-epsilon", "boundary_epsilon"),
+            ("--soar-lambda", "soar_lambda"),
+        ]:
+            if key in self._index_params:
+                cmd += [flag, str(self._index_params[key])]
+        if "enable_rng_pruning" in self._index_params:
+            cmd += [
+                "--enable-rng-pruning",
+                str(bool(self._index_params["enable_rng_pruning"])).lower(),
+            ]
+        if "centroid_graph" in self._index_params:
+            cmd += [
+                "--centroid-graph",
+                str(bool(self._index_params["centroid_graph"])).lower(),
+            ]
         print("Building IzzyDB index:", " ".join(cmd))
         subprocess.run(cmd, check=True)
         self._start_server(dataset)
@@ -259,11 +305,33 @@ class IzzydbANN(BaseANN):
             )
         )
         routing_probe_expand = float(
-            self._query_params.get("routing_probe_expand", 12.0)
+            self._query_params.get("routing_probe_expand", 2.0)
         )
+        nprobe = int(self._query_params.get("nprobe", -1))
+        centroid_beam_scale = float(
+            self._query_params.get("centroid_beam_scale", 0.5)
+        )
+        max_extra = int(
+            self._query_params.get("routing_probe_expand_max_extra", 256)
+        )
+        prune_eps_raw = self._query_params.get("centroid_prune_eps", None)
+        prune_eps = float("nan") if prune_eps_raw is None else float(prune_eps_raw)
+        adaptive = 1 if self._query_params.get("adaptive_probing", False) else 0
+        use_graph = 1 if self._query_params.get("centroid_graph", False) else 0
 
         header = struct.pack(
-            "<IIIif", nq, k, beam_width, rerank, routing_probe_expand
+            "<IIIififIffi",
+            nq,
+            k,
+            beam_width,
+            rerank,
+            routing_probe_expand,
+            nprobe,
+            centroid_beam_scale,
+            max_extra,
+            prune_eps,
+            adaptive,
+            use_graph,
         )
         proc = self._proc
         proc.stdin.write(header)

@@ -6,7 +6,7 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_core::metric::{dot_product, l2_squared, search_distance_bytes};
 use izzydb_rabitq::{
     Quantized4BitQuery, QuantizedQueryMeta, QueryScratch, RabitqQuantizer, pack_4bit_query,
-    pack_query_bits_from_diff_bytes_into, pack_query_bits_into,
+    pack_query_bits_from_diff_bytes_into, pack_query_bits_into, pack_query_values,
 };
 use izzydb_storage::node::{LeafNodeView, PackedInternalNode};
 use izzydb_storage::{DBPinnableSlice, Storage};
@@ -139,6 +139,54 @@ impl RoutingQuery {
         out: &mut Vec<LeafCandidate>,
     ) -> bool {
         let n = node.child_ids.len();
+        if !node.has_rabitq_codes() || n == 0 {
+            return false;
+        }
+        let padded_n = n.next_multiple_of(8);
+        if padded_n > ROUTING_SLOT_CAP {
+            return false;
+        }
+        let slot_bytes = routing_slot_id_bytes(padded_n);
+        let codes_bytes = node.child_codes_bytes();
+        let pop_bytes = node.child_code_popcounts_bytes();
+        let res_bytes = node.child_res_norm_sqs_bytes();
+        let scales_bytes = node.child_scales_bytes();
+        out.clear();
+        simd::score_leaf_rabitq(
+            &simd::RabitqLeafScoreParams {
+                slot_cap: n,
+                rabitq_words: self.rabitq_words,
+                popcount_u32: true,
+                doc_ids_bytes: slot_bytes,
+                codes_bytes: &codes_bytes,
+                code_popcounts_bytes: &pop_bytes,
+                res_norm_sqs_bytes: &res_bytes,
+                scales_bytes: &scales_bytes,
+                q0: &self.planes[0],
+                q1: &self.planes[1],
+                q2: &self.planes[2],
+                q3: &self.planes[3],
+                vl: self.q_meta.vl,
+                delta: self.q_meta.delta,
+                sum_q: self.q_meta.sum_q,
+                inv_sqrt_padded_dim: self.inv_sqrt_padded_dim,
+                q_res_norm_sq: self.q_res_norm_sq,
+                zero_res_dist: self.zero_res_dist,
+                metric: self.metric,
+            },
+            out,
+        );
+        true
+    }
+
+    /// Flat-arena counterpart of [`RoutingQuery::score_node`] with identical semantics.
+    #[inline]
+    pub(crate) fn score_node_flat(
+        &self,
+        node: izzydb_storage::node::FlatNodeView<'_>,
+        out: &mut Vec<LeafCandidate>,
+    ) -> bool {
+        let n = node.child_count();
         if !node.has_rabitq_codes() || n == 0 {
             return false;
         }
@@ -313,8 +361,12 @@ pub(crate) struct LeafScoreContext<'a> {
     pub scratch: &'a mut QueryScratch,
     pub dot_q_meta: Option<QuantizedQueryMeta>,
     pub inv_sqrt_padded_dim: f32,
+    pub padded_dim: usize,
     pub rabitq_words: usize,
     pub metric: DistanceMetric,
+    /// When set, candidates whose RaBitQ lower bound (`est - f_error * g_error`) exceeds this
+    /// threshold are pruned at leaf-scan time instead of materializing into the candidate pool.
+    pub prune_threshold: Option<f32>,
 }
 
 pub(crate) fn score_leaf_view(
@@ -351,6 +403,74 @@ pub(crate) fn score_leaf_view(
         }
     };
 
+    // The AVX-512 in-register diff-pack fast path (dim <= 128) leaves `rot_diff` empty;
+    // materialize it here so `g_error` and the Fastscan v4 query values below are real.
+    if ctx.scratch.rot_diff.len() != ctx.padded_dim {
+        let bytes = view.rotated_centroid_bytes;
+        ctx.scratch.rot_diff.clear();
+        ctx.scratch.rot_diff.reserve(ctx.padded_dim);
+        for (i, &qv) in ctx.scratch.rot_q.iter().enumerate() {
+            let c = f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            ctx.scratch.rot_diff.push(qv - c);
+        }
+    }
+
+    // RaBitQ query error factor for this leaf (see `izzydb_rabitq::query_error_factor`).
+    let g_error = match ctx.metric {
+        DistanceMetric::DotProduct => izzydb_rabitq::query_error_factor(
+            &ctx.scratch.rot_q,
+            dot_product(ctx.q, ctx.q),
+            ctx.padded_dim,
+        ),
+        _ => izzydb_rabitq::query_error_factor(
+            &ctx.scratch.rot_diff,
+            q_res_norm_sq,
+            ctx.padded_dim,
+        ),
+    };
+    let dist_err_scale = match ctx.metric {
+        DistanceMetric::L2Squared => 2.0,
+        _ => 1.0,
+    };
+
+    // Fastscan v4 leaves: 32-wide transposed-nibble scoring with stored per-slot
+    // `f_error` lower-bound pruning inside the kernel (no post-pass sqrt per candidate).
+    if view.format_version == izzydb_storage::node::LEAF_FORMAT_VERSION {
+        let rot_src: &[f32] = if ctx.metric == DistanceMetric::DotProduct {
+            &ctx.scratch.rot_q
+        } else {
+            &ctx.scratch.rot_diff
+        };
+        let meta = pack_query_values(rot_src, &mut ctx.scratch.q_values);
+        let params = simd::FastscanLeafScoreParams {
+            slot_cap: view.slot_cap,
+            padded_dim: ctx.padded_dim,
+            doc_ids_bytes: view.row_ids_bytes,
+            codes_bytes: view.codes_bytes,
+            res_norm_sqs_bytes: view.res_norm_sqs_bytes,
+            scales_bytes: view.scales_bytes,
+            code_popcounts_bytes: view.code_popcounts_bytes,
+            popcount_u32: view.popcount_u32,
+            f_errors_bytes: view.f_errors_bytes,
+            q_values: &ctx.scratch.q_values,
+            vl: meta.vl,
+            delta: meta.delta,
+            sum_q: meta.sum_q,
+            inv_sqrt_padded_dim: ctx.inv_sqrt_padded_dim,
+            q_res_norm_sq,
+            zero_res_dist,
+            metric: ctx.metric,
+            g_error,
+            prune_threshold: ctx.prune_threshold,
+        };
+        simd::score_leaf_fastscan_masked(&params, allowed_slots, candidates);
+        return;
+    }
+
+    // Score into a scratch buffer so each candidate can be annotated with its RaBitQ lower
+    // bound (from its slot's stored factors) and pruned before joining the candidate pool.
+    // All scoring kernels push candidates in ascending slot order, masked or not.
+    let mut tmp: Vec<LeafCandidate> = Vec::new();
     simd::score_leaf_rabitq_masked(
         &simd::RabitqLeafScoreParams {
             slot_cap: view.slot_cap,
@@ -374,8 +494,47 @@ pub(crate) fn score_leaf_view(
             metric: ctx.metric,
         },
         allowed_slots,
-        candidates,
+        &mut tmp,
     );
+    if tmp.is_empty() {
+        return;
+    }
+    if g_error <= 0.0 {
+        candidates.append(&mut tmp);
+        return;
+    }
+    let read_f32 = |bytes: &[u8], slot: usize| -> f32 {
+        f32::from_le_bytes(bytes[slot * 4..slot * 4 + 4].try_into().unwrap())
+    };
+    let mut slot_iter: Box<dyn Iterator<Item = usize>> = match allowed_slots {
+        Some(mask) => Box::new(
+            (0..view.slot_cap).filter(move |&s| (mask[s >> 6] >> (s & 63)) & 1 != 0),
+        ),
+        None => Box::new(0..view.slot_cap),
+    };
+    for mut cand in tmp {
+        let Some(slot) = slot_iter.next() else {
+            candidates.push(cand);
+            continue;
+        };
+        debug_assert_eq!(cand.doc_id, view.row_id(slot).raw());
+        let f_error = izzydb_rabitq::error_factor_from_factors(
+            read_f32(view.res_norm_sqs_bytes, slot),
+            read_f32(view.scales_bytes, slot),
+            ctx.padded_dim,
+        );
+        let mut lb = cand.dist - dist_err_scale * f_error * g_error;
+        if ctx.metric != DistanceMetric::DotProduct {
+            lb = lb.max(0.0);
+        }
+        cand.lower_bound = lb;
+        if let Some(t) = ctx.prune_threshold
+            && lb > t
+        {
+            continue;
+        }
+        candidates.push(cand);
+    }
 }
 
 pub(crate) fn score_exact_vectors(
@@ -439,7 +598,52 @@ fn score_exact_chunk(
     Ok(exact)
 }
 
+/// Deduplicate candidates by `RowId`, keeping the minimum estimated distance (and its lower
+/// bound) per row. Replicated boundary vectors and forwarded rows can otherwise crowd the
+/// top-`k`/shortlist with duplicate `RowId`s.
+pub(crate) fn dedup_candidates(candidates: &mut Vec<LeafCandidate>) {
+    if candidates.len() < 2 {
+        return;
+    }
+    candidates.sort_unstable_by(|a, b| {
+        a.doc_id
+            .cmp(&b.doc_id)
+            .then_with(|| a.dist.total_cmp(&b.dist))
+    });
+    let mut write = 0usize;
+    for read in 0..candidates.len() {
+        if write == 0 || candidates[read].doc_id != candidates[write - 1].doc_id {
+            candidates[write] = candidates[read];
+            write += 1;
+        }
+    }
+    candidates.truncate(write);
+}
+
 pub(crate) fn finalize_candidates(
+    storage: &Storage,
+    q: &[f32],
+    candidates: Vec<LeafCandidate>,
+    k: usize,
+    rerank_candidates: Option<usize>,
+    dim: usize,
+    metric: DistanceMetric,
+) -> Result<Vec<(RowId, f32)>> {
+    finalize_candidates_counted(
+        storage,
+        q,
+        candidates,
+        k,
+        rerank_candidates,
+        dim,
+        metric,
+        None,
+    )
+}
+
+/// [`finalize_candidates`] optionally counting exact vectors read during reranking.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_candidates_counted(
     storage: &Storage,
     q: &[f32],
     mut candidates: Vec<LeafCandidate>,
@@ -447,7 +651,9 @@ pub(crate) fn finalize_candidates(
     rerank_candidates: Option<usize>,
     dim: usize,
     metric: DistanceMetric,
+    mut exact_vectors_read: Option<&mut usize>,
 ) -> Result<Vec<(RowId, f32)>> {
+    dedup_candidates(&mut candidates);
     let Some(rerank_k) = rerank_candidates else {
         select_top_k(&mut candidates, k, cmp_cand_dist_id);
         return Ok(candidates
@@ -462,9 +668,38 @@ pub(crate) fn finalize_candidates(
         return Ok(Vec::new());
     }
 
-    candidates.sort_unstable_by_key(|c| c.doc_id);
-    let sorted_rows: Vec<RowId> = candidates.iter().map(|c| RowId(c.doc_id)).collect();
-    score_exact_vectors(storage, q, &sorted_rows, k, dim, metric)
+    // Error-bound-driven reranking: candidates are ordered by estimated distance; fetch exact
+    // vectors in small row-sorted batches and stop once every remaining candidate's lower
+    // bound exceeds the current exact k-th distance `tau_k` (no remaining candidate can enter
+    // the top-k). Typically only a fraction of the shortlist needs exact reads.
+    let n = candidates.len();
+    let mut suffix_min_lb = vec![f32::INFINITY; n + 1];
+    for i in (0..n).rev() {
+        suffix_min_lb[i] = suffix_min_lb[i + 1].min(candidates[i].lower_bound);
+    }
+    const BATCH: usize = 64;
+    let mut results: Vec<(RowId, f32)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < n {
+        if results.len() >= k && k > 0 {
+            let mut dists: Vec<f32> = results.iter().map(|&(_, d)| d).collect();
+            dists.select_nth_unstable_by(k - 1, |a, b| a.total_cmp(b));
+            let tau_k = dists[k - 1];
+            if suffix_min_lb[idx] > tau_k {
+                break;
+            }
+        }
+        let end = (idx + BATCH).min(n);
+        let mut rows: Vec<RowId> = candidates[idx..end].iter().map(|c| RowId(c.doc_id)).collect();
+        rows.sort_unstable();
+        if let Some(count) = exact_vectors_read.as_deref_mut() {
+            *count += rows.len();
+        }
+        results.extend(score_exact_chunk(storage, q, &rows, dim, metric)?);
+        idx = end;
+    }
+    select_top_k(&mut results, k, cmp_dist_row);
+    Ok(results)
 }
 
 #[allow(dead_code)]

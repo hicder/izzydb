@@ -15,3 +15,9 @@ any:
            {"beam_width": 32, "rerank": 200},
            {"beam_width": 8, "rerank": 10},
            {"beam_width": 16, "rerank": 400}]
+      high-recall:
+        args: |
+          [{"max_leaf_size": 1024, "min_leaf_size": 256, "max_replicas": 3, "boundary_epsilon": 0.35, "soar_lambda": 1.0, "enable_rng_pruning": true, "centroid_graph": true}]
+        query-args: |
+          [{"nprobe": 128, "rerank": 200, "adaptive_probing": true, "centroid_prune_eps": 0.6},
+           {"nprobe": 256, "rerank": 200, "routing_probe_expand": 2.0, "centroid_graph": true}]

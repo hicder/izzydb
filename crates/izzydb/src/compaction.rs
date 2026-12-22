@@ -226,7 +226,7 @@ where
     if stats.segments_forwarded > 0
         && let Some(ref ann) = coll.ann
     {
-        let vac = vacuum_ann_storage(
+        let (vac, _, _) = vacuum_ann_storage(
             &coll.storage,
             ann,
             &mut coll.manifest,

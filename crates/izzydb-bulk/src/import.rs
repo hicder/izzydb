@@ -201,7 +201,7 @@ pub(super) fn build_ssts_timed(
         &bundle_dir,
         &stage_dir,
         &staged,
-        built_tree.as_ref(),
+        built_tree.as_mut(),
         config.collection.vector.as_ref(),
         quantizer.as_ref(),
         &schema,
