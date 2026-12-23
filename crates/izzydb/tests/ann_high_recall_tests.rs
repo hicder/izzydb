@@ -363,7 +363,7 @@ fn v4_fastscan_dim96_l2_and_cosine_recall() {
         let avg = total / nq as f32;
         assert!(
             avg >= 0.95,
-            "{metric:?} dim=96 v4 Fastscan avg recall@10 {avg:.3} below 0.95"
+            "{metric:?} dim=96 v5 Fastscan avg recall@10 {avg:.3} below 0.95"
         );
     }
 }

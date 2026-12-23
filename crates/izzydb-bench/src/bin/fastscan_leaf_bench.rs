@@ -1,20 +1,20 @@
-//! Leaf-scan microbenchmark: v3 popcount scoring vs. v4 32-wide Fastscan scoring.
+//! Leaf-scan microbenchmark: 8-wide popcount scoring vs. compact v5 32-wide Fastscan scoring.
 //!
 //! ```bash
 //! cargo run --release -p izzydb-bench --bin fastscan_leaf_bench -- --dim 96 --leaf-size 512 --iters 2000
 //! ```
 //!
 //! Builds one packed leaf per (dim, leaf_size) cell, then times:
-//! 1. v3 baseline: 8-wide SIMD popcount scan over the in-memory tiled codes,
+//! 1. 8-wide popcount baseline: SIMD popcount scan over the in-memory tiled codes,
 //!    materializing every slot (`score_leaf_rabitq_masked`);
-//! 2. v4 Fastscan: 32-wide transposed-nibble LUT scan over the encoded v4 leaf
+//! 2. v5 Fastscan: 32-wide transposed-nibble LUT scan over the encoded compact leaf
 //!    view (`score_leaf_fastscan_masked`), also materializing every slot;
-//! 3. v4 Fastscan with register lower-bound pruning to a top-100 threshold
+//! 3. v5 Fastscan with register lower-bound pruning to a top-100 threshold
 //!    (only surviving lanes are materialized);
-//! 4. legacy v3 pruning: full popcount scan + scalar `f_error` sqrt post-pass.
+//! 4. popcount pruning: full popcount scan + scalar `f_error` sqrt post-pass.
 //!
-//! Reports mean µs per leaf scan, speedups vs the v3 full scan and vs the legacy
-//! pruned path, and surviving counts.
+//! Reports mean µs per leaf scan, speedups vs the 8-wide full scan and vs the
+//! popcount pruned path, and surviving counts.
 
 use std::time::Instant;
 
@@ -71,7 +71,7 @@ fn main() {
         &mut scratch,
         1,
     );
-    // Encoded leaf is v4; the view exposes transposed codes + stored f_errors.
+    // Encoded leaf is v5; the view exposes transposed codes + f16/f32 factors.
     let bytes = leaf.encode(dim, padded_dim, words);
     let view = LeafNodeView::parse(&bytes, dim, padded_dim, words).unwrap();
     assert_eq!(view.format_version, izzydb::node::LEAF_FORMAT_VERSION);
@@ -190,18 +190,18 @@ fn main() {
         }
         let v4_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
         assert_eq!(fast_out.len(), leaf_size);
-        // Parity: v4 estimates match v3 popcount estimates slot-for-slot.
+        // Parity: v5 Fastscan estimates match popcount estimates slot-for-slot.
         for (a, b) in v3_out.iter().zip(fast_out.iter()) {
             assert_eq!(a.doc_id, b.doc_id);
             assert!(
                 (a.dist - b.dist).abs() < 1e-3,
-                "v3={} v4={}",
+                "popcnt={} v5={}",
                 a.dist,
                 b.dist
             );
         }
 
-        // Pruned v4: threshold = 100th smallest estimated distance.
+        // Pruned v5 Fastscan: threshold = 100th smallest estimated distance.
         let target = 100usize.min(leaf_size);
         let mut dists: Vec<f32> = fast_out.iter().map(|c| c.dist).collect();
         dists.select_nth_unstable_by(target - 1, |a, b| a.total_cmp(b));
@@ -219,7 +219,7 @@ fn main() {
         }
         let pruned_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
-        // Legacy v3 pruning path: full popcount scan + scalar sqrt post-pass per
+        // Popcount pruning path: full popcount scan + scalar sqrt post-pass per
         // candidate (the round-1 approach the review measured at 3-4x slower).
         let read_f32 = |b: &[u8], slot: usize| {
             f32::from_le_bytes(b[slot * 4..slot * 4 + 4].try_into().unwrap())
@@ -240,7 +240,7 @@ fn main() {
         let legacy_pruned_us = t3.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
         println!(
-            "dim={dim} leaf_size={leaf_size} iters={iters} v3={v3_us:.1}us/leaf v4={v4_us:.1}us/leaf ({:.2}x) v4_pruned={pruned_us:.1}us/leaf v3+postpass_prune={legacy_pruned_us:.1}us/leaf ({:.2}x vs v4_pruned) kept={kept}/{leaf_size} ({:.1}%)",
+            "dim={dim} leaf_size={leaf_size} iters={iters} popcnt={v3_us:.1}us/leaf v5={v4_us:.1}us/leaf ({:.2}x) v5_pruned={pruned_us:.1}us/leaf popcnt+postpass_prune={legacy_pruned_us:.1}us/leaf ({:.2}x vs v5_pruned) kept={kept}/{leaf_size} ({:.1}%)",
             v3_us / v4_us,
             legacy_pruned_us / pruned_us,
             kept as f64 * 100.0 / leaf_size as f64
@@ -248,6 +248,6 @@ fn main() {
     }
     #[cfg(not(target_endian = "little"))]
     {
-        println!("fastscan_leaf_bench requires a little-endian target for the v3 baseline");
+        println!("fastscan_leaf_bench requires a little-endian target for the popcount baseline");
     }
 }

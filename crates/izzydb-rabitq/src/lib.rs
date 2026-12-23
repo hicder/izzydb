@@ -1,4 +1,5 @@
-//! 1-bit RaBitQ quantization, randomized FWHT rotation, and SIMD popcount leaf scoring for `izzydb`.
+//! 1-bit, inline 2-bit extended, and 4-bit RaBitQ quantization, randomized FWHT rotation,
+//! and SIMD leaf/chunk scoring for `izzydb`.
 
 pub mod quantizer;
 pub mod simd;

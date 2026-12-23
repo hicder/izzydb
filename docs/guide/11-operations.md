@@ -4,9 +4,11 @@
 
 A collection is a RocksDB directory (`CURRENT`, `MANIFEST`, `.sst` files, `.log` WALs). Treat it as opaque: back it up while closed or via RocksDB checkpoints.
 
+The current ANN/storage format uses compact Fastscan v5 leaves (`LEAF_FORMAT_VERSION = 5`), 61-byte `AnnMeta` (`rabitq_bits` and `vector_dtype`), and 8-slot `cf_vector_chunks` (`f32` or `f16`). Opening a database written with legacy v3/v4 leaves, 51/60-byte `AnnMeta`, or old vector-chunk formats fails with `TreeError::CorruptedData`; rebuild or re-import it (see [Breaking Changes](../../README.md#breaking-changes-v3-segmented-storage)).
+
 ## Opening, closing, and concurrency
 
-- `Collection::open(path, config)` loads ANN internal nodes (`default[0x02]`) and node summaries, builds the in-memory `FlatCentroidTree` routing arena, reloads a matching persisted centroid-graph sidecar (`default[\x01centroid_graph]`) when present, and loads the `SegmentTable` snapshot, `zone_cache`, `routing_ref`, and `dropped_segments`.
+- `Collection::open(path, config)` loads ANN internal nodes (`default[0x02]`) and node summaries, validates persisted `AnnMeta.rabitq_bits`/`vector_dtype` against the config, builds the in-memory `FlatCentroidTree` routing arena, reloads a matching persisted centroid-graph sidecar (`default[\x01centroid_graph]`) when present, and loads the `SegmentTable` snapshot, `zone_cache`, `routing_ref`, and `dropped_segments`.
 - RocksDB holds an exclusive `LOCK` per process. Dropping `Collection` closes it.
 - Reads (`search`, `search_with_ann_profile`, `query`, `query_bm25`, `hybrid_search`, `query_ordered`, `order_by`, `facet`, grouped queries such as `search_grouped` / `group_by`, `get`, `get_batch`, `resolve_filter_doc_ids`, `explain`, `run_with_trace`, `verify_ann_invariants`, `column_ingest().build()`) take `&self` and run concurrently.
 - Writes (`upsert*`, `patch*`, `delete*`, `set_columns*`, `publish_columns`, `seal`, `build_centroid_graph`, `compact`, `vacuum_ann`, `maintenance`, `compact_fts_stats`) take `&mut self`.
@@ -101,7 +103,7 @@ let stats = col.verify_invariants()?;
 println!("{} docs across {} segments", stats.num_docs, stats.num_segments);
 ```
 
-`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_row_doc_ids` bijection, ANN and vector storage parity (one to `max_replicas` effective leaf entries per live vector, unique within a leaf; `AnnMeta.num_leaf_entries` and `stale_rows` consistency; or emptiness for vectorless collections), inverted postings / counts / zone maps, `cf_columns` logical values (merge operands folded, plus `ColumnDict` structure and dictionary-code bounds for dictionary-enabled strings, and `ColumnFsstTable` structure with slot-for-slot decode checks for FSST-enabled strings), `cf_bsi` structure when `bit_sliced_index` is enabled, leaf-colocated scalars and node summaries, and FTS parity. Intended for tests, post-import validation, or offline audits.
+`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_row_doc_ids` bijection, ANN and vector storage parity (one to `max_replicas` effective leaf entries per live vector, unique within a leaf; compact v5 leaf encoding with matching `AnnMeta.rabitq_bits`/`vector_dtype`; `AnnMeta.num_leaf_entries` and `stale_rows` consistency; or emptiness for vectorless collections), inverted postings / counts / zone maps, `cf_columns` logical values (merge operands folded, plus `ColumnDict` structure and dictionary-code bounds for dictionary-enabled strings, and `ColumnFsstTable` structure with slot-for-slot decode checks for FSST-enabled strings), `cf_bsi` structure when `bit_sliced_index` is enabled, leaf-colocated scalars and node summaries, and FTS parity. Intended for tests, post-import validation, or offline audits.
 
 ---
 
@@ -138,12 +140,12 @@ All fallible calls return `izzydb::Result<T>` (`Result<T, TreeError>`):
 | Variant | Typical cause |
 |---|---|
 | `InvalidConfig` / `InvalidSchema` | Out-of-range `TreeConfig` / `SegmentConfig` / `fts_parallel_segments = 0`, vector search or vector writes on a vectorless collection, or invalid attribute definition |
-| `ConfigMismatch` | Re-opening a collection with a different `dim`, `metric`, `has_vectors`, or existing attribute type/flags |
+| `ConfigMismatch` | Re-opening a collection with a different `dim`, `metric`, `has_vectors`, `vector_storage_dtype`, `rabitq_bits`, or existing attribute type/flags |
 | `DimensionMismatch` / `NonFiniteVector` | Embedding or query length mismatch, or `NaN` / `Inf` values |
 | `InvalidAttribute` | Undeclared attribute name, wrong `AttributeValue` variant, or `NaN` float |
 | `InvalidFilter` / `InvalidQuery` | Invalid `Filter`, `RankBy`, `OrderBySpec`, or `FacetSpec` |
 | `DocumentNotFound` | `patch` / `patch_batch` / `set_columns` on a missing `DocId` |
-| `Storage` / `CorruptedData` / `InvariantViolation` | RocksDB I/O failure, incomplete bulk import marker, or storage corruption |
+| `Storage` / `CorruptedData` / `InvariantViolation` | RocksDB I/O failure, incomplete bulk import marker, legacy ANN/vector-chunk formats (rebuild the collection), or storage corruption |
 
 ---
 
