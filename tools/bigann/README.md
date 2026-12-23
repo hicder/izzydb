@@ -103,7 +103,7 @@ IZZYDB_INDEX_DIR=/path/to/izzydb-indices \
 `izzydb.yaml` sweeps:
 
 - `beam_width` — clusters kept per tree level (legacy leaf probe budget).
-- `rerank` — exact full-vector rescoring candidate count (`0` disables).
+- `rerank` — exact stored-vector rescoring candidate count (`f32` or `f16`; `0` disables).
 - Optional `nprobe` — explicit leaf probe budget, decoupled from routing.
 - Optional `routing_probe_expand` and `routing_probe_expand_max_extra` —
   fallback internal-node routing expansion and cap.
@@ -125,7 +125,9 @@ Build parameters can be added to the YAML `args` dict: `fill_factor`,
 `enable_lire`, `large_scale`, `max_replicas`, `boundary_epsilon`,
 `soar_lambda`, `enable_rng_pruning`, and `centroid_graph` (passed through to
 `serve`, which builds and persists the graph on startup if requested and
-missing).
+missing). The Python adapter does not yet forward `--vector-storage-dtype`,
+`--rabitq-bits`, `--block-cache-mb`, or `--direct-io`; use the runner CLI
+directly for those.
 
 ## Runner tools
 

@@ -25,7 +25,7 @@ pub struct QuantizedEntry {
 /// `est_dist - f_error * g_error` is a valid lower bound for >= 99% of entries.
 ///
 /// It is folded into the per-entry factor ([`error_factor_from_factors`], which is what
-/// Fastscan leaf format v4 persists per slot) and deliberately *not* repeated in
+/// Fastscan leaf format v5 persists per slot) and deliberately *not* repeated in
 /// [`query_error_factor`]: the lower-bound error term is `f_error * g_error` (times the
 /// metric scale), so applying the confidence on both sides would square it (the previous
 /// `15.0 * 15.0 = 225x` inflation made pruning useless).
@@ -188,7 +188,7 @@ impl QueryScratch {
 
 /// Quantize rotated query coordinates into 4-bit values (`0..=15`) plus scale metadata,
 /// mirroring [`pack_query_bits_into`] (same `vl`/`delta`/`sum_q` definitions) but retaining
-/// the per-dimension values for Fastscan v4 LUT scoring.
+/// the per-dimension values for Fastscan v5 LUT scoring.
 ///
 /// ```text
 /// let meta = pack_query_values(&rot_diff, &mut scratch.q_values);

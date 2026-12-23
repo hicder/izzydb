@@ -75,6 +75,8 @@ For vectorless collections, use `BulkImportConfig::new_vectorless(col_cfg, "id",
 
 **Work directory:** place `work_dir` on the **same filesystem** as the target database so SST files are hard-linked (`move_files = true`) instead of copied.
 
+The collection's `TreeConfig` options travel with `CollectionConfig`: import emits compact v5 leaves and stored-dtype vector chunks using `rabitq_bits` and `vector_storage_dtype`, persisting both in `AnnMeta` and the v7 SST-bundle manifest. `bulk_append` reopens the target collection, so pass matching `dim`, `metric`, `vector_storage_dtype`, and `rabitq_bits` (and schema).
+
 ---
 
 ## Appending to a Populated Collection (`bulk_append`)

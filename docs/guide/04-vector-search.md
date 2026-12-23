@@ -17,7 +17,7 @@ Vectors live in a clustering tree (about 100 children per internal node by defau
 
 1. **Selects leaves** by descending the tree with an intermediate routing beam decoupled from the leaf probe budget `nprobe`. The default path scores `f16` centroids from an in-memory flat arena, exact-rescoring only the winners of a bounded per-level heap; an optional centroid graph over leaf centroids can replace tree descent.
 2. **Scans the surviving leaves** using 1-bit RaBitQ codes (compact v5 Fastscan layout with `f16` factors/centroids and optional inline 2-bit refinement via `TreeConfig::with_rabitq_bits(2)`). Candidates carry RaBitQ lower bounds so the scan can prune slots that cannot beat the running top-k threshold.
-3. Optionally **reranks** the best candidates using their exact full-precision vectors, reading only candidates whose lower bound beats the running exact k-th distance.
+3. Optionally **reranks** the best candidates using their stored vectors (`f32` by default or opt-in `f16`), reading only candidates whose lower bound beats the running exact k-th distance.
 
 Wider probes look at more clusters (higher recall, more latency). Reranking fixes the ordering error that RaBitQ codes introduce. `SearchOptions::auto(k)` scales `nprobe` from the leaf count and enables adaptive probing for large collections.
 
@@ -26,7 +26,7 @@ Wider probes look at more clusters (higher recall, more latency). Reranking fixe
 | Builder | Field | Default | Effect |
 |---|---|---|---|
 | `SearchOptions::new(k, beam_width)` | `k`, `beam_width` | — | Number of results; clusters kept per tree level. |
-| `.with_rerank(n)` | `rerank_candidates` | `None` (no rerank) | Take the best `n` candidates by quantized score and re-score them exactly. Reported distances are then computed from the full-precision vectors. |
+| `.with_rerank(n)` | `rerank_candidates` | `None` (no rerank) | Take the best `n` candidates by quantized score and re-score them exactly. Reported distances are then computed from the stored vectors (`f32` default or opt-in `f16`). |
 | `.with_exact_scan_threshold(t)` | `exact_scan_threshold` | 4,096 | If an exact materialized filter produces ≤ `t` matching vector rows, skip ANN traversal and compute exact distances directly. |
 | `.with_max_expanded_leaves(m)` | `max_expanded_leaves` | `ceil(beam_width / selectivity × 1.5)`, clamped to `[beam_width, leaf count]` | Upper bound on leaves probed when a **filter** forces the search to keep expanding to find enough matches. |
 | `.with_summary_pruning(b)` | `summary_pruning` | `false` | Use the in-memory `cf_node_summaries` rollups to prune whole subtrees before centroid distance math or leaf I/O. Helps correlated attributes (tenant/category/time); can cost more on uncorrelated ones. |
@@ -47,6 +47,7 @@ Wider probes look at more clusters (higher recall, more latency). Reranking fixe
 - **Start with** `SearchOptions::new(k, 8).with_rerank(10 * k)`. This is a good recall/latency balance for most embeddings.
 - **Recall too low?** Raise `rerank_candidates` first (cheap), then `beam_width` / `nprobe`.
 - **Latency too high?** Lower `beam_width` (try 4) or `nprobe`, and lower `rerank_candidates`.
+- **Storage and leaf precision:** `TreeConfig::with_vector_storage_dtype(VectorStorageDtype::F16)` halves sealed vector bytes (with small `f16` precision loss); `TreeConfig::with_rabitq_bits(2)` adds inline extension codes to refine 1-bit survivors in memory and usually allows a smaller `rerank_candidates` at equal recall. Both are fixed at collection creation and persisted in `AnnMeta`.
 - `rerank_candidates` should be ≥ `k`. Without reranking, returned `distance` values are *quantized estimates*, so don't compare them to exact distances you compute yourself.
 - Measure recall on your own data. The repo's `recall_bench` shows how: `cargo run --release -p izzydb-bench --bin recall_bench`.
 
@@ -55,9 +56,12 @@ Wider probes look at more clusters (higher recall, more latency). Reranking fixe
 For million-to-billion-vector collections, combine the large tree preset with auto-scaled probing and optional centroid pruning / graph routing:
 
 ```rust
-use izzydb::{CollectionConfig, DistanceMetric, SearchOptions, TreeConfig};
+use izzydb::{CollectionConfig, DistanceMetric, SearchOptions, TreeConfig, VectorStorageDtype};
 
-let col_cfg = CollectionConfig::new(TreeConfig::large_scale(96, DistanceMetric::L2Squared));
+let tree = TreeConfig::large_scale(96, DistanceMetric::L2Squared)
+    .with_vector_storage_dtype(VectorStorageDtype::F16)
+    .with_rabitq_bits(2);
+let col_cfg = CollectionConfig::new(tree);
 let mut col = Collection::open("/data/large", col_cfg)?;
 
 // Build/persist the optional leaf-centroid routing graph once (structural tree
@@ -72,11 +76,11 @@ let opts = SearchOptions::auto(10)
 let hits = col.search(&query, opts, None)?;
 ```
 
-`Collection::build_centroid_graph()` persists a compact `f16`/flat-adjacency sidecar that is reloaded on open. Structural tree changes (splits/merges, compaction/vacuum rewrites) invalidate it; searching with `with_centroid_graph(true)` against a missing or stale graph falls back to tree traversal. See [High-Recall, Low-Latency ANN Performance](../perf/2026-12-21-high-recall-low-latency-ann-perf.md) for measured Deep1B shard results and tuning notes.
+The `f16` storage and 2-bit builders above are optional (defaults are `F32` and 1-bit); pass the same values whenever you reopen the collection. `Collection::build_centroid_graph()` persists a compact `f16`/flat-adjacency sidecar that is reloaded on open. Structural tree changes (splits/merges, compaction/vacuum rewrites) invalidate it; searching with `with_centroid_graph(true)` against a missing or stale graph falls back to tree traversal. See [High-Recall, Low-Latency ANN Performance](../perf/2026-12-21-high-recall-low-latency-ann-perf.md) and [Deep1B I/O & Query-Path Optimization](../perf/2026-12-23-deep1b-io-format-perf.md) for measured Deep1B results and tuning notes.
 
 ### Profiling unfiltered ANN searches
 
-`Collection::search_with_ann_profile` runs the same unfiltered path as `search` and fills an `AnnSearchProfile` with per-stage timings (routing, leaf I/O, leaf scan, dedup, rerank, `DocId` resolve), counters (leaves routed/probed, candidates before/after dedup, exact vectors read), and centroid-graph use/fallback flags. `search` itself collects nothing; filtered queries delegate to the filtered path and leave the ANN stage fields unset.
+`Collection::search_with_ann_profile` runs the same unfiltered path as `search` and fills an `AnnSearchProfile` with per-stage timings (routing, leaf I/O, leaf scan, dedup, rerank, `DocId` resolve), counters (leaves routed/probed, candidates before/after dedup, stored vectors read, 2-bit-refined survivors, distinct `cf_vector_chunks` keys fetched), and centroid-graph use/fallback flags. `search` itself collects nothing; filtered queries delegate to the filtered path and leave the ANN stage fields unset.
 
 ```rust
 use izzydb::AnnSearchProfile;
@@ -89,12 +93,15 @@ let hits = col.search_with_ann_profile(
     &mut profile,
 )?;
 eprintln!(
-    "routing {} ns, leaf io {} ns, scan {} ns, rerank {} ns, exact reads {}",
+    "routing {} ns, leaf io {} ns, scan {} ns, rerank {} ns, \
+     reads {} vectors in {} chunks, 2-bit refined {}",
     profile.routing_ns,
     profile.leaf_io_ns,
     profile.leaf_scan_ns,
     profile.rerank_ns,
     profile.exact_vectors_read,
+    profile.vector_chunks_read,
+    profile.ex1_candidates_refined,
 );
 ```
 
@@ -111,7 +118,7 @@ let hits = col.search(&query, opts, Some(&filter))?;
 
 The planner chooses the cheapest strategy automatically:
 - **Very selective filters** ($\le$ `exact_scan_threshold`, default `4,096` vector rows) switch to exact distance scoring (`ExactScan`) for 100% exact recall.
-- **Low-selectivity filters** (within `rabitq_scan_threshold`, default `200,000`, and $\le$ `rabitq_scan_max_selectivity`, default `0.015`) scan 4-bit quantized segment codes directly across matching rows (`RabitqScan`) with optional exact vector reranking.
+- **Low-selectivity filters** (within `rabitq_scan_threshold`, default `200,000`, and $\le$ `rabitq_scan_max_selectivity`, default `0.015`) scan 4-bit quantized segment codes directly across matching rows (`RabitqScan`) with optional reranking from the stored vectors.
 - **Medium-selectivity filters** prune ANN leaves directly against the matching `RowId` set (`MaskedTraversal`) or leaf-colocated vectorized scalar predicates, skipping clusters with no matching documents.
 - **Broad or unselective filters** (`PostFilter`) avoid upfront materialization, checking broad equality/negation predicates via cached per-segment posting bitmaps and verifying general scalar filters in distance-ordered chunks from sealed `cf_columns` blocks or row storage, stopping once enough candidates pass inside the top-`k`/rerank distance cutoff.
 

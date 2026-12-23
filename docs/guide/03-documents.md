@@ -46,7 +46,7 @@ match col.get(42)? {
 }
 ```
 
-`Document { id, embedding: Option<Vec<f32>>, attributes }`. For `Cosine` collections the returned embedding is the L2-normalized form IzzyDB indexes, not necessarily the exact floats you supplied. For a batch lookup, `col.get_batch(&ids)?` returns `Vec<Option<Document>>` in input order using sorted `RowId` lookups.
+`Document { id, embedding: Option<Vec<f32>>, attributes }`. For `Cosine` collections the returned embedding is the L2-normalized form IzzyDB indexes, not necessarily the exact floats you supplied. With `TreeConfig::with_vector_storage_dtype(VectorStorageDtype::F16)`, sealed embeddings are decoded from `f16` to `f32` and reflect `f16` rounding (open-segment rows remain `f32` until seal). For a batch lookup, `col.get_batch(&ids)?` returns `Vec<Option<Document>>` in input order using sorted `RowId` lookups.
 
 ## `patch` — partial update
 

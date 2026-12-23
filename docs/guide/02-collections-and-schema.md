@@ -13,7 +13,7 @@ use izzydb::{DistanceMetric, TreeConfig};
 let tree = TreeConfig::new(768, DistanceMetric::Cosine);
 ```
 
-`TreeConfig::new(dim, metric)` fills in sensible defaults. `dim` and `metric` are **fixed for the life of the collection**: re-opening with a different value fails with `TreeError::ConfigMismatch`.
+`TreeConfig::new(dim, metric)` fills in sensible defaults. `dim`, `metric`, `vector_storage_dtype`, and `rabitq_bits` are **fixed for the life of the collection**: re-opening with a different value fails with `TreeError::ConfigMismatch`.
 
 ### Distance metrics
 
@@ -39,14 +39,20 @@ Search results always report a `distance` where **smaller is better**, whatever 
 | `boundary_epsilon` | `0.0` | SPANN-style relative distance threshold for replica leaves (`0.35` recommended at scale; `0.0` disables). |
 | `soar_lambda` | `0.0` | SOAR orthogonality penalty weight for choosing secondary replica leaves (`1.0` recommended; `0.0` disables). |
 | `enable_rng_pruning` | `false` | SPANN RNG rule when selecting a third or later replica. |
+| `vector_storage_dtype` | `VectorStorageDtype::F32` | Stored encoding for sealed vectors in `cf_vector_chunks`: `F32` (4 B per component, exact) or `F16` (2 B per component, half precision; decodes to `f32` transparently). Open segments stay `f32` until seal. |
+| `rabitq_bits` | `1` | RaBitQ precision stored inline in leaves: `1` (1-bit Fastscan) or `2` (adds inline 1-bit extension codes that refine 1-bit survivors in memory before reranking). |
 
-For billion-scale collections use the large preset instead of hand-tuning bounds — posting-list leaves (`min/max_leaf_size` 256/1024), wider fanout (64/256, shallower tree), wider insert beam and LIRE neighborhood (`insert_beam_width = 8`, `lire_neighbor_count = 16`), and boundary/SOAR replication (`max_replicas = 3`, `boundary_epsilon = 0.35`, `soar_lambda = 1.0`, RNG pruning on):
+For billion-scale collections use the large preset instead of hand-tuning bounds — posting-list leaves (`min/max_leaf_size` 256/1024), wider fanout (64/256, shallower tree), wider insert beam and LIRE neighborhood (`insert_beam_width = 8`, `lire_neighbor_count = 16`), and boundary/SOAR replication (`max_replicas = 3`, `boundary_epsilon = 0.35`, `soar_lambda = 1.0`, RNG pruning on). Optionally combine it with compact `f16` vector storage and 2-bit RaBitQ leaves:
 
 ```rust
-let tree = TreeConfig::large_scale(96, DistanceMetric::L2Squared);
+use izzydb::{DistanceMetric, TreeConfig, VectorStorageDtype};
+
+let tree = TreeConfig::large_scale(96, DistanceMetric::L2Squared)
+    .with_vector_storage_dtype(VectorStorageDtype::F16)
+    .with_rabitq_bits(2);
 ```
 
-Replicated vectors still store their full-precision vector once (in `cf_vector_chunks`); only compact quantized codes are replicated per leaf, and search deduplicates by row. Lower-level knobs are also available as builders: `with_leaf_bounds(min, max)`, `with_internal_fanout(min, max)`, and `with_replication(max_replicas, boundary_epsilon, soar_lambda, enable_rng_pruning)`.
+The defaults are `F32` vector storage and 1-bit leaves; both new options are persisted in `AnnMeta` and must be supplied again on reopen. Replicated vectors still store their stored-dtype vector once (`f32` or `f16`, in `cf_vector_chunks`); only compact quantized codes are replicated per leaf, and search deduplicates by row. Lower-level knobs are also available as builders: `with_leaf_bounds(min, max)`, `with_internal_fanout(min, max)`, `with_replication(max_replicas, boundary_epsilon, soar_lambda, enable_rng_pruning)`, `with_vector_storage_dtype(dtype)`, and `with_rabitq_bits(1 | 2)`.
 
 These are public fields; set them directly:
 
@@ -55,7 +61,7 @@ let mut tree = TreeConfig::new(768, DistanceMetric::Cosine);
 tree.insert_beam_width = 8;
 ```
 
-`Collection::open` validates them. Constraints: `dim > 0`, `min_leaf_size >= 1`, `min_internal_fanout >= 2`, `min_leaf_size * 2 < max_leaf_size`, `min_internal_fanout * 2 < max_internal_fanout` (this prevents split/merge oscillation), `insert_beam_width >= 1`, `max_replicas` in `1..=8`, finite `centroid_drift_eps >= 0.0`, `boundary_epsilon >= 0.0`, and `soar_lambda >= 0.0`. Violations return `TreeError::InvalidConfig`.
+`Collection::open` validates them. Constraints: `dim > 0`, `rabitq_bits` in `{1, 2}`, `min_leaf_size >= 1`, `min_internal_fanout >= 2`, `min_leaf_size * 2 < max_leaf_size`, `min_internal_fanout * 2 < max_internal_fanout` (this prevents split/merge oscillation), `insert_beam_width >= 1`, `max_replicas` in `1..=8`, finite `centroid_drift_eps >= 0.0`, `boundary_epsilon >= 0.0`, and `soar_lambda >= 0.0`. Violations return `TreeError::InvalidConfig`.
 
 > The defaults are tuned for general use. Change leaf/fanout sizes only if you have measured a reason to.
 
@@ -140,9 +146,9 @@ let mut col = Collection::open("./my_collection", config)?;
   - every attribute you declare that already exists must have the **same type, `filterable` flag, `column` flag, `dictionary` flag, `fsst` flag, and full-text config**, otherwise `Collection::open` fails with `TreeError::ConfigMismatch { field, expected, actual }`;
   - **new attributes are added.** Old documents simply read as missing (`Null`) for them until values are written via `upsert`, `patch`, `set_columns`, or `column_ingest`; a newly declared full-text attribute indexes values written from then on.
 - Attributes that are in the database but **not** in your config are kept as-is. Still, pass your complete schema every time so the config in your code stays the source of truth.
-- Vector `dim` and `metric` (and `has_vectors`) must match the stored values.
+- Vector `dim`, `metric`, `has_vectors`, `vector_storage_dtype`, and `rabitq_bits` must match the stored values.
 
-Things you **cannot** do in place: change an attribute's type, toggle `filterable`, change its `column`, `dictionary`, or `fsst` flag, change its full-text settings, or change `dim`/`metric`. You **can** add a brand-new attribute in place (see [Column Ingest](12-column-ingest.md)). To make such a change, create a new collection and re-ingest (see [Bulk Import](10-bulk-import.md)). Collections created by older versions with `CollectionSchema` v5 reopen transparently with `dictionary = false, fsst = false`, and v6 schemas reopen with `fsst = false`.
+Things you **cannot** do in place: change an attribute's type, toggle `filterable`, change its `column`, `dictionary`, or `fsst` flag, change its full-text settings, or change `dim`/`metric`/`vector_storage_dtype`/`rabitq_bits`. You **can** add a brand-new attribute in place (see [Column Ingest](12-column-ingest.md)). To make such a change, create a new collection and re-ingest (see [Bulk Import](10-bulk-import.md)). Collections created by older versions with `CollectionSchema` v5 reopen transparently with `dictionary = false, fsst = false`, and v6 schemas reopen with `fsst = false`. Collections written with legacy ANN formats (v3/v4 leaves, 51/60-byte `AnnMeta`, or 64-slot vector chunks) are rejected on open with `TreeError::CorruptedData` and must be rebuilt or re-imported.
 
 ## Inspecting a collection
 
