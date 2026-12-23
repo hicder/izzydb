@@ -52,7 +52,7 @@ impl DType {
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  izzydb_runner build --db DIR (--input FILE | --parquet FILE) --dim D --dtype f32|u8 --metric l2|cosine|dot [options]\n  izzydb_runner serve --db DIR --dim D --metric l2|cosine|dot [options]\n  izzydb_runner build-graph --db DIR --dim D --metric l2|cosine|dot [--block-cache-mb N]\n  izzydb_runner shard-parquet --input FILE --output FILE --dim D --num-shards N --shard S\n  izzydb_runner compute-gt --parquet FILE --queries FILE --output FILE --dim D --k N [--parent-gt FILE --num-shards N --shard S]\n  izzydb_runner bench --db DIR --dim D --metric l2|cosine|dot --queries FILE --gt FILE [--parent-gt FILE --num-shards N --shard S] [--k N --nprobe N --beam-width N --rerank N --routing-probe-expand F --centroid-beam-scale F --max-extra N --centroid-prune-eps F --adaptive-probing B --centroid-graph B --block-cache-mb N --warmup N --reps N --concurrency N --max-queries N --profile-stages B --json-out FILE]"
+        "usage:\n  izzydb_runner build --db DIR (--input FILE | --parquet FILE) --dim D --dtype f32|u8 --metric l2|cosine|dot [options]\n  izzydb_runner serve --db DIR --dim D --metric l2|cosine|dot [options]\n  izzydb_runner build-graph --db DIR --dim D --metric l2|cosine|dot [--block-cache-mb N]\n  izzydb_runner shard-parquet --input FILE --output FILE --dim D --num-shards N --shard S\n  izzydb_runner compute-gt --parquet FILE --queries FILE --output FILE --dim D --k N [--parent-gt FILE --num-shards N --shard S]\n  izzydb_runner bench --db DIR --dim D --metric l2|cosine|dot --queries FILE --gt FILE [--parent-gt FILE --num-shards N --shard S] [--k N --nprobe N --beam-width N --rerank N --routing-probe-expand F --centroid-beam-scale F --max-extra N --centroid-prune-eps F --adaptive-probing B --centroid-graph B --block-cache-mb N --direct-io B --warmup N --reps N --concurrency N --max-queries N --profile-stages B --json-out FILE]"
     );
     std::process::exit(2);
 }
@@ -106,6 +106,7 @@ struct Cli {
     enable_rng_pruning: Option<bool>,
     centroid_graph: bool,
     block_cache_mb: Option<usize>,
+    direct_io: bool,
     queries: Option<PathBuf>,
     gt: Option<PathBuf>,
     k: usize,
@@ -152,6 +153,7 @@ fn parse_cli() -> Cli {
     let mut enable_rng_pruning: Option<bool> = None;
     let mut centroid_graph = false;
     let mut block_cache_mb: Option<usize> = None;
+    let mut direct_io = false;
     let mut queries: Option<PathBuf> = None;
     let mut gt: Option<PathBuf> = None;
     let mut k: usize = 10;
@@ -247,6 +249,13 @@ fn parse_cli() -> Cli {
             "--block-cache-mb" => {
                 block_cache_mb = Some(next().parse().unwrap_or_else(|_| usage()));
             }
+            "--direct-io" => {
+                direct_io = match next().as_str() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => usage(),
+                };
+            }
             "--queries" => queries = Some(PathBuf::from(next())),
             "--gt" => gt = Some(PathBuf::from(next())),
             "--k" => k = next().parse().unwrap_or_else(|_| usage()),
@@ -326,6 +335,7 @@ fn parse_cli() -> Cli {
         enable_rng_pruning,
         centroid_graph,
         block_cache_mb,
+        direct_io,
         queries,
         gt,
         k,
@@ -382,6 +392,9 @@ fn collection_config(cli: &Cli) -> CollectionConfig {
     let mut cfg = CollectionConfig::new(tree);
     if let Some(mb) = cli.block_cache_mb {
         cfg = cfg.with_block_cache_bytes(mb * 1024 * 1024);
+    }
+    if cli.direct_io {
+        cfg = cfg.with_direct_io(true);
     }
     cfg
 }

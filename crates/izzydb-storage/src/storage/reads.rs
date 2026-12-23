@@ -483,7 +483,11 @@ impl Storage {
             Vec::with_capacity(raw_chunk_keys.len());
         if !raw_chunk_keys.is_empty() {
             let cf = self.cf(CF_VECTOR_CHUNKS)?;
-            let ro = self.async_read_options();
+            let mut ro = self.async_read_options();
+            // Exact-vector rerank reads are point-in-time and scattered across the whole
+            // 358 GiB vector set. Filling the shared block cache with these one-shot chunks
+            // evicts the hot ~42 GiB leaf-entry blocks; keep them out of the cache.
+            ro.fill_cache(false);
             for res in self.db.batched_multi_get_cf_opt(cf, raw_chunk_keys.iter(), true, &ro) {
                 chunk_slices.push(res.map_err(map_db_err)?);
             }

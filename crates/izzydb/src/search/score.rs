@@ -785,7 +785,7 @@ pub(crate) fn finalize_candidates_counted(
     rerank_candidates: Option<usize>,
     dim: usize,
     metric: DistanceMetric,
-    mut exact_vectors_read: Option<&mut usize>,
+    exact_vectors_read: Option<&mut usize>,
     already_deduped: bool,
 ) -> Result<Vec<(RowId, f32)>> {
     if k == 0 {
@@ -808,46 +808,16 @@ pub(crate) fn finalize_candidates_counted(
         return Ok(Vec::new());
     }
 
-    // Error-bound-driven reranking: probe the first `k.max(32)` candidates unconditionally to
-    // establish a tight exact `tau_k`, then fetch every remaining shortlist candidate whose
-    // lower bound is `<= tau_k` in coalesced row-sorted waves (instead of batching all
-    // candidates and only skipping when an entire suffix's minimum bound exceeds `tau_k`).
-    let n = candidates.len();
-    let first_batch = k.max(32).min(n);
-    const MAX_WAVE: usize = 256;
-    let mut rows: Vec<RowId> = Vec::with_capacity(first_batch.max(MAX_WAVE.min(n)));
-    let mut heap: BinaryHeap<ExactHit> = BinaryHeap::with_capacity(k.min(n));
-
-    rows.extend(candidates[..first_batch].iter().map(|c| RowId(c.doc_id)));
+    // Issue the whole shortlist as one row-sorted MultiGet so io_uring can keep every
+    // scattered vector-chunk read in flight at once instead of paying sequential
+    // disk-latency round trips for a small first batch plus 256-row waves.
+    let mut rows: Vec<RowId> = candidates.iter().map(|c| RowId(c.doc_id)).collect();
     rows.sort_unstable();
-    if let Some(count) = exact_vectors_read.as_deref_mut() {
+    if let Some(count) = exact_vectors_read {
         *count += rows.len();
     }
+    let mut heap: BinaryHeap<ExactHit> = BinaryHeap::with_capacity(k.min(rows.len()));
     score_exact_wave(storage, seg_snap, q, &rows, dim, metric, k, &mut heap)?;
-
-    let mut idx = first_batch;
-    while idx < n {
-        let tau_k = match heap.peek() {
-            Some(top) if heap.len() == k => top.dist,
-            _ => f32::INFINITY,
-        };
-        rows.clear();
-        while idx < n && rows.len() < MAX_WAVE {
-            let cand = &candidates[idx];
-            idx += 1;
-            if cand.lower_bound <= tau_k {
-                rows.push(RowId(cand.doc_id));
-            }
-        }
-        if rows.is_empty() {
-            break;
-        }
-        rows.sort_unstable();
-        if let Some(count) = exact_vectors_read.as_deref_mut() {
-            *count += rows.len();
-        }
-        score_exact_wave(storage, seg_snap, q, &rows, dim, metric, k, &mut heap)?;
-    }
 
     let mut results: Vec<(RowId, f32)> = heap
         .drain()
