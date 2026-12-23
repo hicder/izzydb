@@ -348,42 +348,57 @@ impl<'a> LeafNodeView<'a> {
     }
 
     /// Extract the 1-bit `c_1` code words of `slot` from the transposed `codes_bytes`
-    /// into `out` (`padded_dim / 64` words), clearing `out` first.
+    /// into `out` (`padded_dim / 64` words), overwriting every word.
+    #[inline]
     pub fn slot_code_words_into(&self, slot: usize, out: &mut [u64]) {
-        debug_assert_eq!(out.len(), self.padded_dim / 64);
-        out.fill(0);
+        let words = self.padded_dim / 64;
+        debug_assert_eq!(out.len(), words);
         let groups = self.padded_dim / 4;
         let block = slot / 32;
         let lane = slot % 32;
-        let byte_in_block = lane / 2;
-        let shift = if lane.is_multiple_of(2) { 0u8 } else { 4u8 };
+        let byte_in_block = (lane / 2) & 15;
         let base = block * groups * 16;
-        for s in 0..groups {
-            let byte = self.codes_bytes[base + s * 16 + byte_in_block];
-            let mut nib = (byte >> shift) & 0x0F;
-            while nib != 0 {
-                let j = nib.trailing_zeros() as usize;
-                nib &= nib - 1;
-                let d = s * 4 + j;
-                out[d / 64] |= 1u64 << (d % 64);
+        let block_bytes = &self.codes_bytes[base..base + groups * 16];
+        if lane & 1 == 0 {
+            for (dst, chunk) in out
+                .iter_mut()
+                .zip(block_bytes.as_chunks::<256>().0)
+            {
+                let mut word = 0u64;
+                for g in 0..16 {
+                    let nib = chunk[g * 16 + byte_in_block] & 0x0F;
+                    word |= (nib as u64) << (g * 4);
+                }
+                *dst = word;
+            }
+        } else {
+            for (dst, chunk) in out
+                .iter_mut()
+                .zip(block_bytes.as_chunks::<256>().0)
+            {
+                let mut word = 0u64;
+                for g in 0..16 {
+                    let nib = chunk[g * 16 + byte_in_block] >> 4;
+                    word |= (nib as u64) << (g * 4);
+                }
+                *dst = word;
             }
         }
     }
 
     /// Extract the inline 2-bit `c_ex` code words of `slot` into `out`
-    /// (`rabitq_words` words), clearing `out` first; all zeros when absent.
+    /// (`rabitq_words` words), overwriting every word; all zeros when absent.
+    #[inline]
     pub fn ex_code_words_into(&self, slot: usize, rabitq_words: usize, out: &mut [u64]) {
         debug_assert_eq!(out.len(), rabitq_words);
-        out.fill(0);
         if !self.has_ex_codes() {
+            out.fill(0);
             return;
         }
         let base = slot * rabitq_words * 8;
-        for (w, dst) in out.iter_mut().enumerate() {
-            let off = base + w * 8;
-            *dst = u64::from_le_bytes(
-                self.ex_codes_bytes[off..off + 8].try_into().unwrap(),
-            );
+        let src = &self.ex_codes_bytes[base..base + rabitq_words * 8];
+        for (dst, chunk) in out.iter_mut().zip(src.as_chunks::<8>().0) {
+            *dst = u64::from_le_bytes(*chunk);
         }
     }
 

@@ -446,6 +446,113 @@ fn test_packed_leaf_node_v5_two_bit_ex_codes_roundtrip() {
 }
 
 #[test]
+fn test_leaf_view_code_words_branchless_matches_reference() {
+    for padded_dim in [64usize, 128, 256] {
+        let dim = 12;
+        let words = padded_dim / 64;
+        let n = 70usize; // 3 blocks of 32 slots: covers even/odd lanes and block tails
+        let mut leaf = PackedLeafNode::empty(None, dim, padded_dim);
+        let mut expected_codes = Vec::with_capacity(n);
+        let mut expected_ex = Vec::with_capacity(n);
+        let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ padded_dim as u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for slot in 0..n {
+            let mut code = vec![0u64; words];
+            let mut ex = vec![0u64; words];
+            for w in 0..words {
+                code[w] = match slot % 5 {
+                    0 => 0,
+                    1 => u64::MAX,
+                    2 => 0xAAAA_AAAA_AAAA_AAAA,
+                    _ => next(),
+                };
+                ex[w] = next();
+            }
+            leaf.upsert_entry(
+                RowId::new(0, slot as u32),
+                None,
+                1.0,
+                1.0,
+                &code,
+                Some(&ex),
+                0.5,
+                2,
+                words,
+            );
+            expected_codes.push(code);
+            expected_ex.push(ex);
+        }
+        let bytes = leaf.encode(dim, padded_dim, words);
+        let view = LeafNodeView::parse(&bytes, dim, padded_dim, words).unwrap();
+        assert!(view.has_ex_codes());
+        let groups = padded_dim / 4;
+        let mut c1 = vec![0u64; words];
+        let mut ex_buf = vec![0u64; words];
+        for slot in 0..n {
+            // Poison buffers to prove every word is overwritten.
+            c1.fill(u64::MAX);
+            ex_buf.fill(u64::MAX);
+            view.slot_code_words_into(slot, &mut c1);
+            view.ex_code_words_into(slot, words, &mut ex_buf);
+            // Bit-by-bit reference over the serialized transposed codes.
+            let mut reference = vec![0u64; words];
+            let block = slot / 32;
+            let lane = slot % 32;
+            let byte_in_block = lane / 2;
+            let shift = if lane % 2 == 0 { 0u8 } else { 4u8 };
+            let base = block * groups * 16;
+            for s in 0..groups {
+                let mut nib =
+                    (view.codes_bytes[base + s * 16 + byte_in_block] >> shift) & 0x0F;
+                while nib != 0 {
+                    let j = nib.trailing_zeros() as usize;
+                    nib &= nib - 1;
+                    let d = s * 4 + j;
+                    reference[d / 64] |= 1u64 << (d % 64);
+                }
+            }
+            assert_eq!(c1, reference, "padded_dim={padded_dim} slot={slot}");
+            assert_eq!(
+                c1, expected_codes[slot],
+                "padded_dim={padded_dim} slot={slot}"
+            );
+            assert_eq!(
+                ex_buf, expected_ex[slot],
+                "padded_dim={padded_dim} slot={slot}"
+            );
+        }
+    }
+
+    // 1-bit leaf without extension codes zeroes a previously non-zero buffer.
+    let dim = 12;
+    let padded_dim = 64usize;
+    let words = 1usize;
+    let mut leaf = PackedLeafNode::empty(None, dim, padded_dim);
+    leaf.upsert_entry(
+        RowId::new(0, 0),
+        None,
+        1.0,
+        1.0,
+        &[0x0123_4567_89AB_CDEF],
+        None,
+        0.0,
+        1,
+        words,
+    );
+    let bytes = leaf.encode(dim, padded_dim, words);
+    let view = LeafNodeView::parse(&bytes, dim, padded_dim, words).unwrap();
+    assert!(!view.has_ex_codes());
+    let mut ex_buf = vec![u64::MAX; words];
+    view.ex_code_words_into(0, words, &mut ex_buf);
+    assert_eq!(ex_buf, vec![0u64; words]);
+}
+
+#[test]
 fn test_packed_leaf_node_rejects_legacy_versions() {
     let dim = 4;
     let padded_dim = 64;
