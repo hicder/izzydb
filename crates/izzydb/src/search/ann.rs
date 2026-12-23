@@ -350,6 +350,7 @@ fn search_at_impl(
 
     let rerank_start = profile.as_ref().map(|_| std::time::Instant::now());
     let mut exact_read = 0usize;
+    let mut vector_chunks_read = 0usize;
     let result = if profile.is_some() {
         finalize_candidates_counted(
             storage,
@@ -361,6 +362,7 @@ fn search_at_impl(
             dim,
             config.metric,
             Some(&mut exact_read),
+            Some(&mut vector_chunks_read),
             true,
         )
     } else {
@@ -374,12 +376,14 @@ fn search_at_impl(
             dim,
             config.metric,
             None,
+            None,
             true,
         )
     };
     if let (Some(start), Some(p)) = (rerank_start, profile) {
         p.rerank_ns += start.elapsed().as_nanos() as u64;
         p.exact_vectors_read = exact_read;
+        p.vector_chunks_read = vector_chunks_read;
     }
     result
 }
@@ -493,6 +497,7 @@ fn scan_leaf_wave(
     target: usize,
     tracker: &mut KthTracker,
     allow_missing: bool,
+    mut profile: Option<&mut AnnSearchProfile>,
 ) -> Result<bool> {
     let pool_high_water = target.saturating_mul(8).max(2048);
     for &fetch_pos in scan_order {
@@ -518,7 +523,10 @@ fn scan_leaf_wave(
             } else {
                 None
             };
-            score_leaf_view(&view, allowed_slots, score_ctx, candidates)?;
+            let ex1_count = profile
+                .as_deref_mut()
+                .map(|p| &mut p.ex1_candidates_refined);
+            score_leaf_view(&view, allowed_slots, score_ctx, candidates, ex1_count)?;
         } else {
             let (any_live, leaf_forwarded) =
                 build_effective_mask(&view, seg_snap, dropped, live_mask_buf);
@@ -526,7 +534,10 @@ fn scan_leaf_wave(
                 continue;
             }
             *any_forwarded |= leaf_forwarded;
-            score_leaf_view(&view, Some(live_mask_buf), score_ctx, candidates)?;
+            let ex1_count = profile
+                .as_deref_mut()
+                .map(|p| &mut p.ex1_candidates_refined);
+            score_leaf_view(&view, Some(live_mask_buf), score_ctx, candidates, ex1_count)?;
         }
         for cand in &candidates[prev_len..] {
             tracker.push(cand.dist);
@@ -625,6 +636,7 @@ fn score_leaf_ids(
             target,
             tracker,
             allow_missing,
+            profile.as_deref_mut(),
         );
         if let (Some(start), Some(p)) = (scan_start, profile.as_deref_mut()) {
             p.leaf_scan_ns += start.elapsed().as_nanos() as u64;
@@ -668,6 +680,7 @@ fn score_leaf_ids(
             target,
             tracker,
             allow_missing,
+            profile.as_deref_mut(),
         );
         if let (Some(start), Some(p)) = (w1_scan_start, profile.as_deref_mut()) {
             p.leaf_scan_ns += start.elapsed().as_nanos() as u64;
@@ -711,6 +724,7 @@ fn score_leaf_ids(
             target,
             tracker,
             allow_missing,
+            profile.as_deref_mut(),
         );
         if let (Some(start), Some(p)) = (w2_scan_start, profile) {
             p.leaf_scan_ns += start.elapsed().as_nanos() as u64;

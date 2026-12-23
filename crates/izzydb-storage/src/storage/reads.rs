@@ -429,7 +429,19 @@ impl Storage {
         &self,
         seg_snap: &SegmentTableSnapshot,
         sorted_rows: &[RowId],
+        visit: impl FnMut(usize, Option<VectorBytes<'_>>) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_vectors_pinned_with_snapshot_counted(seg_snap, sorted_rows, visit, None)
+    }
+
+    /// [`visit_vectors_pinned_with_snapshot`] that also accumulates the number of distinct
+    /// `cf_vector_chunks` keys fetched into `vector_chunks_read` when a counter is supplied.
+    pub fn visit_vectors_pinned_with_snapshot_counted(
+        &self,
+        seg_snap: &SegmentTableSnapshot,
+        sorted_rows: &[RowId],
         mut visit: impl FnMut(usize, Option<VectorBytes<'_>>) -> Result<()>,
+        vector_chunks_read: Option<&mut usize>,
     ) -> Result<()> {
         if sorted_rows.is_empty() {
             return Ok(());
@@ -479,6 +491,9 @@ impl Storage {
             }
         }
 
+        if let Some(count) = vector_chunks_read {
+            *count += raw_chunk_keys.len();
+        }
         let mut chunk_slices: Vec<Option<DBPinnableSlice<'_>>> =
             Vec::with_capacity(raw_chunk_keys.len());
         if !raw_chunk_keys.is_empty() {

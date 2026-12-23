@@ -777,7 +777,7 @@ pub(super) fn search_masked_traversal(
                 }
             }
             any_forwarded |= leaf_forwarded;
-            score_leaf_view(&view, Some(&mask_buf), &mut score_ctx, &mut candidates)?;
+            score_leaf_view(&view, Some(&mask_buf), &mut score_ctx, &mut candidates, None)?;
         }
         // Replicated/forwarded RowIds across leaves must not count twice toward `target`.
         dedup_candidates(&mut candidates);
@@ -941,7 +941,7 @@ pub(super) fn search_post_filter(
                 } else {
                     None
                 };
-                score_leaf_view(&view, allowed_slots, &mut score_ctx, &mut batch_cands)?;
+                score_leaf_view(&view, allowed_slots, &mut score_ctx, &mut batch_cands, None)?;
             } else {
                 let (any_live, leaf_forwarded) = build_effective_mask_with_rowset(
                     &view,
@@ -965,7 +965,7 @@ pub(super) fn search_post_filter(
                     }
                 }
                 batch_forwarded |= leaf_forwarded;
-                score_leaf_view(&view, Some(&mask_buf), &mut score_ctx, &mut batch_cands)?;
+                score_leaf_view(&view, Some(&mask_buf), &mut score_ctx, &mut batch_cands, None)?;
             }
         }
 

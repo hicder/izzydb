@@ -119,6 +119,10 @@ pub struct AnnSearchProfile {
     pub candidates_after_dedup: usize,
     /// Exact vectors read during reranking (0 when no rerank is configured).
     pub exact_vectors_read: usize,
+    /// Number of 1-bit Fastscan survivors entering 2-bit `refine_ex1_candidate`.
+    pub ex1_candidates_refined: usize,
+    /// Distinct `cf_vector_chunks` keys fetched while reranking (8-slot chunk coalescing).
+    pub vector_chunks_read: usize,
     /// Whether leaf routing used the centroid graph initially.
     pub used_centroid_graph: bool,
     /// Whether a stale centroid graph fell back to tree routing mid-query.

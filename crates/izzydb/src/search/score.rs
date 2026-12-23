@@ -400,6 +400,7 @@ pub(crate) fn score_leaf_view(
     allowed_slots: Option<&[u64]>,
     ctx: &mut LeafScoreContext<'_>,
     candidates: &mut Vec<LeafCandidate>,
+    mut ex1_candidates_refined: Option<&mut usize>,
 ) -> Result<()> {
     let dim = ctx.dim;
     let padded_dim = ctx.padded_dim;
@@ -504,6 +505,9 @@ pub(crate) fn score_leaf_view(
                 } else if ex_scale <= 0.0 {
                     (hit.dist, hit.lower_bound)
                 } else {
+                    if let Some(count) = ex1_candidates_refined.as_deref_mut() {
+                        *count += 1;
+                    }
                     view.slot_code_words_into(slot, &mut c1_buf);
                     view.ex_code_words_into(slot, rabitq_words, &mut ex_buf);
                     simd::refine_ex1_candidate(
@@ -635,6 +639,7 @@ pub(crate) fn finalize_candidates(
         dim,
         metric,
         None,
+        None,
         false,
     )
 }
@@ -686,6 +691,7 @@ fn score_exact_wave(
     metric: DistanceMetric,
     k: usize,
     heap: &mut BinaryHeap<ExactHit>,
+    vector_chunks_read: Option<&mut usize>,
 ) -> Result<()> {
     let visit = |idx: usize, opt_vb: Option<VectorBytes<'_>>| -> Result<()> {
         let row_id = rows[idx];
@@ -706,7 +712,20 @@ fn score_exact_wave(
         Ok(())
     };
     if let Some(snap) = seg_snap {
-        storage.visit_vectors_pinned_with_snapshot(snap, rows, visit)
+        storage.visit_vectors_pinned_with_snapshot_counted(
+            snap,
+            rows,
+            visit,
+            vector_chunks_read,
+        )
+    } else if vector_chunks_read.is_some() {
+        let snap = storage.segment_snapshot();
+        storage.visit_vectors_pinned_with_snapshot_counted(
+            &snap,
+            rows,
+            visit,
+            vector_chunks_read,
+        )
     } else {
         storage.visit_vectors_pinned(rows, visit)
     }
@@ -727,6 +746,7 @@ pub(crate) fn finalize_candidates_counted(
     dim: usize,
     metric: DistanceMetric,
     exact_vectors_read: Option<&mut usize>,
+    vector_chunks_read: Option<&mut usize>,
     already_deduped: bool,
 ) -> Result<Vec<(RowId, f32)>> {
     if k == 0 {
@@ -758,7 +778,17 @@ pub(crate) fn finalize_candidates_counted(
         *count += rows.len();
     }
     let mut heap: BinaryHeap<ExactHit> = BinaryHeap::with_capacity(k.min(rows.len()));
-    score_exact_wave(storage, seg_snap, q, &rows, dim, metric, k, &mut heap)?;
+    score_exact_wave(
+        storage,
+        seg_snap,
+        q,
+        &rows,
+        dim,
+        metric,
+        k,
+        &mut heap,
+        vector_chunks_read,
+    )?;
 
     let mut results: Vec<(RowId, f32)> = heap
         .drain()
@@ -1157,6 +1187,7 @@ mod tests {
             4,
             DistanceMetric::L2Squared,
             Some(&mut exact_read),
+            None,
             false,
         )
         .unwrap();
@@ -1194,6 +1225,7 @@ mod tests {
             4,
             DistanceMetric::L2Squared,
             Some(&mut exact_read),
+            None,
             false,
         )
         .unwrap();
@@ -1214,6 +1246,7 @@ mod tests {
             4,
             DistanceMetric::L2Squared,
             Some(&mut zero_read),
+            None,
             false,
         )
         .unwrap();
@@ -1247,6 +1280,7 @@ mod tests {
             4,
             DistanceMetric::L2Squared,
             Some(&mut exact_read),
+            None,
             false,
         )
         .unwrap();
