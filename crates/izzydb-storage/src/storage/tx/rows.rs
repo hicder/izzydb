@@ -8,7 +8,6 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_rabitq::{EncodeScratch, RabitqQuantizer};
 
 use crate::codec::{SEG_FLAG_HAS_VECTORS, SegmentState, column_key};
-use crate::node::{decode_f32_into, decode_f32_slice};
 use crate::rabitq_chunks::RabitqChunkBuilder;
 use crate::vector_chunks::{VectorChunkBuilder, VectorChunkView};
 
@@ -170,11 +169,11 @@ impl <'a> TxContext<'a> {
             else {
                 return Ok(None);
             };
-            let view = VectorChunkView::parse(blob, self.storage.dim)?;
-            let Some(vbytes) = view.vector_bytes(row.vector_chunk_slot()) else {
+            let view = VectorChunkView::parse(blob, self.storage.dim, self.storage.vector_dtype)?;
+            let Some(vb) = view.vector_view(row.vector_chunk_slot()) else {
                 return Ok(None);
             };
-            return Ok(Some(decode_f32_slice(vbytes, self.storage.dim)?));
+            return Ok(Some(vb.decode_f32(self.storage.dim)?));
         }
         self.storage.get_vector(row)
     }
@@ -205,7 +204,8 @@ impl <'a> TxContext<'a> {
         let expected_bytes = dim * 4;
         let window_rows = (64 * VECTOR_CHUNK_SIZE) as u32;
         let mut chunks_written = 0usize;
-        let mut builder = VectorChunkBuilder::new(dim);
+        let mut builder =
+            VectorChunkBuilder::new(dim, self.storage.vector_dtype);
         let mut win_start = 0u32;
 
         while win_start < meta.row_count {
@@ -239,7 +239,7 @@ impl <'a> TxContext<'a> {
                                     bytes.len()
                                 )));
                             }
-                            builder.push_present_bytes(bytes);
+                            builder.push_present_f32_bytes(bytes);
                         }
                         None => builder.push_absent(),
                     }
@@ -315,10 +315,11 @@ impl <'a> TxContext<'a> {
                 let Some(blob) = self.dirty_vector_chunks.get(&(seg, vc)) else {
                     continue;
                 };
-                let view = VectorChunkView::parse(blob, dim)?;
+                let view =
+                    VectorChunkView::parse(blob, dim, self.storage.vector_dtype)?;
                 for s in 0..view.chunk_len() {
-                    if let Some(vb) = view.vector_bytes(s) {
-                        decode_f32_into(vb, &mut tmp)?;
+                    if let Some(vb) = view.vector_view(s) {
+                        vb.decode_f32_into(dim, &mut tmp)?;
                         for (acc, &v) in mean.iter_mut().zip(tmp.iter()) {
                             *acc += v as f64;
                         }
@@ -355,13 +356,17 @@ impl <'a> TxContext<'a> {
                 if vc != cur_vc {
                     cur_vc = vc;
                     cur_view = match self.dirty_vector_chunks.get(&(seg, vc)) {
-                        Some(blob) => Some(VectorChunkView::parse(blob, dim)?),
+                        Some(blob) => Some(VectorChunkView::parse(
+                            blob,
+                            dim,
+                            self.storage.vector_dtype,
+                        )?),
                         None => None,
                     };
                 }
                 let vslot = (local % vchunk_rows) as usize;
-                if let Some(vb) = cur_view.and_then(|v| v.vector_bytes(vslot)) {
-                    decode_f32_into(vb, &mut vec_buf)?;
+                if let Some(vb) = cur_view.and_then(|v| v.vector_view(vslot)) {
+                    vb.decode_f32_into(dim, &mut vec_buf)?;
                     let (res_norm_sq, vl, delta) = quantizer.encode_4bit_into(
                         &vec_buf,
                         &ref_vec,
@@ -409,13 +414,17 @@ impl <'a> TxContext<'a> {
                                 "missing vector chunk for sealed {row:?} in tx"
                             ))
                         })?;
-                    let view = VectorChunkView::parse(blob, dim)?;
-                    let vbytes = view.vector_bytes(row.vector_chunk_slot()).ok_or_else(|| {
+                    let view = VectorChunkView::parse(
+                        blob,
+                        dim,
+                        self.storage.vector_dtype,
+                    )?;
+                    let vb = view.vector_view(row.vector_chunk_slot()).ok_or_else(|| {
                         TreeError::CorruptedData(format!(
                             "missing vector {row:?} in sealed tx chunk"
                         ))
                     })?;
-                    decode_f32_into(vbytes, &mut out[slot * dim..(slot + 1) * dim])?;
+                    vb.decode_f32_into(dim, &mut out[slot * dim..(slot + 1) * dim])?;
                 }
                 None => missing.push((row, slot)),
             }
@@ -423,19 +432,12 @@ impl <'a> TxContext<'a> {
         if !missing.is_empty() {
             missing.sort_unstable_by_key(|&(row, _)| row);
             let sorted_ids: Vec<RowId> = missing.iter().map(|&(row, _)| row).collect();
-            let expected_bytes = dim * 4;
-            self.storage.visit_vectors_pinned(&sorted_ids, |idx, opt_slice| {
+            self.storage.visit_vectors_pinned(&sorted_ids, |idx, opt_vb| {
                 let (row, slot) = missing[idx];
-                let slice = opt_slice.ok_or_else(|| {
+                let vb = opt_vb.ok_or_else(|| {
                     TreeError::CorruptedData(format!("missing vector {row:?} in vector storage"))
                 })?;
-                if slice.len() != expected_bytes {
-                    return Err(TreeError::CorruptedData(format!(
-                        "vector {row:?} expected {expected_bytes} bytes, got {}",
-                        slice.len()
-                    )));
-                }
-                decode_f32_into(slice, &mut out[slot * dim..(slot + 1) * dim])
+                vb.decode_f32_into(dim, &mut out[slot * dim..(slot + 1) * dim])
             })?;
         }
         Ok(out)

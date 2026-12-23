@@ -19,8 +19,9 @@ pub use leaf_attrs::{
 };
 pub use node::{
     AnnMeta, CentroidGraph, FlatCentroidTree, FlatInternalSlice, FlatNodeView, LeafNodeView,
-    PackedInternalNode, PackedLeafNode, TreeMeta, borrow_f32_slice, decode_f32_into,
-    decode_f32_slice, encode_f32_slice,
+    PackedInternalNode, PackedLeafNode, TreeMeta, borrow_f32_slice, decode_f16_into,
+    decode_f16_slice, decode_f32_into, decode_f32_slice, decode_vector_storage_into,
+    decode_vector_storage_slice, encode_f16_slice, encode_f32_slice,
 };
 pub use rabitq_chunks::{
     RABITQ_MASK_BYTES, RabitqChunkBuilder, RabitqChunkView, rabitq_slot_stride,
@@ -36,4 +37,4 @@ pub use storage::{
     SegmentTable, SegmentTableSnapshot, Storage, StorageBatch, TxContext, ZoneTable, cf_options_for,
     default_sst_block_cache, doc_key, encode_count, node_key, tagged_key, tagged_vec,
 };
-pub use vector_chunks::{VectorChunkBuilder, VectorChunkView};
+pub use vector_chunks::{VectorBytes, VectorChunkBuilder, VectorChunkView};

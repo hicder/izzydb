@@ -191,10 +191,14 @@ pub(super) fn bulk_append_checked(
                 }
             }
         }
+        let mut vec_buf = vec![0.0f32; dim];
         for chunk in existing_rows.chunks(4096) {
-            col.storage().visit_vectors_pinned(chunk, |i, opt_slice| {
-                if let Some(slice) = opt_slice {
-                    combined_writer.write_all(slice).map_err(map_io)?;
+            col.storage().visit_vectors_pinned(chunk, |i, opt_vb| {
+                if let Some(vb) = opt_vb {
+                    vb.decode_f32_into(dim, &mut vec_buf)?;
+                    combined_writer
+                        .write_all(bytemuck::cast_slice::<f32, u8>(&vec_buf))
+                        .map_err(map_io)?;
                     rebuild_entries.push(VecEntry {
                         row_id: chunk[i],
                         vec_idx: next_vec_idx,
@@ -280,6 +284,7 @@ pub(super) fn bulk_append_checked(
                         &quantizer,
                         dim,
                         &mut scratch,
+                        vcfg.rabitq_bits,
                     );
                     (leaf.leaf_id, packed)
                 })
@@ -352,6 +357,13 @@ pub(super) fn bulk_append_checked(
         num_new_segs,
         has_vectors,
         config.collection.vector.as_ref().map_or(0, |v| v.dim),
+        config
+            .collection
+            .vector
+            .as_ref()
+            .map_or(izzydb::config::VectorStorageDtype::F32, |v| {
+                v.vector_storage_dtype
+            }),
         seg_rabitq_ctx.as_ref().map(|(q, r)| (q, r.as_slice())),
         &existing_fts_terms,
         existing_fts_meta.next_term_id,

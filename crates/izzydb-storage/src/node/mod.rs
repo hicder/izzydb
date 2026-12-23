@@ -17,19 +17,27 @@ pub use leaf_view::*;
 pub use meta::*;
 
 
-const META_LEN: usize = 60;
-const META_LEN_V1: usize = 51;
+const META_LEN: usize = 61;
 const INTERNAL_HEADER_LEN: usize = 24;
 const LEAF_HEADER_LEN: usize = 24;
 
 /// On-disk version of [`PackedLeafNode`](crate::node::PackedLeafNode) written by `encode`.
 ///
-/// v4 (Fastscan) stores 32-wide transposed-nibble codes plus a stored per-slot
-/// `f_error` array; v3 blobs remain readable (see [`LEAF_FORMAT_VERSION_V3`]).
-pub const LEAF_FORMAT_VERSION: u8 = 4;
+/// v5 (compact Fastscan) stores compact segment-run or raw `row_ids`, `f16`/`f32`
+/// per-slot factors and centroids, and optional 2-bit extended RaBitQ `ex_codes` +
+/// `ex_scales`; legacy v3/v4 blobs are not readable.
+pub const LEAF_FORMAT_VERSION: u8 = 5;
 
-/// Previous leaf format (8-wide tiled 1-bit codes, no stored `f_error`); still readable.
-pub const LEAF_FORMAT_VERSION_V3: u8 = 3;
+/// Header flag bit: `row_ids` are stored raw as `[u64; padded_slots]` instead of compact runs.
+pub const LEAF_FLAG_ROW_IDS_RAW: u8 = 0x02;
+/// Header flag bit: per-slot factors (`res_norm_sqs`, `scales`, `f_errors`, `ex_scales`)
+/// are stored as `f32` instead of `f16`.
+pub const LEAF_FLAG_FACTORS_F32: u8 = 0x04;
+/// Header flag bit: optional 2-bit extended RaBitQ `ex_codes` + `ex_scales` sections follow
+/// the rotated centroid.
+pub const LEAF_FLAG_HAS_EX_CODES: u8 = 0x08;
+/// Header flag bit: `centroid` and `rotated_centroid` are stored as `f32` instead of `f16`.
+pub const LEAF_FLAG_CENTROIDS_F32: u8 = 0x10;
 
 /// On-disk version of [`PackedInternalNode`](crate::node::PackedInternalNode).
 pub const INTERNAL_FORMAT_VERSION: u8 = 3;

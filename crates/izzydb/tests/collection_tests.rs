@@ -17,6 +17,8 @@ fn small_collection_config(
     let tree = TreeConfig {
         dim,
         metric,
+        vector_storage_dtype: Default::default(),
+        rabitq_bits: 1,
         min_internal_fanout: 2,
         max_internal_fanout: 5,
         min_leaf_size: 2,
@@ -331,6 +333,8 @@ fn test_false_positive_cluster_pruning_and_dynamic_expansion() {
     let tree = TreeConfig {
         dim: 8,
         metric: DistanceMetric::L2Squared,
+        vector_storage_dtype: Default::default(),
+        rabitq_bits: 1,
         min_internal_fanout: 2,
         max_internal_fanout: 5,
         min_leaf_size: 2,

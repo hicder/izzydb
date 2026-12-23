@@ -1,16 +1,15 @@
 //! Leaf scoring, candidate finalization, and top-k selection.
 
-use crate::simd::{self, LeafCandidate};
+use crate::simd::{self, FastscanSlotCandidate, LeafCandidate};
 use izzydb_core::config::{DistanceMetric, NodeId, RowId, TreeConfig};
 use izzydb_core::error::{Result, TreeError};
-use izzydb_core::metric::{dot_product, l2_squared, search_distance_bytes};
+use izzydb_core::metric::{dot_product, l2_squared};
 use izzydb_rabitq::{
     Quantized4BitQuery, QuantizedQueryMeta, QueryScratch, RabitqQuantizer, pack_4bit_query,
-    pack_query_bits_from_diff_bytes_into, pack_query_bits_into, pack_query_values,
-    pack_query_values_from_diff_bytes,
+    pack_query_bits_into, pack_query_values, pack_query_values_from_diff_f32,
 };
 use izzydb_storage::node::{LeafNodeView, PackedInternalNode};
-use izzydb_storage::{DBPinnableSlice, SegmentTableSnapshot, Storage};
+use izzydb_storage::{DBPinnableSlice, SegmentTableSnapshot, Storage, VectorBytes};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -357,34 +356,43 @@ pub(crate) fn parse_leaf_views<'a>(
     Ok(views)
 }
 
-pub(crate) struct LeafScoreContext<'a> {
-    pub q: &'a [f32],
-    pub scratch: &'a mut QueryScratch,
-    pub dot_q_meta: Option<QuantizedQueryMeta>,
-    pub inv_sqrt_padded_dim: f32,
-    pub padded_dim: usize,
-    pub rabitq_words: usize,
-    pub metric: DistanceMetric,
-    /// When set, candidates whose RaBitQ lower bound (`est - f_error * g_error`) exceeds this
-    /// threshold are pruned at leaf-scan time instead of materializing into the candidate pool.
-    pub prune_threshold: Option<f32>,
-}
-
-/// Fill `rot_diff` with `rot_q - rot_c` from the leaf's pre-rotated centroid bytes.
+/// Precomputed query state shared by every leaf scored during one search.
 ///
-/// Fastscan v4 scoring consumes the rotated query residual directly and does not build the v3
-/// bit-planes, so the residual must be materialized explicitly for every v4 leaf.
-#[inline]
-fn fill_rot_diff_from_centroid_bytes(rot_q: &[f32], rot_c_bytes: &[u8], rot_diff: &mut Vec<f32>) {
-    debug_assert_eq!(rot_q.len() * 4, rot_c_bytes.len());
-    rot_diff.resize(rot_q.len(), 0.0);
-    for ((d, &q), chunk) in rot_diff
-        .iter_mut()
-        .zip(rot_q.iter())
-        .zip(rot_c_bytes.as_chunks::<4>().0.iter())
-    {
-        *d = q - f32::from_le_bytes(*chunk);
-    }
+/// Owns the rotated query scratch, the optional prune threshold, and reusable per-leaf
+/// buffers so [`score_leaf_view`] avoids per-leaf heap allocation.
+///
+/// ```text
+/// let mut ctx = LeafScoreContext {
+///     q: &query, dim, padded_dim, rabitq_words, scratch: &mut scratch,
+///     inv_sqrt_padded_dim: quantizer.inv_sqrt_padded_dim(), metric,
+///     prune_threshold: None, code_buf: Vec::new(), ex_code_buf: Vec::new(),
+///     slot_hits: Vec::new(),
+/// };
+/// ```
+pub(crate) struct LeafScoreContext<'a> {
+    /// Original query vector (`dim` components, prepared for the metric).
+    pub q: &'a [f32],
+    /// Reusable query scratch (rotated query, query values, centroid decode buffers).
+    pub scratch: &'a mut QueryScratch,
+    /// `1 / sqrt(padded_dim)` query scaling factor.
+    pub inv_sqrt_padded_dim: f32,
+    /// Vector dimensionality (`config.dim`).
+    pub dim: usize,
+    /// Padded dimension (`quantizer.padded_dim()`).
+    pub padded_dim: usize,
+    /// Number of 64-bit RaBitQ words per code.
+    pub rabitq_words: usize,
+    /// Distance metric of the collection.
+    pub metric: DistanceMetric,
+    /// When set, candidates whose lower bound exceeds this threshold are pruned at
+    /// leaf-scan time instead of joining the candidate pool.
+    pub prune_threshold: Option<f32>,
+    /// Reusable buffer for extracting 1-bit code words of a 2-bit refined slot.
+    pub code_buf: Vec<u64>,
+    /// Reusable buffer for extracting 2-bit extension code words of a refined slot.
+    pub ex_code_buf: Vec<u64>,
+    /// Reusable survivors buffer for the 2-bit refinement path.
+    pub slot_hits: Vec<FastscanSlotCandidate>,
 }
 
 pub(crate) fn score_leaf_view(
@@ -392,197 +400,144 @@ pub(crate) fn score_leaf_view(
     allowed_slots: Option<&[u64]>,
     ctx: &mut LeafScoreContext<'_>,
     candidates: &mut Vec<LeafCandidate>,
-) {
-    // Fastscan v4 leaves: 32-wide transposed-nibble scoring with stored per-slot
-    // `f_error` lower-bound pruning inside the kernel (no post-pass sqrt per candidate).
-    if view.format_version == izzydb_storage::node::LEAF_FORMAT_VERSION {
-        let (q_res_norm_sq, zero_res_dist, meta) = match ctx.metric {
-            DistanceMetric::L2Squared => {
-                let d2 = simd::l2_squared_bytes(ctx.q, view.centroid_bytes);
-                let meta = pack_query_values_from_diff_bytes(
-                    &ctx.scratch.rot_q,
-                    view.rotated_centroid_bytes,
-                    &mut ctx.scratch.q_values,
-                );
-                (d2, d2, meta)
-            }
-            DistanceMetric::Cosine => {
-                let d2 = simd::l2_squared_bytes(ctx.q, view.centroid_bytes);
-                let zero = (1.0 - simd::dot_product_bytes(ctx.q, view.centroid_bytes)).max(0.0);
-                let meta = pack_query_values_from_diff_bytes(
-                    &ctx.scratch.rot_q,
-                    view.rotated_centroid_bytes,
-                    &mut ctx.scratch.q_values,
-                );
-                (d2, zero, meta)
-            }
-            DistanceMetric::DotProduct => {
-                let zero = -simd::dot_product_bytes(ctx.q, view.centroid_bytes);
-                let meta = pack_query_values(&ctx.scratch.rot_q, &mut ctx.scratch.q_values);
-                (0.0, zero, meta)
-            }
-        };
-
-        // RaBitQ query error factor for this leaf (see `izzydb_rabitq::query_error_factor`).
-        let g_error = match ctx.metric {
-            DistanceMetric::DotProduct => izzydb_rabitq::query_error_factor(
-                &ctx.scratch.rot_q,
-                dot_product(ctx.q, ctx.q),
-                ctx.padded_dim,
-            ),
-            _ => izzydb_rabitq::query_error_factor(&[], q_res_norm_sq, ctx.padded_dim),
-        };
-        let params = simd::FastscanLeafScoreParams {
-            slot_cap: view.slot_cap,
-            padded_dim: ctx.padded_dim,
-            doc_ids_bytes: view.row_ids_bytes,
-            codes_bytes: view.codes_bytes,
-            res_norm_sqs_bytes: view.res_norm_sqs_bytes,
-            scales_bytes: view.scales_bytes,
-            code_popcounts_bytes: view.code_popcounts_bytes,
-            popcount_u32: view.popcount_u32,
-            f_errors_bytes: view.f_errors_bytes,
-            q_values: &ctx.scratch.q_values,
-            vl: meta.vl,
-            delta: meta.delta,
-            sum_q: meta.sum_q,
-            inv_sqrt_padded_dim: ctx.inv_sqrt_padded_dim,
-            q_res_norm_sq,
-            zero_res_dist,
-            metric: ctx.metric,
-            g_error,
-            prune_threshold: ctx.prune_threshold,
-        };
-        simd::score_leaf_fastscan_masked(&params, allowed_slots, candidates);
-        return;
-    }
-
-    // Legacy v3 leaves: build 4 bit-planes from `rot_q - rot_c` and score with the
-    // popcount kernel, then apply per-slot `f_error` lower-bound pruning.
-    let (q_res_norm_sq, zero_res_dist, q_meta) = match ctx.metric {
+) -> Result<()> {
+    let dim = ctx.dim;
+    let padded_dim = ctx.padded_dim;
+    view.centroid_f32_into(dim, &mut ctx.scratch.centroid_f32)?;
+    let (q_res_norm_sq, zero_res_dist, meta) = match ctx.metric {
         DistanceMetric::L2Squared => {
-            let d2 = simd::l2_squared_bytes(ctx.q, view.centroid_bytes);
-            let meta = pack_query_bits_from_diff_bytes_into(
+            let d2 = l2_squared(ctx.q, &ctx.scratch.centroid_f32);
+            view.rotated_centroid_f32_into(
+                padded_dim,
+                &mut ctx.scratch.rotated_centroid_f32,
+            )?;
+            let meta = pack_query_values_from_diff_f32(
                 &ctx.scratch.rot_q,
-                view.rotated_centroid_bytes,
-                &mut ctx.scratch.rot_diff,
-                &mut ctx.scratch.planes,
+                &ctx.scratch.rotated_centroid_f32,
+                &mut ctx.scratch.q_values,
             );
             (d2, d2, meta)
         }
         DistanceMetric::Cosine => {
-            let d2 = simd::l2_squared_bytes(ctx.q, view.centroid_bytes);
-            let zero = (1.0 - simd::dot_product_bytes(ctx.q, view.centroid_bytes)).max(0.0);
-            let meta = pack_query_bits_from_diff_bytes_into(
+            let d2 = l2_squared(ctx.q, &ctx.scratch.centroid_f32);
+            let zero = (1.0 - dot_product(ctx.q, &ctx.scratch.centroid_f32)).max(0.0);
+            view.rotated_centroid_f32_into(
+                padded_dim,
+                &mut ctx.scratch.rotated_centroid_f32,
+            )?;
+            let meta = pack_query_values_from_diff_f32(
                 &ctx.scratch.rot_q,
-                view.rotated_centroid_bytes,
-                &mut ctx.scratch.rot_diff,
-                &mut ctx.scratch.planes,
+                &ctx.scratch.rotated_centroid_f32,
+                &mut ctx.scratch.q_values,
             );
             (d2, zero, meta)
         }
         DistanceMetric::DotProduct => {
-            let zero = -simd::dot_product_bytes(ctx.q, view.centroid_bytes);
-            (0.0, zero, ctx.dot_q_meta.unwrap())
+            let zero = -dot_product(ctx.q, &ctx.scratch.centroid_f32);
+            let meta = pack_query_values(&ctx.scratch.rot_q, &mut ctx.scratch.q_values);
+            (0.0, zero, meta)
         }
     };
-
-    // The AVX-512 in-register diff-pack fast path (dim 65..=128) leaves `rot_diff` empty;
-    // materialize it here so `g_error` is computed from real values.
-    if ctx.scratch.rot_diff.len() != ctx.padded_dim {
-        fill_rot_diff_from_centroid_bytes(
-            &ctx.scratch.rot_q,
-            view.rotated_centroid_bytes,
-            &mut ctx.scratch.rot_diff,
-        );
-    }
 
     // RaBitQ query error factor for this leaf (see `izzydb_rabitq::query_error_factor`).
     let g_error = match ctx.metric {
         DistanceMetric::DotProduct => izzydb_rabitq::query_error_factor(
             &ctx.scratch.rot_q,
             dot_product(ctx.q, ctx.q),
-            ctx.padded_dim,
+            padded_dim,
         ),
-        _ => izzydb_rabitq::query_error_factor(
-            &ctx.scratch.rot_diff,
-            q_res_norm_sq,
-            ctx.padded_dim,
-        ),
+        _ => izzydb_rabitq::query_error_factor(&[], q_res_norm_sq, padded_dim),
     };
-    let dist_err_scale = match ctx.metric {
-        DistanceMetric::L2Squared => 2.0,
-        _ => 1.0,
+    let params = simd::FastscanLeafScoreParams {
+        slot_cap: view.slot_cap,
+        padded_dim,
+        row_ids: view.row_ids(),
+        codes_bytes: view.codes_bytes,
+        res_norm_sqs_bytes: view.res_norm_sqs_bytes,
+        scales_bytes: view.scales_bytes,
+        f_errors_bytes: view.f_errors_bytes,
+        factors_f16: !view.factors_f32(),
+        q_values: &ctx.scratch.q_values,
+        vl: meta.vl,
+        delta: meta.delta,
+        sum_q: meta.sum_q,
+        inv_sqrt_padded_dim: ctx.inv_sqrt_padded_dim,
+        q_res_norm_sq,
+        zero_res_dist,
+        metric: ctx.metric,
+        g_error,
+        prune_threshold: ctx.prune_threshold,
     };
-
-    // Score into a scratch buffer so each candidate can be annotated with its RaBitQ lower
-    // bound (from its slot's stored factors) and pruned before joining the candidate pool.
-    // All scoring kernels push candidates in ascending slot order, masked or not.
-    let mut tmp: Vec<LeafCandidate> = Vec::new();
-    simd::score_leaf_rabitq_masked(
-        &simd::RabitqLeafScoreParams {
-            slot_cap: view.slot_cap,
-            rabitq_words: ctx.rabitq_words,
-            popcount_u32: view.popcount_u32,
-            doc_ids_bytes: view.row_ids_bytes,
-            codes_bytes: view.codes_bytes,
-            code_popcounts_bytes: view.code_popcounts_bytes,
-            res_norm_sqs_bytes: view.res_norm_sqs_bytes,
-            scales_bytes: view.scales_bytes,
-            q0: &ctx.scratch.planes[0],
-            q1: &ctx.scratch.planes[1],
-            q2: &ctx.scratch.planes[2],
-            q3: &ctx.scratch.planes[3],
-            vl: q_meta.vl,
-            delta: q_meta.delta,
-            sum_q: q_meta.sum_q,
-            inv_sqrt_padded_dim: ctx.inv_sqrt_padded_dim,
-            q_res_norm_sq,
-            zero_res_dist,
-            metric: ctx.metric,
-        },
-        allowed_slots,
-        &mut tmp,
-    );
-    if tmp.is_empty() {
-        return;
-    }
-    if g_error <= 0.0 {
-        candidates.append(&mut tmp);
-        return;
-    }
-    let read_f32 = |bytes: &[u8], slot: usize| -> f32 {
-        f32::from_le_bytes(bytes[slot * 4..slot * 4 + 4].try_into().unwrap())
-    };
-    let mut slot_iter: Box<dyn Iterator<Item = usize>> = match allowed_slots {
-        Some(mask) => Box::new(
-            (0..view.slot_cap).filter(move |&s| (mask[s >> 6] >> (s & 63)) & 1 != 0),
-        ),
-        None => Box::new(0..view.slot_cap),
-    };
-    for mut cand in tmp {
-        let Some(slot) = slot_iter.next() else {
-            candidates.push(cand);
-            continue;
-        };
-        debug_assert_eq!(cand.doc_id, view.row_id(slot).raw());
-        let f_error = izzydb_rabitq::error_factor_from_factors(
-            read_f32(view.res_norm_sqs_bytes, slot),
-            read_f32(view.scales_bytes, slot),
-            ctx.padded_dim,
-        );
-        let mut lb = cand.dist - dist_err_scale * f_error * g_error;
-        if ctx.metric != DistanceMetric::DotProduct {
-            lb = lb.max(0.0);
+    if view.has_ex_codes() {
+        let mut slot_hits = std::mem::take(&mut ctx.slot_hits);
+        slot_hits.clear();
+        simd::score_leaf_fastscan_slots_masked(&params, allowed_slots, &mut slot_hits);
+        if !slot_hits.is_empty() {
+            let uses_rot_diff = ctx.metric != DistanceMetric::DotProduct;
+            if uses_rot_diff {
+                ctx.scratch.rot_diff.clear();
+                for (&q, &c) in ctx
+                    .scratch
+                    .rot_q
+                    .iter()
+                    .zip(ctx.scratch.rotated_centroid_f32.iter())
+                {
+                    ctx.scratch.rot_diff.push(q - c);
+                }
+            }
+            let rabitq_words = ctx.rabitq_words;
+            let mut c1_buf = std::mem::take(&mut ctx.code_buf);
+            let mut ex_buf = std::mem::take(&mut ctx.ex_code_buf);
+            c1_buf.resize(rabitq_words, 0);
+            ex_buf.resize(rabitq_words, 0);
+            let rot_slice: &[f32] = if uses_rot_diff {
+                &ctx.scratch.rot_diff
+            } else {
+                &ctx.scratch.rot_q
+            };
+            for hit in slot_hits.iter() {
+                let slot = hit.slot as usize;
+                let res_norm_sq = view.res_norm_sq(slot);
+                let ex_scale = view.ex_scale(slot);
+                let (dist, lb) = if res_norm_sq <= 0.0 {
+                    (zero_res_dist, zero_res_dist)
+                } else if ex_scale <= 0.0 {
+                    (hit.dist, hit.lower_bound)
+                } else {
+                    view.slot_code_words_into(slot, &mut c1_buf);
+                    view.ex_code_words_into(slot, rabitq_words, &mut ex_buf);
+                    simd::refine_ex1_candidate(
+                        &c1_buf,
+                        &ex_buf,
+                        rot_slice,
+                        meta.sum_q,
+                        res_norm_sq,
+                        ex_scale,
+                        q_res_norm_sq,
+                        zero_res_dist,
+                        g_error,
+                        ctx.metric,
+                    )
+                };
+                if let Some(t) = ctx.prune_threshold
+                    && lb > t
+                {
+                    continue;
+                }
+                candidates.push(LeafCandidate {
+                    doc_id: view.row_id(slot).raw(),
+                    dist,
+                    lower_bound: lb,
+                });
+            }
+            ctx.code_buf = c1_buf;
+            ctx.ex_code_buf = ex_buf;
         }
-        cand.lower_bound = lb;
-        if let Some(t) = ctx.prune_threshold
-            && lb > t
-        {
-            continue;
-        }
-        candidates.push(cand);
+        ctx.slot_hits = slot_hits;
+    } else {
+        simd::score_leaf_fastscan_masked(&params, allowed_slots, candidates);
     }
+    Ok(())
 }
 
 pub(crate) fn score_exact_vectors(
@@ -627,20 +582,13 @@ fn score_exact_chunk(
     dim: usize,
     metric: DistanceMetric,
 ) -> Result<Vec<(RowId, f32)>> {
-    let expected_bytes = dim * 4;
     let mut exact = Vec::with_capacity(sorted_rows.len());
-    storage.visit_vectors_pinned(sorted_rows, |idx, opt_slice| {
+    storage.visit_vectors_pinned(sorted_rows, |idx, opt_vb| {
         let row_id = sorted_rows[idx];
-        let slice = opt_slice.ok_or_else(|| {
+        let vb = opt_vb.ok_or_else(|| {
             TreeError::CorruptedData(format!("missing vector {row_id:?} in vector storage"))
         })?;
-        if slice.len() != expected_bytes {
-            return Err(TreeError::CorruptedData(format!(
-                "vector {row_id:?} expected {expected_bytes} bytes, got {}",
-                slice.len()
-            )));
-        }
-        exact.push((row_id, search_distance_bytes(metric, q, slice)));
+        exact.push((row_id, vb.distance(metric, q, dim)?));
         Ok(())
     })?;
     Ok(exact)
@@ -739,21 +687,14 @@ fn score_exact_wave(
     k: usize,
     heap: &mut BinaryHeap<ExactHit>,
 ) -> Result<()> {
-    let expected_bytes = dim * 4;
-    let visit = |idx: usize, opt_slice: Option<&[u8]>| -> Result<()> {
+    let visit = |idx: usize, opt_vb: Option<VectorBytes<'_>>| -> Result<()> {
         let row_id = rows[idx];
-        let slice = opt_slice.ok_or_else(|| {
+        let vb = opt_vb.ok_or_else(|| {
             TreeError::CorruptedData(format!("missing vector {row_id:?} in vector storage"))
         })?;
-        if slice.len() != expected_bytes {
-            return Err(TreeError::CorruptedData(format!(
-                "vector {row_id:?} expected {expected_bytes} bytes, got {}",
-                slice.len()
-            )));
-        }
         let item = ExactHit {
             row: row_id,
-            dist: search_distance_bytes(metric, q, slice),
+            dist: vb.distance(metric, q, dim)?,
         };
         if heap.len() < k {
             heap.push(item);
@@ -1223,8 +1164,8 @@ mod tests {
             got,
             vec![(rows[0], 0.0), (rows[1], 1.0), (rows[2], 4.0)]
         );
-        // Wave 1 always reads 32; only the last candidate (lower_bound = 0.0) survives wave 2.
-        assert_eq!(exact_read, 33);
+        // The whole shortlist is fetched in one row-sorted MultiGet.
+        assert_eq!(exact_read, 40);
     }
 
     #[test]

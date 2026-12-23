@@ -23,8 +23,8 @@ use izzydb::metric::l2_squared;
 use izzydb::node::{LeafNodeView, PackedLeafNode};
 use izzydb::rabitq::{
     EncodeScratch, FastscanLeafScoreParams, RabitqLeafScoreParams, RabitqQuantizer,
-    error_factor_from_factors, pack_query_bits_from_diff_bytes_into, pack_query_values,
-    query_error_factor, score_leaf_fastscan_masked, score_leaf_rabitq_masked,
+    error_factor_from_factors, pack_query_bits_into, pack_query_values, query_error_factor,
+    score_leaf_fastscan_masked, score_leaf_rabitq_masked,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -69,6 +69,7 @@ fn main() {
         &quantizer,
         dim,
         &mut scratch,
+        1,
     );
     // Encoded leaf is v4; the view exposes transposed codes + stored f_errors.
     let bytes = leaf.encode(dim, padded_dim, words);
@@ -78,44 +79,53 @@ fn main() {
     // Query state.
     let mut rot_q = Vec::new();
     quantizer.rotate_into(&query, &mut rot_q);
-    let rot_c_bytes: Vec<u8> = leaf
-        .rotated_centroid
+    let rot_diff: Vec<f32> = rot_q
         .iter()
-        .flat_map(|f| f.to_le_bytes())
+        .zip(leaf.rotated_centroid.iter())
+        .map(|(q, c)| q - c)
         .collect();
-    let mut rot_diff = Vec::new();
     let mut planes = std::array::from_fn(|_| vec![0u64; words]);
-    let meta = pack_query_bits_from_diff_bytes_into(&rot_q, &rot_c_bytes, &mut rot_diff, &mut planes);
+    let meta = pack_query_bits_into(&rot_diff, &mut planes);
     let q_res_norm_sq = l2_squared(&query, &centroid);
     let g_error = query_error_factor(&rot_diff, q_res_norm_sq, padded_dim);
-    // The AVX-512 in-register diff pack may leave rot_diff empty; materialize it.
-    if rot_diff.len() != padded_dim {
-        rot_diff = rot_q
-            .iter()
-            .zip(leaf.rotated_centroid.iter())
-            .map(|(q, c)| q - c)
-            .collect();
-    }
     let mut q_values = vec![0u8; padded_dim];
     let fastscan_meta = pack_query_values(&rot_diff, &mut q_values);
     assert!((fastscan_meta.vl - meta.vl).abs() < 1e-6);
     assert!((fastscan_meta.delta - meta.delta).abs() < 1e-6);
 
-    // v3 baseline params over the in-memory 8-wide tiled layout (LE bytes).
+    // 8-wide popcount baseline params over the in-memory tiled layout (LE bytes).
     #[cfg(target_endian = "little")]
-    let (v3_doc_bytes, v3_code_bytes, v3_pop_bytes, v3_res_bytes, v3_scale_bytes) = (
-        leaf.row_ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
-        leaf.codes.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
-        leaf.code_popcounts
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<u8>>(),
-        leaf.res_norm_sqs
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<u8>>(),
-        leaf.scales.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
-    );
+    let (v3_doc_bytes, v3_code_bytes, v3_pop_bytes, v3_res_bytes, v3_scale_bytes) = {
+        let padded_slots = view.slot_cap.next_multiple_of(8);
+        let mut pops = Vec::with_capacity(padded_slots);
+        for slot in 0..padded_slots {
+            let mut pc = 0u32;
+            for w in 0..words {
+                pc += leaf.entry_code_word(slot, w, words).count_ones();
+            }
+            pops.push(pc);
+        }
+        // Match the v5 leaf's stored (f16-decoded) factors for a tight estimate parity check.
+        let res_stored: Vec<f32> = (0..padded_slots)
+            .map(|slot| view.res_norm_sq(slot))
+            .collect();
+        let scale_stored: Vec<f32> = (0..padded_slots)
+            .map(|slot| view.scale(slot))
+            .collect();
+        (
+            leaf.row_ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+            leaf.codes.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+            pops.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+            res_stored
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+            scale_stored
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+    };
     #[cfg(target_endian = "little")]
     let v3_params = RabitqLeafScoreParams {
         slot_cap: view.slot_cap,
@@ -142,13 +152,12 @@ fn main() {
     let fastscan_params = FastscanLeafScoreParams {
         slot_cap: view.slot_cap,
         padded_dim,
-        doc_ids_bytes: view.row_ids_bytes,
+        row_ids: view.row_ids(),
         codes_bytes: view.codes_bytes,
         res_norm_sqs_bytes: view.res_norm_sqs_bytes,
         scales_bytes: view.scales_bytes,
-        code_popcounts_bytes: view.code_popcounts_bytes,
-        popcount_u32: view.popcount_u32,
         f_errors_bytes: view.f_errors_bytes,
+        factors_f16: !view.factors_f32(),
         q_values: &q_values,
         vl: fastscan_meta.vl,
         delta: fastscan_meta.delta,

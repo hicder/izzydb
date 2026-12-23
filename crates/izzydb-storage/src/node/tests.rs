@@ -1,7 +1,50 @@
-use izzydb_core::config::{DistanceMetric, RowId};
+use izzydb_core::config::{DistanceMetric, RowId, VectorStorageDtype};
+use izzydb_core::simd::{f16_bits_to_f32, f32_to_f16_bits, f32_to_f16_bits_ceil};
 use izzydb_rabitq::RabitqQuantizer;
 
 use super::*;
+
+fn assert_leaf_roundtrip(
+    leaf: &PackedLeafNode,
+    decoded: &PackedLeafNode,
+    bytes: &[u8],
+    dim: usize,
+    padded_dim: usize,
+    words: usize,
+) {
+    let view = LeafNodeView::parse(bytes, dim, padded_dim, words).unwrap();
+    assert_eq!(leaf.parent_id, decoded.parent_id);
+    assert_eq!(leaf.slot_cap, decoded.slot_cap);
+    assert_eq!(leaf.live_count, decoded.live_count);
+    assert_eq!(leaf.stale_hint, decoded.stale_hint);
+    assert_eq!(leaf.live_mask, decoded.live_mask);
+    assert_eq!(leaf.row_ids, decoded.row_ids);
+    assert_eq!(leaf.codes, decoded.codes);
+    assert_eq!(leaf.ex_codes, decoded.ex_codes);
+    assert_eq!(leaf.attr_block, decoded.attr_block);
+    if view.factors_f32() {
+        assert_eq!(leaf.res_norm_sqs, decoded.res_norm_sqs);
+        assert_eq!(leaf.scales, decoded.scales);
+        assert_eq!(leaf.ex_scales, decoded.ex_scales);
+    } else {
+        let to_f16 = |v: &[f32]| -> Vec<f32> {
+            v.iter().map(|&x| f16_bits_to_f32(f32_to_f16_bits(x))).collect()
+        };
+        assert_eq!(decoded.res_norm_sqs, to_f16(&leaf.res_norm_sqs));
+        assert_eq!(decoded.scales, to_f16(&leaf.scales));
+        assert_eq!(decoded.ex_scales, to_f16(&leaf.ex_scales));
+    }
+    if view.centroids_f32() {
+        assert_eq!(leaf.centroid, decoded.centroid);
+        assert_eq!(leaf.rotated_centroid, decoded.rotated_centroid);
+    } else {
+        let to_f16 = |v: &[f32]| -> Vec<f32> {
+            v.iter().map(|&x| f16_bits_to_f32(f32_to_f16_bits(x))).collect()
+        };
+        assert_eq!(decoded.centroid, to_f16(&leaf.centroid));
+        assert_eq!(decoded.rotated_centroid, to_f16(&leaf.rotated_centroid));
+    }
+}
 
 #[test]
 fn test_packed_leaf_node_insert_remove_roundtrip() {
@@ -15,9 +58,18 @@ fn test_packed_leaf_node_insert_remove_roundtrip() {
     let r20 = RowId::new(2, 20);
     let r40 = RowId::new(3, 40);
 
-    assert_eq!(leaf.upsert_entry(r30, None, 1.5, 2.0, &[0xAA], 4, words), 0);
-    assert_eq!(leaf.upsert_entry(r10, None, 0.5, 1.0, &[0x11], 2, words), 1);
-    assert_eq!(leaf.upsert_entry(r20, None, 2.5, 3.0, &[0x55], 4, words), 2);
+    assert_eq!(
+        leaf.upsert_entry(r30, None, 1.5, 2.0, &[0xAA], None, 0.0, 1, words),
+        0
+    );
+    assert_eq!(
+        leaf.upsert_entry(r10, None, 0.5, 1.0, &[0x11], None, 0.0, 1, words),
+        1
+    );
+    assert_eq!(
+        leaf.upsert_entry(r20, None, 2.5, 3.0, &[0x55], None, 0.0, 1, words),
+        2
+    );
     assert_eq!(leaf.slot_cap, 3);
     assert_eq!(leaf.live_count, 3);
 
@@ -26,7 +78,7 @@ fn test_packed_leaf_node_insert_remove_roundtrip() {
     assert_eq!(leaf, decoded);
 
     // Removing slot 1 (r10) keeps slot 0 (r30) and slot 2 (r20) untouched!
-    assert_eq!(leaf.remove_entry(r10, Some(1), words), Some(1));
+    assert_eq!(leaf.remove_entry(r10, Some(1), 1, words), Some(1));
     assert_eq!(leaf.live_count, 2);
     assert_eq!(leaf.slot_cap, 3);
     assert!(!leaf.is_live(1));
@@ -36,7 +88,10 @@ fn test_packed_leaf_node_insert_remove_roundtrip() {
     assert_eq!(leaf.row_id(2), r20);
 
     // Next insert reuses free slot 1!
-    assert_eq!(leaf.upsert_entry(r40, None, 3.5, 4.0, &[0xFF], 8, words), 1);
+    assert_eq!(
+        leaf.upsert_entry(r40, None, 3.5, 4.0, &[0xFF], None, 0.0, 1, words),
+        1
+    );
     assert_eq!(leaf.live_count, 3);
     assert_eq!(leaf.slot_cap, 3);
     assert_eq!(leaf.row_id(1), r40);
@@ -44,10 +99,10 @@ fn test_packed_leaf_node_insert_remove_roundtrip() {
     // Multi-word test
     let words2 = 3;
     let mut leaf2 = PackedLeafNode::empty(None, dim, 192);
-    let s2 = leaf2.upsert_entry(RowId::new(0, 2), None, 1.0, 1.0, &[1, 2, 3], 6, words2);
-    let s4 = leaf2.upsert_entry(RowId::new(0, 4), None, 2.0, 2.0, &[4, 5, 6], 6, words2);
-    let s1 = leaf2.upsert_entry(RowId::new(0, 1), None, 3.0, 3.0, &[7, 8, 9], 7, words2);
-    let s3 = leaf2.upsert_entry(RowId::new(0, 3), None, 4.0, 4.0, &[10, 11, 12], 7, words2);
+    let s2 = leaf2.upsert_entry(RowId::new(0, 2), None, 1.0, 1.0, &[1, 2, 3], None, 0.0, 1, words2);
+    let s4 = leaf2.upsert_entry(RowId::new(0, 4), None, 2.0, 2.0, &[4, 5, 6], None, 0.0, 1, words2);
+    let s1 = leaf2.upsert_entry(RowId::new(0, 1), None, 3.0, 3.0, &[7, 8, 9], None, 0.0, 1, words2);
+    let s3 = leaf2.upsert_entry(RowId::new(0, 3), None, 4.0, 4.0, &[10, 11, 12], None, 0.0, 1, words2);
     assert_eq!((s2, s4, s1, s3), (0, 1, 2, 3));
     assert_eq!(leaf2.entry_code_word(2, 1, words2), 8);
     assert_eq!(leaf2.entry_code_word(3, 2, words2), 12);
@@ -56,34 +111,68 @@ fn test_packed_leaf_node_insert_remove_roundtrip() {
         PackedLeafNode::decode(&bytes2, dim, 192, words2).unwrap(),
         leaf2
     );
-
-    // AnnMeta roundtrip
-    let meta = AnnMeta {
-        root_id: 1,
-        root_level: 2,
-        next_node_id: 99,
-        dim: 128,
-        metric: DistanceMetric::Cosine,
-        num_vectors: 1000,
-        rabitq_seed: 42,
-        rabitq_bits: 1,
-        stale_rows: 17,
-        vacuum_epoch: 3,
-        vacuum_cursor: 55,
-        num_leaf_entries: 1700,
-        max_replicas: 3,
-    };
-    assert_eq!(AnnMeta::decode(&meta.encode()).unwrap(), meta);
 }
 
 #[test]
-fn test_packed_leaf_node_v4_fastscan_roundtrip_and_view() {
-    use izzydb_rabitq::error_factor_from_factors;
+fn test_ann_meta_roundtrip_and_rejects_legacy_lengths() {
+    for (dtype, bits) in [
+        (VectorStorageDtype::F32, 1),
+        (VectorStorageDtype::F32, 2),
+        (VectorStorageDtype::F16, 1),
+        (VectorStorageDtype::F16, 2),
+    ] {
+        let meta = AnnMeta {
+            root_id: 1,
+            root_level: 2,
+            next_node_id: 99,
+            dim: 128,
+            metric: DistanceMetric::Cosine,
+            num_vectors: 1000,
+            rabitq_seed: 42,
+            rabitq_bits: bits,
+            stale_rows: 17,
+            vacuum_epoch: 3,
+            vacuum_cursor: 55,
+            num_leaf_entries: 1700,
+            max_replicas: 3,
+            vector_dtype: dtype,
+        };
+        let enc = meta.encode();
+        assert_eq!(enc.len(), 61);
+        assert_eq!(AnnMeta::decode(&enc).unwrap(), meta);
+    }
+    // Legacy 51-byte v1 and 60-byte pre-dtype blobs are rejected.
+    assert!(AnnMeta::decode(&[0u8; 51]).is_err());
+    assert!(AnnMeta::decode(&[0u8; 60]).is_err());
+    // Unknown vector dtype byte is rejected.
+    let mut bad = AnnMeta {
+        root_id: 1,
+        root_level: 0,
+        next_node_id: 2,
+        dim: 8,
+        metric: DistanceMetric::L2Squared,
+        num_vectors: 0,
+        rabitq_seed: 1,
+        rabitq_bits: 1,
+        stale_rows: 0,
+        vacuum_epoch: 0,
+        vacuum_cursor: 0,
+        num_leaf_entries: 0,
+        max_replicas: 1,
+        vector_dtype: VectorStorageDtype::F32,
+    }
+    .encode();
+    bad[60] = 9;
+    assert!(AnnMeta::decode(&bad).is_err());
+}
+
+#[test]
+fn test_packed_leaf_node_v5_fastscan_roundtrip_and_view() {
     let dim = 96;
     let quantizer = RabitqQuantizer::new(dim, 7);
     let padded_dim = quantizer.padded_dim();
     let words = quantizer.num_words();
-    let centroid: Vec<f32> = (0..dim).map(|i| i as f32 * 0.01).collect();
+    let centroid: Vec<f32> = (0..dim).map(|i| i as f32 * 0.01 + 0.5).collect();
     let n = 37usize; // not a multiple of 8 or 32: exercises both padding tails
     let row_ids: Vec<RowId> = (0..n as u32).map(|i| RowId::new(1, i * 3)).collect();
     let mut flat: Vec<f32> = Vec::with_capacity(n * dim);
@@ -101,15 +190,52 @@ fn test_packed_leaf_node_v4_fastscan_roundtrip_and_view() {
         &quantizer,
         dim,
         &mut scratch,
+        1,
     );
     let bytes = leaf.encode(dim, padded_dim, words);
     assert_eq!(bytes[20], LEAF_FORMAT_VERSION);
+    let view = LeafNodeView::parse(&bytes, dim, padded_dim, words).unwrap();
+    assert_eq!(view.format_version, LEAF_FORMAT_VERSION);
+    assert_eq!(view.flags(), view.flags & 0x1E);
+    assert!(view.flags() & LEAF_FLAG_ROW_IDS_RAW == 0);
+    assert!(!view.factors_f32());
+    assert!(!view.has_ex_codes());
+    assert!(matches!(view.row_ids(), izzydb_rabitq::FastscanRowIds::CompactRuns { .. }));
+    assert_eq!(view.codes_bytes.len(), n.div_ceil(32) * (padded_dim / 4) * 16);
+    assert_eq!(view.f_errors_bytes.len(), view.padded_slots * 2);
+    for (slot, row_id) in row_ids.iter().enumerate() {
+        let stored = view.f_error(slot);
+        let derived = izzydb_rabitq::error_factor_from_factors(
+            leaf.res_norm_sqs[slot],
+            leaf.scales[slot],
+            padded_dim,
+        );
+        let expected = f16_bits_to_f32(f32_to_f16_bits_ceil(derived));
+        assert_eq!(stored.to_bits(), expected.to_bits(), "slot {slot}");
+        assert!(
+            stored >= derived,
+            "ceil f16 f_error {stored} < derived {derived} at slot {slot}"
+        );
+        assert_eq!(view.row_id(slot), *row_id);
+    }
     let decoded = PackedLeafNode::decode(&bytes, dim, padded_dim, words).unwrap();
-    assert_eq!(leaf, decoded);
+    assert_leaf_roundtrip(&leaf, &decoded, &bytes, dim, padded_dim, words);
+
     // In-place update after decode round-trips through the transposed layout.
     let mut decoded = decoded;
     let new_code = vec![0xDEAD_BEEFu64; words];
-    decoded.upsert_entry(RowId::new(2, 99), None, 1.25, 2.5, &new_code, 62, words);
+    let slot = decoded.upsert_entry(
+        RowId::new(2, 99),
+        None,
+        1.25,
+        2.5,
+        &new_code,
+        None,
+        0.0,
+        1,
+        words,
+    ) as usize;
+    assert_eq!(slot, n);
     let bytes2 = decoded.encode(dim, padded_dim, words);
     let decoded2 = PackedLeafNode::decode(&bytes2, dim, padded_dim, words).unwrap();
     assert_eq!(decoded, decoded2);
@@ -117,147 +243,226 @@ fn test_packed_leaf_node_v4_fastscan_roundtrip_and_view() {
     for (w, &want) in new_code.iter().enumerate() {
         assert_eq!(decoded2.entry_code_word(slot, w, words), want);
     }
-
-    // View exposes v4 transposed codes + stored f_errors matching the derived factors.
-    let view = LeafNodeView::parse(&bytes, dim, padded_dim, words).unwrap();
-    assert_eq!(view.format_version, LEAF_FORMAT_VERSION);
-    assert_eq!(
-        view.codes_bytes.len(),
-        n.div_ceil(32) * (padded_dim / 4) * 16
-    );
-    assert_eq!(view.f_errors_bytes.len(), view.padded_slots * 4);
-    for slot in 0..n {
-        let stored = f32::from_le_bytes(
-            view.f_errors_bytes[slot * 4..slot * 4 + 4].try_into().unwrap(),
-        );
-        let derived = error_factor_from_factors(
-            leaf.res_norm_sqs[slot],
-            leaf.scales[slot],
-            padded_dim,
-        );
-        assert_eq!(stored.to_bits(), derived.to_bits(), "slot {slot}");
-    }
 }
 
 #[test]
-fn test_packed_leaf_node_v3_compat_decode() {
-    // Hand-build a v3 blob (8-wide tiled codes, no f_errors) and decode it.
+fn test_packed_leaf_node_v5_raw_row_ids_and_run_limit_fallback() {
+    let dim = 4;
+    let padded_dim = 64;
+    let words = 1;
+    let quantizer = RabitqQuantizer::new(dim, 3);
+    let mut scratch = izzydb_rabitq::EncodeScratch::default();
+    let centroid = vec![0.5f32; dim];
+    let flat: Vec<f32> = (0..4 * dim).map(|i| i as f32 * 0.25).collect();
+
+    // local >= 65536 forces raw u64 row_ids.
+    let high_local: Vec<RowId> = (0..4u32).map(|i| RowId::new(2, 70_000 + i)).collect();
+    let leaf = PackedLeafNode::from_entries(
+        None,
+        centroid.clone(),
+        &high_local,
+        &flat,
+        &quantizer,
+        dim,
+        &mut scratch,
+        1,
+    );
+    let bytes = leaf.encode(dim, padded_dim, words);
+    let view = LeafNodeView::parse(&bytes, dim, padded_dim, words).unwrap();
+    assert!(view.flags() & LEAF_FLAG_ROW_IDS_RAW != 0);
+    assert!(matches!(view.row_ids(), izzydb_rabitq::FastscanRowIds::RawU64(_)));
+    for (slot, &row) in high_local.iter().enumerate() {
+        assert_eq!(view.row_id(slot), row);
+    }
+    let decoded = PackedLeafNode::decode(&bytes, dim, padded_dim, words).unwrap();
+    assert_eq!(decoded.row_ids[..4], high_local.iter().map(|r| r.raw()).collect::<Vec<_>>());
+
+    // Alternating segments produce one run per slot (> padded_slots / 4) -> raw fallback.
+    let alternating: Vec<RowId> = (0..8u32).map(|i| RowId::new(i, i)).collect();
+    let flat8: Vec<f32> = (0..8 * dim).map(|i| i as f32 * 0.125).collect();
+    let leaf2 = PackedLeafNode::from_entries(
+        None,
+        centroid,
+        &alternating,
+        &flat8,
+        &quantizer,
+        dim,
+        &mut scratch,
+        1,
+    );
+    let bytes2 = leaf2.encode(dim, padded_dim, words);
+    let view2 = LeafNodeView::parse(&bytes2, dim, padded_dim, words).unwrap();
+    assert!(view2.flags() & LEAF_FLAG_ROW_IDS_RAW != 0);
+    assert_eq!(view2.row_id(7), alternating[7]);
+}
+
+#[test]
+fn test_packed_leaf_node_v5_factor_and_centroid_f32_fallbacks() {
     let dim = 5;
     let padded_dim = 64;
-    let words = 1usize;
-    let mut leaf = PackedLeafNode::empty(Some(9), dim, padded_dim);
-    leaf.upsert_entry(RowId::new(1, 30), None, 1.5, 2.0, &[0xAA], 4, words);
-    leaf.upsert_entry(RowId::new(0, 10), None, 0.5, 1.0, &[0x11], 2, words);
-    let padded_slots = leaf.slot_cap.next_multiple_of(8);
-    let mask_words = leaf.slot_cap.div_ceil(64);
-    let mut buf = Vec::new();
-    buf.push(1u8); // has parent
-    buf.push(0u8); // popcount u16
-    buf.extend_from_slice(&(mask_words as u16).to_le_bytes());
-    buf.extend_from_slice(&(leaf.slot_cap as u32).to_le_bytes());
-    buf.extend_from_slice(&9u32.to_le_bytes());
-    buf.extend_from_slice(&(leaf.live_count as u32).to_le_bytes());
-    buf.extend_from_slice(&leaf.stale_hint.to_le_bytes());
-    buf.push(LEAF_FORMAT_VERSION_V3);
-    buf.extend_from_slice(&[0, 0, 0]); // attr_len
-    for &v in &leaf.live_mask {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for &v in &leaf.row_ids {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for &v in &leaf.codes {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for &v in &leaf.res_norm_sqs {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for &v in &leaf.scales {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for &v in &leaf.centroid {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for &v in &leaf.rotated_centroid {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for &p in &leaf.code_popcounts {
-        buf.extend_from_slice(&(p as u16).to_le_bytes());
-    }
-    assert_eq!(buf.len(), 24 + mask_words * 8 + padded_slots * (8 + 8 + 8) + (dim + padded_dim) * 4 + padded_slots * 2);
-    let view = LeafNodeView::parse(&buf, dim, padded_dim, words).unwrap();
-    assert_eq!(view.format_version, LEAF_FORMAT_VERSION_V3);
-    assert!(view.f_errors_bytes.is_empty());
-    let decoded = PackedLeafNode::decode(&buf, dim, padded_dim, words).unwrap();
-    assert_eq!(leaf, decoded);
-    // Re-encoding a v3-decoded leaf emits v4 and decodes back identically.
-    let v4 = decoded.encode(dim, padded_dim, words);
-    assert_eq!(v4[20], LEAF_FORMAT_VERSION);
-    assert_eq!(
-        PackedLeafNode::decode(&v4, dim, padded_dim, words).unwrap(),
-        leaf
-    );
-}
-
-#[test]
-fn test_packed_internal_node_v3_rabitq_roundtrip() {
-    let dim = 8;
-    let quantizer = RabitqQuantizer::new(dim, 42);
-    let words = quantizer.num_words();
-    let c0: Vec<f32> = (0..dim).map(|i| i as f32 * 0.1 + 1.0).collect();
-    let c1: Vec<f32> = (0..dim).map(|i| -(i as f32) * 0.2).collect();
-    let c2: Vec<f32> = (0..dim).map(|i| (i as f32).sin()).collect();
-    let mut node = PackedInternalNode::from_children(
-        1,
-        None,
-        &[(10, 5, &c0), (20, 7, &c1), (30, 9, &c2)],
-        dim,
-        DistanceMetric::L2Squared,
-    );
-    assert!(!node.has_rabitq_codes());
-    let empty_bytes = node.encode(dim, words);
-    assert_eq!(
-        PackedInternalNode::decode(&empty_bytes, dim, words).unwrap(),
-        node
-    );
-
-    let routing_ref = vec![0.25f32; dim];
-    node.rebuild_child_codes(&quantizer, &routing_ref, dim);
-    assert!(node.has_rabitq_codes());
-    assert_eq!(node.child_codes.len(), 8 * words);
-    let bytes = node.encode(dim, words);
-    let decoded = PackedInternalNode::decode(&bytes, dim, words).unwrap();
-    assert_eq!(decoded, node);
-}
-
-#[test]
-fn test_ann_meta_v1_decode_defaults() {
-    let dim = 8;
     let words = 1;
-    let leaf = PackedLeafNode::empty(None, dim, 64);
-    let _ = words;
-    let _ = leaf;
-    // Hand-build a v1 (51-byte) AnnMeta and decode: replica fields take v1 defaults.
-    let mut v1 = [0u8; 51];
-    v1[0..4].copy_from_slice(&1u32.to_le_bytes());
-    v1[4] = 2;
-    v1[5..9].copy_from_slice(&99u32.to_le_bytes());
-    v1[9..13].copy_from_slice(&128u32.to_le_bytes());
-    v1[13] = DistanceMetric::Cosine.as_u8();
-    v1[14..22].copy_from_slice(&1000u64.to_le_bytes());
-    v1[22..30].copy_from_slice(&42u64.to_le_bytes());
-    v1[30] = 1;
-    v1[31..39].copy_from_slice(&17u64.to_le_bytes());
-    v1[39..47].copy_from_slice(&3u64.to_le_bytes());
-    v1[47..51].copy_from_slice(&55u32.to_le_bytes());
-    let meta = AnnMeta::decode(&v1).unwrap();
-    assert_eq!(meta.num_vectors, 1000);
-    assert_eq!(meta.num_leaf_entries, 1000);
-    assert_eq!(meta.max_replicas, 1);
-    // Re-encoding emits v2 (60 bytes) and round-trips.
-    let enc = meta.encode();
-    assert_eq!(enc.len(), 60);
-    assert_eq!(AnnMeta::decode(&enc).unwrap(), meta);
+    let quantizer = RabitqQuantizer::new(dim, 5);
+    let mut scratch = izzydb_rabitq::EncodeScratch::default();
+    let row_ids = [RowId::new(0, 1), RowId::new(0, 2)];
+    let flat = [0.25f32; 10];
+
+    let mut leaf = PackedLeafNode::from_entries(
+        None,
+        vec![1.0f32; dim],
+        &row_ids,
+        &flat,
+        &quantizer,
+        dim,
+        &mut scratch,
+        1,
+    );
+    leaf.res_norm_sqs[0] = 70_000.0;
+    let bytes = leaf.encode(dim, padded_dim, words);
+    let view = LeafNodeView::parse(&bytes, dim, padded_dim, words).unwrap();
+    assert!(view.factors_f32());
+    assert!(!view.centroids_f32());
+    assert_eq!(view.res_norm_sq(0), 70_000.0);
+    let decoded = PackedLeafNode::decode(&bytes, dim, padded_dim, words).unwrap();
+    assert_leaf_roundtrip(&leaf, &decoded, &bytes, dim, padded_dim, words);
+
+    // Out-of-range and tiny non-zero centroid components force f32 centroids.
+    for bad_centroid in [1e5f32, 1e-6f32, f32::NAN] {
+        let mut l = PackedLeafNode::empty(None, dim, padded_dim);
+        l.centroid = vec![bad_centroid; dim];
+        l.rotated_centroid = vec![0.5; padded_dim];
+        l.reset_and_encode(&row_ids, &flat, &quantizer, dim, &mut scratch, 1);
+        l.centroid[0] = bad_centroid;
+        let b = l.encode(dim, padded_dim, words);
+        let v = LeafNodeView::parse(&b, dim, padded_dim, words).unwrap();
+        assert!(v.centroids_f32(), "centroid {bad_centroid} must fall back to f32");
+        let d = PackedLeafNode::decode(&b, dim, padded_dim, words).unwrap();
+        if bad_centroid.is_nan() {
+            assert!(d.centroid[0].is_nan());
+        } else {
+            assert_eq!(d.centroid[0].to_bits(), bad_centroid.to_bits());
+        }
+    }
+}
+
+#[test]
+fn test_packed_leaf_node_v5_two_bit_ex_codes_roundtrip() {
+    let dim = 96;
+    let quantizer = RabitqQuantizer::new(dim, 11);
+    let padded_dim = quantizer.padded_dim();
+    let words = quantizer.num_words();
+    let centroid: Vec<f32> = (0..dim).map(|i| (i as f32).sin() * 0.5 + 0.25).collect();
+    let n = 19usize;
+    let row_ids: Vec<RowId> = (0..n as u32).map(|i| RowId::new(1, i * 5)).collect();
+    let mut flat = Vec::with_capacity(n * dim);
+    let mut scratch = izzydb_rabitq::EncodeScratch::default();
+    for r in 0..n {
+        for (d, &c) in centroid.iter().enumerate() {
+            flat.push(c + ((r * 13 + d * 5) % 9) as f32 * 0.04 - 0.16);
+        }
+    }
+    let leaf = PackedLeafNode::from_entries(
+        Some(8),
+        centroid.clone(),
+        &row_ids,
+        &flat,
+        &quantizer,
+        dim,
+        &mut scratch,
+        2,
+    );
+    assert!(!leaf.ex_codes.is_empty());
+    assert_eq!(leaf.ex_codes.len(), leaf.slot_cap.next_multiple_of(8) * words);
+    assert_eq!(leaf.ex_scales.len(), leaf.slot_cap.next_multiple_of(8));
+
+    let bytes = leaf.encode(dim, padded_dim, words);
+    let view = LeafNodeView::parse(&bytes, dim, padded_dim, words).unwrap();
+    assert!(view.has_ex_codes());
+    let decoded = PackedLeafNode::decode(&bytes, dim, padded_dim, words).unwrap();
+    assert_leaf_roundtrip(&leaf, &decoded, &bytes, dim, padded_dim, words);
+
+    // Per-slot helper extraction matches the in-memory codes.
+    let mut c1 = vec![0u64; words];
+    let mut ex = vec![0u64; words];
+    for slot in 0..n {
+        view.slot_code_words_into(slot, &mut c1);
+        view.ex_code_words_into(slot, words, &mut ex);
+        for w in 0..words {
+            assert_eq!(c1[w], leaf.entry_code_word(slot, w, words));
+            assert_eq!(ex[w], leaf.entry_ex_code_word(slot, w, words));
+        }
+        assert_eq!(view.ex_scale(slot), decoded.ex_scales[slot]);
+    }
+
+    // Online 2-bit upsert and slot removal keep the extension arrays aligned.
+    let mut online = decoded.clone();
+    let new_code = vec![0x1234_5678_9ABC_DEF0u64; words];
+    let new_ex = vec![0x0F0F_0F0F_0F0F_0F0Fu64; words];
+    let new_slot = online.upsert_entry(
+        RowId::new(3, 7),
+        None,
+        1.5,
+        2.0,
+        &new_code,
+        Some(&new_ex),
+        0.75,
+        2,
+        words,
+    ) as usize;
+    assert_eq!(new_slot, n);
+    for w in 0..words {
+        assert_eq!(online.entry_code_word(new_slot, w, words), new_code[w]);
+        assert_eq!(online.entry_ex_code_word(new_slot, w, words), new_ex[w]);
+    }
+    let bytes3 = online.encode(dim, padded_dim, words);
+    let decoded3 = PackedLeafNode::decode(&bytes3, dim, padded_dim, words).unwrap();
+    for (w, &expected) in new_ex.iter().enumerate() {
+        assert_eq!(decoded3.entry_ex_code_word(new_slot, w, words), expected);
+    }
+    let mut shrunk = decoded3.clone();
+    shrunk.remove_slot(new_slot, 2, words);
+    assert_eq!(shrunk.ex_scales[new_slot], 0.0);
+    for w in 0..words {
+        assert_eq!(shrunk.entry_ex_code_word(new_slot, w, words), 0);
+    }
+    let bytes4 = shrunk.encode(dim, padded_dim, words);
+    let view4 = LeafNodeView::parse(&bytes4, dim, padded_dim, words).unwrap();
+    assert!(view4.has_ex_codes());
+
+    // Re-encode from vectors preserves the 2-bit extension.
+    let mut re = PackedLeafNode::empty(None, dim, padded_dim);
+    let mut re_scratch = izzydb_rabitq::EncodeScratch::default();
+    re.reset_and_encode(&row_ids, &flat, &quantizer, dim, &mut re_scratch, 2);
+    let mut flat2 = flat.clone();
+    for x in &mut flat2 {
+        *x += 0.01;
+    }
+    re.re_encode_existing(&flat2, &quantizer, dim, &mut re_scratch, 2);
+    assert_eq!(re.ex_codes.len(), re.slot_cap.next_multiple_of(8) * words);
+    let re_bytes = re.encode(dim, padded_dim, words);
+    let re_view = LeafNodeView::parse(&re_bytes, dim, padded_dim, words).unwrap();
+    assert!(re_view.has_ex_codes());
+    let re_decoded = PackedLeafNode::decode(&re_bytes, dim, padded_dim, words).unwrap();
+    assert_leaf_roundtrip(&re, &re_decoded, &re_bytes, dim, padded_dim, words);
+}
+
+#[test]
+fn test_packed_leaf_node_rejects_legacy_versions() {
+    let dim = 4;
+    let padded_dim = 64;
+    let words = 1;
+    for legacy_version in [3u8, 4u8] {
+        let mut bytes = PackedLeafNode::empty(None, dim, padded_dim).encode(dim, padded_dim, words);
+        bytes[20] = legacy_version;
+        assert!(
+            LeafNodeView::parse(&bytes, dim, padded_dim, words).is_err(),
+            "legacy leaf v{legacy_version} must be rejected"
+        );
+    }
+    // Null-compact flag on a zero-slot leaf is rejected (empty leaves must stay raw).
+    let leaf = PackedLeafNode::empty(None, dim, padded_dim);
+    let mut bytes = leaf.encode(dim, padded_dim, words);
+    bytes[1] &= !LEAF_FLAG_ROW_IDS_RAW;
+    assert!(LeafNodeView::parse(&bytes, dim, padded_dim, words).is_err());
 }
 
 #[test]

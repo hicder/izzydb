@@ -6,9 +6,9 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_core::metric::{
     prepare_vector_cow, search_distance, search_distances_batch, search_distances_batch_f16,
 };
-use izzydb_rabitq::{QueryScratch, RabitqQuantizer, pack_query_bits_into};
+use izzydb_rabitq::{QueryScratch, RabitqQuantizer};
 use izzydb_storage::node::{AnnMeta, CentroidGraph, FlatCentroidTree, FlatNodeView, LeafNodeView, PackedInternalNode};
-use izzydb_storage::{SegmentTableSnapshot, Storage};
+use izzydb_storage::{DBPinnableSlice, SegmentTableSnapshot, Storage};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -184,23 +184,20 @@ fn search_at_impl(
     let mut scratch = QueryScratch::new(padded_dim, rabitq_words);
     quantizer.rotate_into(&q, &mut scratch.rot_q);
 
-    let dot_q_meta = if config.metric == DistanceMetric::DotProduct {
-        Some(pack_query_bits_into(&scratch.rot_q, &mut scratch.planes))
-    } else {
-        None
-    };
-
     let target = opts.rerank_candidates.unwrap_or(opts.k).max(opts.k);
     let mut tracker = KthTracker::new(target);
     let mut score_ctx = LeafScoreContext {
         q: &q,
         scratch: &mut scratch,
-        dot_q_meta,
         inv_sqrt_padded_dim,
+        dim,
         padded_dim,
         rabitq_words,
         metric: config.metric,
         prune_threshold: None,
+        code_buf: Vec::with_capacity(rabitq_words),
+        ex_code_buf: Vec::with_capacity(rabitq_words),
+        slot_hits: Vec::new(),
     };
     let initial_candidates_cap = target
         .saturating_mul(8)
@@ -475,11 +472,98 @@ fn sift_down(heap: &mut [f32], mut idx: usize) {
     }
 }
 
+/// Score a fetched wave of leaves in centroid-distance order (`scan_order` indexes into
+/// `sorted_leaf_ids` / `leaf_slices`), updating `tracker` and `score_ctx.prune_threshold`.
+/// Returns `Ok(false)` if a leaf blob is missing and `allow_missing` is set.
+#[allow(clippy::too_many_arguments)]
+fn scan_leaf_wave(
+    seg_snap: &SegmentTableSnapshot,
+    dropped: &roaring::RoaringBitmap,
+    need_liveness_mask: bool,
+    sorted_leaf_ids: &[NodeId],
+    leaf_slices: &[Option<DBPinnableSlice<'_>>],
+    scan_order: &[usize],
+    dim: usize,
+    padded_dim: usize,
+    rabitq_words: usize,
+    score_ctx: &mut LeafScoreContext<'_>,
+    candidates: &mut Vec<LeafCandidate>,
+    live_mask_buf: &mut Vec<u64>,
+    any_forwarded: &mut bool,
+    target: usize,
+    tracker: &mut KthTracker,
+    allow_missing: bool,
+) -> Result<bool> {
+    let pool_high_water = target.saturating_mul(8).max(2048);
+    for &fetch_pos in scan_order {
+        let leaf_id = sorted_leaf_ids[fetch_pos];
+        let opt_slice = &leaf_slices[fetch_pos];
+        let Some(slice) = opt_slice.as_deref() else {
+            if allow_missing {
+                return Ok(false);
+            }
+            return Err(TreeError::CorruptedData(format!(
+                "missing leaf blob for leaf {leaf_id}"
+            )));
+        };
+        let view = LeafNodeView::parse(slice, dim, padded_dim, rabitq_words)?;
+        if view.live_count == 0 {
+            continue;
+        }
+        let prev_len = candidates.len();
+        if !need_liveness_mask {
+            let allowed_slots = if view.has_tombstones() {
+                view.copy_live_mask_into(live_mask_buf);
+                Some(live_mask_buf.as_slice())
+            } else {
+                None
+            };
+            score_leaf_view(&view, allowed_slots, score_ctx, candidates)?;
+        } else {
+            let (any_live, leaf_forwarded) =
+                build_effective_mask(&view, seg_snap, dropped, live_mask_buf);
+            if !any_live {
+                continue;
+            }
+            *any_forwarded |= leaf_forwarded;
+            score_leaf_view(&view, Some(live_mask_buf), score_ctx, candidates)?;
+        }
+        for cand in &candidates[prev_len..] {
+            tracker.push(cand.dist);
+        }
+        // Maintain the leaf-level lower-bound prune threshold from the running pool.
+        if let Some(kth) = tracker.kth() {
+            score_ctx.prune_threshold = Some(kth);
+            if candidates.len() > pool_high_water {
+                candidates.retain(|c| c.lower_bound <= kth);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Sort one leaf-id wave by `NodeId` for `MultiGet` and return the matching index order
+/// for scanning in centroid-distance order.
+fn prepare_leaf_wave(order: &[(usize, NodeId)]) -> (Vec<NodeId>, Vec<usize>) {
+    let mut sorted: Vec<(NodeId, usize)> =
+        order.iter().map(|&(rank, id)| (id, rank)).collect();
+    sorted.sort_unstable_by_key(|&(id, _)| id);
+    let sorted_ids: Vec<NodeId> = sorted.iter().map(|&(id, _)| id).collect();
+    let mut scan_order: Vec<usize> = (0..sorted.len()).collect();
+    scan_order.sort_unstable_by_key(|&idx| sorted[idx].1);
+    (sorted_ids, scan_order)
+}
+
 /// Score the given leaves into `candidates`, preserving their closest-centroid-first order
 /// during scanning while sorting leaf ids only for the RocksDB `MultiGet` lookup. Returns
 /// `Ok(false)` without scoring further when a requested leaf blob is missing and
 /// `allow_missing` is set (the stale-centroid-graph signal: the caller falls back to tree
 /// traversal); otherwise a missing leaf is `CorruptedData`.
+///
+/// Batches with at least 32 unique leaves split into two centroid-distance waves:
+/// Wave 1 (`(n / 3).clamp(16, 96)` leaves) is fetched and scanned while Wave 2's `MultiGet`
+/// runs on a scoped I/O thread, overlapping storage latency with Wave 1 CPU scanning and
+/// letting Wave 1's tightened `prune_threshold` accelerate Wave 2 scanning.
 #[allow(clippy::too_many_arguments)]
 fn score_leaf_ids(
     storage: &Storage,
@@ -499,7 +583,6 @@ fn score_leaf_ids(
     allow_missing: bool,
     mut profile: Option<&mut AnnSearchProfile>,
 ) -> Result<bool> {
-    let pool_high_water = target.saturating_mul(8).max(2048);
     // Sort/dedupe ids for `multi_get_leaf_nodes_pinned`, retaining each unique leaf's
     // earliest position so scoring can follow centroid-distance order.
     let mut fetch_order: Vec<(NodeId, usize)> = leaf_ids
@@ -511,68 +594,129 @@ fn score_leaf_ids(
     fetch_order.sort_unstable_by_key(|&(id, distance_rank)| (id, distance_rank));
     fetch_order.dedup_by_key(|entry| entry.0);
     let sorted_leaf_ids: Vec<NodeId> = fetch_order.iter().map(|&(id, _)| id).collect();
+    let unique_leaves = sorted_leaf_ids.len();
     if let Some(p) = profile.as_deref_mut() {
-        p.leaves_probed += sorted_leaf_ids.len();
+        p.leaves_probed += unique_leaves;
     }
+
+    if unique_leaves < 32 {
+        let io_start = profile.as_ref().map(|_| std::time::Instant::now());
+        let leaf_slices = storage.multi_get_leaf_nodes_pinned(&sorted_leaf_ids)?;
+        if let (Some(start), Some(p)) = (io_start, profile.as_deref_mut()) {
+            p.leaf_io_ns += start.elapsed().as_nanos() as u64;
+        }
+        let mut scan_order: Vec<usize> = (0..unique_leaves).collect();
+        scan_order.sort_unstable_by_key(|&pos| fetch_order[pos].1);
+        let scan_start = profile.as_ref().map(|_| std::time::Instant::now());
+        let ok = scan_leaf_wave(
+            seg_snap,
+            dropped,
+            need_liveness_mask,
+            &sorted_leaf_ids,
+            &leaf_slices,
+            &scan_order,
+            dim,
+            padded_dim,
+            rabitq_words,
+            score_ctx,
+            candidates,
+            live_mask_buf,
+            any_forwarded,
+            target,
+            tracker,
+            allow_missing,
+        );
+        if let (Some(start), Some(p)) = (scan_start, profile.as_deref_mut()) {
+            p.leaf_scan_ns += start.elapsed().as_nanos() as u64;
+        }
+        return ok;
+    }
+
+    let mut ordered_unique: Vec<(usize, NodeId)> = fetch_order
+        .iter()
+        .map(|&(id, rank)| (rank, id))
+        .collect();
+    ordered_unique.sort_unstable_by_key(|&(rank, _)| rank);
+    let w1_len = (unique_leaves / 3).clamp(16, 96).min(unique_leaves);
+    let (w1_sorted, w1_scan_order) = prepare_leaf_wave(&ordered_unique[..w1_len]);
+    let (w2_sorted, w2_scan_order) = prepare_leaf_wave(&ordered_unique[w1_len..]);
+
     let io_start = profile.as_ref().map(|_| std::time::Instant::now());
-    let leaf_slices = storage.multi_get_leaf_nodes_pinned(&sorted_leaf_ids)?;
+    let w1_slices = storage.multi_get_leaf_nodes_pinned(&w1_sorted)?;
     if let (Some(start), Some(p)) = (io_start, profile.as_deref_mut()) {
         p.leaf_io_ns += start.elapsed().as_nanos() as u64;
     }
-    let mut score_order: Vec<usize> = (0..fetch_order.len()).collect();
-    score_order.sort_unstable_by_key(|&fetch_pos| fetch_order[fetch_pos].1);
-    let scan_start = profile.as_ref().map(|_| std::time::Instant::now());
-    for fetch_pos in score_order {
-        let leaf_id = sorted_leaf_ids[fetch_pos];
-        let opt_slice = &leaf_slices[fetch_pos];
-        let Some(slice) = opt_slice.as_ref() else {
-            if allow_missing {
-                if let (Some(start), Some(p)) = (scan_start, profile.as_deref_mut()) {
-                    p.leaf_scan_ns += start.elapsed().as_nanos() as u64;
-                }
-                return Ok(false);
+
+    std::thread::scope(|scope| -> Result<bool> {
+        let w2_handle = scope.spawn(|| storage.multi_get_leaf_nodes_pinned(&w2_sorted));
+
+        let w1_scan_start = profile.as_ref().map(|_| std::time::Instant::now());
+        let w1_result = scan_leaf_wave(
+            seg_snap,
+            dropped,
+            need_liveness_mask,
+            &w1_sorted,
+            &w1_slices,
+            &w1_scan_order,
+            dim,
+            padded_dim,
+            rabitq_words,
+            score_ctx,
+            candidates,
+            live_mask_buf,
+            any_forwarded,
+            target,
+            tracker,
+            allow_missing,
+        );
+        if let (Some(start), Some(p)) = (w1_scan_start, profile.as_deref_mut()) {
+            p.leaf_scan_ns += start.elapsed().as_nanos() as u64;
+        }
+
+        let w1_ok = match w1_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = w2_handle.join();
+                return Err(err);
             }
-            return Err(TreeError::CorruptedData(format!(
-                "missing leaf blob for leaf {leaf_id}"
-            )));
         };
-        let view = LeafNodeView::parse(slice, dim, padded_dim, rabitq_words)?;
-        if view.live_count == 0 {
-            continue;
+
+        let join_start = profile.as_ref().map(|_| std::time::Instant::now());
+        let w2_joined = w2_handle
+            .join()
+            .map_err(|_| TreeError::Storage("leaf fetch thread panicked".into()))?;
+        if let (Some(start), Some(p)) = (join_start, profile.as_deref_mut()) {
+            p.leaf_io_ns += start.elapsed().as_nanos() as u64;
         }
-        let prev_len = candidates.len();
-        if !need_liveness_mask {
-            let allowed_slots = if view.has_tombstones() {
-                view.copy_live_mask_into(live_mask_buf);
-                Some(live_mask_buf.as_slice())
-            } else {
-                None
-            };
-            score_leaf_view(&view, allowed_slots, score_ctx, candidates);
-        } else {
-            let (any_live, leaf_forwarded) =
-                build_effective_mask(&view, seg_snap, dropped, live_mask_buf);
-            if !any_live {
-                continue;
-            }
-            *any_forwarded |= leaf_forwarded;
-            score_leaf_view(&view, Some(live_mask_buf), score_ctx, candidates);
+        let w2_slices = w2_joined?;
+        if !w1_ok {
+            return Ok(false);
         }
-        for cand in &candidates[prev_len..] {
-            tracker.push(cand.dist);
+
+        let w2_scan_start = profile.as_ref().map(|_| std::time::Instant::now());
+        let w2_result = scan_leaf_wave(
+            seg_snap,
+            dropped,
+            need_liveness_mask,
+            &w2_sorted,
+            &w2_slices,
+            &w2_scan_order,
+            dim,
+            padded_dim,
+            rabitq_words,
+            score_ctx,
+            candidates,
+            live_mask_buf,
+            any_forwarded,
+            target,
+            tracker,
+            allow_missing,
+        );
+        if let (Some(start), Some(p)) = (w2_scan_start, profile) {
+            p.leaf_scan_ns += start.elapsed().as_nanos() as u64;
         }
-        // Maintain the leaf-level lower-bound prune threshold from the running pool.
-        if let Some(kth) = tracker.kth() {
-            score_ctx.prune_threshold = Some(kth);
-            if candidates.len() > pool_high_water {
-                candidates.retain(|c| c.lower_bound <= kth);
-            }
-        }
-    }
-    if let (Some(start), Some(p)) = (scan_start, profile) {
-        p.leaf_scan_ns += start.elapsed().as_nanos() as u64;
-    }
-    Ok(true)
+        w2_result
+    })
 }
 
 /// SPANN-style centroid distance pruning over a distance-sorted leaf list

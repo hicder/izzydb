@@ -646,22 +646,25 @@ fn fastscan_luts(params: &super::FastscanLeafScoreParams<'_>) -> Vec<u8> {
     lut
 }
 
+/// Score a Fastscan v5 leaf using 16-slot AVX-512 chunk accumulation; surviving lanes
+/// emitted as `(slot, dist, lower_bound)`.
 #[target_feature(enable = "avx512f,avx512bw,avx2,ssse3,fma")]
-pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: bool>(
+pub(super) unsafe fn score_leaf_fastscan_avx512<
+    const METRIC: u8,
+    const MASKED: bool,
+    F: FnMut(u32, f32, f32),
+>(
     params: &super::FastscanLeafScoreParams<'_>,
     allowed_slots: &[u64],
-    out: &mut Vec<LeafCandidate>,
+    emit: &mut F,
 ) {
     use std::arch::x86_64::*;
-    use super::scalar::read_f32_at;
+    use super::scalar::read_factor_at;
 
     let n = params.slot_cap;
     let groups = params.padded_dim / 4;
     debug_assert_eq!(groups % 2, 0);
     let blocks = n.div_ceil(32);
-    if !MASKED && params.prune_threshold.is_none() {
-        out.reserve(n);
-    }
     let mut lut_stack = [0u8; FASTSCAN_LUT_STACK_BYTES];
     let lut_heap;
     let lut_slice: &[u8] = if groups * 16 <= FASTSCAN_LUT_STACK_BYTES {
@@ -674,10 +677,10 @@ pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: 
     };
     let lut_ptr = lut_slice.as_ptr();
     let codes_ptr = params.codes_bytes.as_ptr();
-    let res_ptr = params.res_norm_sqs_bytes.as_ptr() as *const f32;
-    let scales_ptr = params.scales_bytes.as_ptr() as *const f32;
-    let ferr_ptr = params.f_errors_bytes.as_ptr() as *const f32;
-    let pop_ptr = params.code_popcounts_bytes.as_ptr();
+    let res_ptr = params.res_norm_sqs_bytes.as_ptr();
+    let scales_ptr = params.scales_bytes.as_ptr();
+    let ferr_ptr = params.f_errors_bytes.as_ptr();
+    let factors_f16 = params.factors_f16;
 
     let v_vl = _mm512_set1_ps(params.vl);
     let v_delta = _mm512_set1_ps(params.delta);
@@ -693,39 +696,34 @@ pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: 
     let v_thr = _mm512_set1_ps(params.prune_threshold.unwrap_or(f32::INFINITY));
     let mask0f512 = _mm512_set1_epi8(0x0F);
     let mask0f256 = _mm256_set1_epi8(0x0F);
+    let pop_lut128 = unsafe {
+        _mm_loadu_si128(super::NIBBLE_POPCOUNT_LUT.as_ptr() as *const __m128i)
+    };
+    let pop_lut512 = _mm512_broadcast_i32x4(pop_lut128);
+    let pop_lut256 = _mm256_broadcastsi128_si256(pop_lut128);
 
     let padded8 = n.next_multiple_of(8);
-    let read_pop = |slot: usize| -> u32 {
-        if params.popcount_u32 {
-            u32::from_le_bytes(
-                params.code_popcounts_bytes[slot * 4..slot * 4 + 4]
-                    .try_into()
-                    .unwrap(),
-            )
-        } else {
-            u16::from_le_bytes([
-                params.code_popcounts_bytes[slot * 2],
-                params.code_popcounts_bytes[slot * 2 + 1],
-            ]) as u32
-        }
-    };
 
     for block in 0..blocks {
         unsafe {
-            // Four subquantizers per 512-bit shuffle: each 128-bit lane holds one
-            // subquantizer's 16 transposed bytes (low nibble = even slot, high = odd).
-            // Accumulate up to four such iterations (max 4 * 60 = 240 <= 255) in
-            // u8 vectors before widening the low/high halves into u16 accumulators.
+            // Weighted-query accumulators (u16 lanes, 16 slots per chunk).
             let mut acc_e_lo = _mm512_setzero_si512();
             let mut acc_e_hi = _mm512_setzero_si512();
             let mut acc_o_lo = _mm512_setzero_si512();
             let mut acc_o_hi = _mm512_setzero_si512();
+            // On-the-fly code-popcount accumulators (`p_x`), same lane layout.
+            let mut acc_px_e_lo = _mm512_setzero_si512();
+            let mut acc_px_e_hi = _mm512_setzero_si512();
+            let mut acc_px_o_lo = _mm512_setzero_si512();
+            let mut acc_px_o_hi = _mm512_setzero_si512();
             let block_ptr = codes_ptr.add(block * groups * 16);
             let mut s = 0usize;
             while s < groups {
                 let batch_end = (s + 16).min(groups);
                 let mut sum_e = _mm512_setzero_si512();
                 let mut sum_o = _mm512_setzero_si512();
+                let mut sum_px_e = _mm512_setzero_si512();
+                let mut sum_px_o = _mm512_setzero_si512();
                 while s < batch_end {
                     if s + 4 <= groups {
                         let packed =
@@ -735,10 +733,22 @@ pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: 
                         let even_idx = _mm512_and_si512(packed, mask0f512);
                         let odd_idx =
                             _mm512_and_si512(_mm512_srli_epi16::<4>(packed), mask0f512);
-                        let even_q = _mm512_shuffle_epi8(lut512, even_idx);
-                        let odd_q = _mm512_shuffle_epi8(lut512, odd_idx);
-                        sum_e = _mm512_add_epi8(sum_e, even_q);
-                        sum_o = _mm512_add_epi8(sum_o, odd_q);
+                        sum_e = _mm512_add_epi8(
+                            sum_e,
+                            _mm512_shuffle_epi8(lut512, even_idx),
+                        );
+                        sum_o = _mm512_add_epi8(
+                            sum_o,
+                            _mm512_shuffle_epi8(lut512, odd_idx),
+                        );
+                        sum_px_e = _mm512_add_epi8(
+                            sum_px_e,
+                            _mm512_shuffle_epi8(pop_lut512, even_idx),
+                        );
+                        sum_px_o = _mm512_add_epi8(
+                            sum_px_o,
+                            _mm512_shuffle_epi8(pop_lut512, odd_idx),
+                        );
                     } else {
                         debug_assert_eq!(groups - s, 2);
                         let packed =
@@ -750,10 +760,16 @@ pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: 
                             _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask0f256);
                         let even_q = _mm256_shuffle_epi8(lut256, even_idx);
                         let odd_q = _mm256_shuffle_epi8(lut256, odd_idx);
+                        let even_px = _mm256_shuffle_epi8(pop_lut256, even_idx);
+                        let odd_px = _mm256_shuffle_epi8(pop_lut256, odd_idx);
                         let mut tail_e = [0u8; 64];
                         let mut tail_o = [0u8; 64];
+                        let mut tail_pe = [0u8; 64];
+                        let mut tail_po = [0u8; 64];
                         _mm256_storeu_si256(tail_e.as_mut_ptr() as *mut __m256i, even_q);
                         _mm256_storeu_si256(tail_o.as_mut_ptr() as *mut __m256i, odd_q);
+                        _mm256_storeu_si256(tail_pe.as_mut_ptr() as *mut __m256i, even_px);
+                        _mm256_storeu_si256(tail_po.as_mut_ptr() as *mut __m256i, odd_px);
                         sum_e = _mm512_add_epi8(
                             sum_e,
                             _mm512_loadu_si512(tail_e.as_ptr() as *const __m512i),
@@ -761,6 +777,14 @@ pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: 
                         sum_o = _mm512_add_epi8(
                             sum_o,
                             _mm512_loadu_si512(tail_o.as_ptr() as *const __m512i),
+                        );
+                        sum_px_e = _mm512_add_epi8(
+                            sum_px_e,
+                            _mm512_loadu_si512(tail_pe.as_ptr() as *const __m512i),
+                        );
+                        sum_px_o = _mm512_add_epi8(
+                            sum_px_o,
+                            _mm512_loadu_si512(tail_po.as_ptr() as *const __m512i),
                         );
                     }
                     s += 4;
@@ -780,6 +804,22 @@ pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: 
                 acc_o_hi = _mm512_add_epi16(
                     acc_o_hi,
                     _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(sum_o)),
+                );
+                acc_px_e_lo = _mm512_add_epi16(
+                    acc_px_e_lo,
+                    _mm512_cvtepu8_epi16(_mm512_castsi512_si256(sum_px_e)),
+                );
+                acc_px_e_hi = _mm512_add_epi16(
+                    acc_px_e_hi,
+                    _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(sum_px_e)),
+                );
+                acc_px_o_lo = _mm512_add_epi16(
+                    acc_px_o_lo,
+                    _mm512_cvtepu8_epi16(_mm512_castsi512_si256(sum_px_o)),
+                );
+                acc_px_o_hi = _mm512_add_epi16(
+                    acc_px_o_hi,
+                    _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(sum_px_o)),
                 );
             }
 
@@ -810,6 +850,33 @@ pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: 
             let wp0_f = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(wp0_u16));
             let wp1_f = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(wp1_u16));
 
+            let px_even16 = _mm256_add_epi16(
+                _mm256_add_epi16(
+                    _mm512_castsi512_si256(acc_px_e_lo),
+                    _mm512_extracti64x4_epi64::<1>(acc_px_e_lo),
+                ),
+                _mm256_add_epi16(
+                    _mm512_castsi512_si256(acc_px_e_hi),
+                    _mm512_extracti64x4_epi64::<1>(acc_px_e_hi),
+                ),
+            );
+            let px_odd16 = _mm256_add_epi16(
+                _mm256_add_epi16(
+                    _mm512_castsi512_si256(acc_px_o_lo),
+                    _mm512_extracti64x4_epi64::<1>(acc_px_o_lo),
+                ),
+                _mm256_add_epi16(
+                    _mm512_castsi512_si256(acc_px_o_hi),
+                    _mm512_extracti64x4_epi64::<1>(acc_px_o_hi),
+                ),
+            );
+            let px_unpack_lo = _mm256_unpacklo_epi16(px_even16, px_odd16);
+            let px_unpack_hi = _mm256_unpackhi_epi16(px_even16, px_odd16);
+            let px0_u16 = _mm256_permute2x128_si256::<0x20>(px_unpack_lo, px_unpack_hi);
+            let px1_u16 = _mm256_permute2x128_si256::<0x31>(px_unpack_lo, px_unpack_hi);
+            let px0_f = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(px0_u16));
+            let px1_f = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(px1_u16));
+
             // Vectorized finish + register pruning over two 16-slot chunks.
             for chunk in 0..2 {
                 let slot0 = block * 32 + chunk * 16;
@@ -834,39 +901,61 @@ pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: 
                     continue;
                 }
                 let in_range = slot0 + 16 <= padded8;
+                let px_chunk = if chunk == 0 { px0_f } else { px1_f };
                 let (v_res, v_scale, v_ferr, px_f) = if in_range {
-                    let pxv = if params.popcount_u32 {
-                        _mm512_cvtepi32_ps(_mm512_loadu_si512(pop_ptr.add(slot0 * 4) as *const __m512i))
-                    } else {
-                        _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(
-                            _mm256_loadu_si256(pop_ptr.add(slot0 * 2) as *const __m256i),
+                    let res = if factors_f16 {
+                        _mm512_cvtph_ps(_mm256_loadu_si256(
+                            res_ptr.add(slot0 * 2) as *const __m256i,
                         ))
+                    } else {
+                        _mm512_loadu_ps(res_ptr.add(slot0 * 4) as *const f32)
                     };
-                    (
-                        _mm512_loadu_ps(res_ptr.add(slot0)),
-                        _mm512_loadu_ps(scales_ptr.add(slot0)),
-                        _mm512_loadu_ps(ferr_ptr.add(slot0)),
-                        pxv,
-                    )
+                    let scale = if factors_f16 {
+                        _mm512_cvtph_ps(_mm256_loadu_si256(
+                            scales_ptr.add(slot0 * 2) as *const __m256i,
+                        ))
+                    } else {
+                        _mm512_loadu_ps(scales_ptr.add(slot0 * 4) as *const f32)
+                    };
+                    let ferr = if factors_f16 {
+                        _mm512_cvtph_ps(_mm256_loadu_si256(
+                            ferr_ptr.add(slot0 * 2) as *const __m256i,
+                        ))
+                    } else {
+                        _mm512_loadu_ps(ferr_ptr.add(slot0 * 4) as *const f32)
+                    };
+                    (res, scale, ferr, px_chunk)
                 } else {
                     let mut res = [0.0f32; 16];
                     let mut scales = [0.0f32; 16];
                     let mut ferrs = [0.0f32; 16];
-                    let mut px = [0u32; 16];
                     for l in 0..16 {
                         let slot = slot0 + l;
                         if slot < padded8 {
-                            res[l] = read_f32_at(params.res_norm_sqs_bytes, slot);
-                            scales[l] = read_f32_at(params.scales_bytes, slot);
-                            ferrs[l] = read_f32_at(params.f_errors_bytes, slot);
-                            px[l] = read_pop(slot);
+                            res[l] = read_factor_at(
+                                params.res_norm_sqs_bytes,
+                                factors_f16,
+                                slot,
+                            );
+                            scales[l] = read_factor_at(
+                                params.scales_bytes,
+                                factors_f16,
+                                slot,
+                            );
+                            ferrs[l] = read_factor_at(
+                                params.f_errors_bytes,
+                                factors_f16,
+                                slot,
+                            );
                         }
                     }
+                    let mut px = [0.0f32; 16];
+                    _mm512_storeu_ps(px.as_mut_ptr(), px_chunk);
                     (
                         _mm512_loadu_ps(res.as_ptr()),
                         _mm512_loadu_ps(scales.as_ptr()),
                         _mm512_loadu_ps(ferrs.as_ptr()),
-                        _mm512_cvtepi32_ps(_mm512_loadu_si512(px.as_ptr() as *const __m512i)),
+                        _mm512_loadu_ps(px.as_ptr()),
                     )
                 };
                 let wp_f = if chunk == 0 { wp0_f } else { wp1_f };
@@ -905,17 +994,7 @@ pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: 
                     while m != 0 {
                         let l = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let slot = slot0 + l;
-                        let doc_id = u64::from_le_bytes(
-                            params.doc_ids_bytes[slot * 8..slot * 8 + 8]
-                                .try_into()
-                                .unwrap(),
-                        );
-                        out.push(LeafCandidate {
-                            doc_id,
-                            dist: dists[l],
-                            lower_bound: lbs[l],
-                        });
+                        emit((slot0 + l) as u32, dists[l], lbs[l]);
                     }
                 }
             }
@@ -923,21 +1002,42 @@ pub(super) unsafe fn score_leaf_fastscan_avx512<const METRIC: u8, const MASKED: 
     }
 }
 
-#[target_feature(enable = "avx2,ssse3,fma")]
-pub(super) unsafe fn score_leaf_fastscan_avx2<const METRIC: u8, const MASKED: bool>(
+/// Build an AVX2 lane mask from 8 low-bit flags (`-1` per set lane, `0` otherwise).
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn mask8_from_bits(bits: u8) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    _mm256_castsi256_ps(_mm256_setr_epi32(
+        if bits & 1 != 0 { -1 } else { 0 },
+        if bits & 2 != 0 { -1 } else { 0 },
+        if bits & 4 != 0 { -1 } else { 0 },
+        if bits & 8 != 0 { -1 } else { 0 },
+        if bits & 16 != 0 { -1 } else { 0 },
+        if bits & 32 != 0 { -1 } else { 0 },
+        if bits & 64 != 0 { -1 } else { 0 },
+        if bits & 128 != 0 { -1 } else { 0 },
+    ))
+}
+
+/// Score a Fastscan v5 leaf using 8-slot AVX2+FMA+F16C chunk accumulation; surviving lanes
+/// emitted as `(slot, dist, lower_bound)`.
+#[target_feature(enable = "avx2,ssse3,fma,f16c")]
+pub(super) unsafe fn score_leaf_fastscan_avx2<
+    const METRIC: u8,
+    const MASKED: bool,
+    F: FnMut(u32, f32, f32),
+>(
     params: &super::FastscanLeafScoreParams<'_>,
     allowed_slots: &[u64],
-    out: &mut Vec<LeafCandidate>,
+    emit: &mut F,
 ) {
     use std::arch::x86_64::*;
-    use super::scalar::read_f32_at;
+    use super::scalar::read_factor_at;
 
     let n = params.slot_cap;
     let groups = params.padded_dim / 4;
     let blocks = n.div_ceil(32);
-    if !MASKED && params.prune_threshold.is_none() {
-        out.reserve(n);
-    }
     let mut lut_stack = [0u8; FASTSCAN_LUT_STACK_BYTES];
     let lut_heap;
     let lut_slice: &[u8] = if groups * 16 <= FASTSCAN_LUT_STACK_BYTES {
@@ -950,10 +1050,10 @@ pub(super) unsafe fn score_leaf_fastscan_avx2<const METRIC: u8, const MASKED: bo
     };
     let lut_ptr = lut_slice.as_ptr();
     let codes_ptr = params.codes_bytes.as_ptr();
-    let res_ptr = params.res_norm_sqs_bytes.as_ptr() as *const f32;
-    let scales_ptr = params.scales_bytes.as_ptr() as *const f32;
-    let ferr_ptr = params.f_errors_bytes.as_ptr() as *const f32;
-    let pop_ptr = params.code_popcounts_bytes.as_ptr();
+    let res_ptr = params.res_norm_sqs_bytes.as_ptr();
+    let scales_ptr = params.scales_bytes.as_ptr();
+    let ferr_ptr = params.f_errors_bytes.as_ptr();
+    let factors_f16 = params.factors_f16;
 
     let v_vl = _mm256_set1_ps(params.vl);
     let v_delta = _mm256_set1_ps(params.delta);
@@ -968,27 +1068,17 @@ pub(super) unsafe fn score_leaf_fastscan_avx2<const METRIC: u8, const MASKED: bo
     let v_err_scale = _mm256_set1_ps(if METRIC == METRIC_L2 { 2.0 } else { 1.0 });
     let v_thr = _mm256_set1_ps(params.prune_threshold.unwrap_or(f32::INFINITY));
     let mask0f = _mm_set1_epi8(0x0F);
-
-    let padded8 = n.next_multiple_of(8);
-    let read_pop = |slot: usize| -> u32 {
-        if params.popcount_u32 {
-            u32::from_le_bytes(
-                params.code_popcounts_bytes[slot * 4..slot * 4 + 4]
-                    .try_into()
-                    .unwrap(),
-            )
-        } else {
-            u16::from_le_bytes([
-                params.code_popcounts_bytes[slot * 2],
-                params.code_popcounts_bytes[slot * 2 + 1],
-            ]) as u32
-        }
+    let pop_lut = unsafe {
+        _mm_loadu_si128(super::NIBBLE_POPCOUNT_LUT.as_ptr() as *const __m128i)
     };
+    let padded8 = n.next_multiple_of(8);
 
     for block in 0..blocks {
         unsafe {
             let mut acc_qe = _mm256_setzero_si256();
             let mut acc_qo = _mm256_setzero_si256();
+            let mut acc_px_e = _mm256_setzero_si256();
+            let mut acc_px_o = _mm256_setzero_si256();
             let block_ptr = codes_ptr.add(block * groups * 16);
             for s in 0..groups {
                 let packed = _mm_loadu_si128(block_ptr.add(s * 16) as *const __m128i);
@@ -997,64 +1087,92 @@ pub(super) unsafe fn score_leaf_fastscan_avx2<const METRIC: u8, const MASKED: bo
                 let odd_idx = _mm_and_si128(_mm_srli_epi16(packed, 4), mask0f);
                 let even_q = _mm_shuffle_epi8(lut128, even_idx);
                 let odd_q = _mm_shuffle_epi8(lut128, odd_idx);
+                let even_px = _mm_shuffle_epi8(pop_lut, even_idx);
+                let odd_px = _mm_shuffle_epi8(pop_lut, odd_idx);
                 acc_qe = _mm256_add_epi16(acc_qe, _mm256_cvtepu8_epi16(even_q));
                 acc_qo = _mm256_add_epi16(acc_qo, _mm256_cvtepu8_epi16(odd_q));
+                acc_px_e = _mm256_add_epi16(acc_px_e, _mm256_cvtepu8_epi16(even_px));
+                acc_px_o = _mm256_add_epi16(acc_px_o, _mm256_cvtepu8_epi16(odd_px));
             }
             let mut ew = [0u16; 16];
             let mut ow = [0u16; 16];
+            let mut pxe = [0u16; 16];
+            let mut pxo = [0u16; 16];
             _mm256_storeu_si256(ew.as_mut_ptr() as *mut __m256i, acc_qe);
             _mm256_storeu_si256(ow.as_mut_ptr() as *mut __m256i, acc_qo);
+            _mm256_storeu_si256(pxe.as_mut_ptr() as *mut __m256i, acc_px_e);
+            _mm256_storeu_si256(pxo.as_mut_ptr() as *mut __m256i, acc_px_o);
 
             let mut weighted = [0u32; 32];
+            let mut pops = [0u32; 32];
             for lane in 0..32 {
-                weighted[lane] = if lane & 1 == 0 {
-                    ew[lane / 2] as u32
+                if lane & 1 == 0 {
+                    weighted[lane] = ew[lane / 2] as u32;
+                    pops[lane] = pxe[lane / 2] as u32;
                 } else {
-                    ow[lane / 2] as u32
-                };
+                    weighted[lane] = ow[lane / 2] as u32;
+                    pops[lane] = pxo[lane / 2] as u32;
+                }
             }
 
             for chunk in 0..4 {
                 let slot0 = block * 32 + chunk * 8;
                 let in_range = slot0 + 8 <= padded8;
-                let (v_res, v_scale, v_ferr, px_f) = if in_range {
-                    let pxv = if params.popcount_u32 {
-                        _mm256_cvtepi32_ps(_mm256_loadu_si256(pop_ptr.add(slot0 * 4) as *const __m256i))
-                    } else {
-                        _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(
-                            _mm_loadu_si128(pop_ptr.add(slot0 * 2) as *const __m128i),
-                        ))
+                let (v_res, v_scale, v_ferr) = if in_range {
+                    let load = |ptr: *const u8| -> __m256 {
+                        if factors_f16 {
+                            _mm256_cvtph_ps(_mm_loadu_si128(
+                                ptr.add(slot0 * 2) as *const __m128i,
+                            ))
+                        } else {
+                            _mm256_loadu_ps(ptr.add(slot0 * 4) as *const f32)
+                        }
                     };
                     (
-                        _mm256_loadu_ps(res_ptr.add(slot0)),
-                        _mm256_loadu_ps(scales_ptr.add(slot0)),
-                        _mm256_loadu_ps(ferr_ptr.add(slot0)),
-                        pxv,
+                        load(res_ptr),
+                        load(scales_ptr),
+                        load(ferr_ptr),
                     )
                 } else {
                     let mut res = [0.0f32; 8];
                     let mut scales = [0.0f32; 8];
                     let mut ferrs = [0.0f32; 8];
-                    let mut px = [0u32; 8];
                     for l in 0..8 {
                         let slot = slot0 + l;
                         if slot < padded8 {
-                            res[l] = read_f32_at(params.res_norm_sqs_bytes, slot);
-                            scales[l] = read_f32_at(params.scales_bytes, slot);
-                            ferrs[l] = read_f32_at(params.f_errors_bytes, slot);
-                            px[l] = read_pop(slot);
+                            res[l] = read_factor_at(
+                                params.res_norm_sqs_bytes,
+                                factors_f16,
+                                slot,
+                            );
+                            scales[l] = read_factor_at(
+                                params.scales_bytes,
+                                factors_f16,
+                                slot,
+                            );
+                            ferrs[l] = read_factor_at(
+                                params.f_errors_bytes,
+                                factors_f16,
+                                slot,
+                            );
                         }
                     }
                     (
                         _mm256_loadu_ps(res.as_ptr()),
                         _mm256_loadu_ps(scales.as_ptr()),
                         _mm256_loadu_ps(ferrs.as_ptr()),
-                        _mm256_cvtepi32_ps(_mm256_loadu_si256(px.as_ptr() as *const __m256i)),
                     )
                 };
                 let mut wp = [0u32; 8];
                 wp.copy_from_slice(&weighted[chunk * 8..chunk * 8 + 8]);
-                let wp_f = _mm256_cvtepi32_ps(_mm256_loadu_si256(wp.as_ptr() as *const __m256i));
+                let wp_f = _mm256_cvtepi32_ps(_mm256_loadu_si256(
+                    wp.as_ptr() as *const __m256i,
+                ));
+                let mut pp = [0u32; 8];
+                pp.copy_from_slice(&pops[chunk * 8..chunk * 8 + 8]);
+                let px_f = _mm256_cvtepi32_ps(_mm256_loadu_si256(
+                    pp.as_ptr() as *const __m256i,
+                ));
                 let sum_x_q = _mm256_fmadd_ps(v_delta, wp_f, _mm256_mul_ps(v_vl, px_f));
                 let o_bar_dot_q =
                     _mm256_mul_ps(_mm256_fmsub_ps(v_two, sum_x_q, v_sum_q), v_inv_sqrt);
@@ -1096,18 +1214,112 @@ pub(super) unsafe fn score_leaf_fastscan_avx2<const METRIC: u8, const MASKED: bo
                     if MASKED && ((allowed_slots[slot / 64] >> (slot % 64)) & 1) == 0 {
                         continue;
                     }
-                    let doc_id = u64::from_le_bytes(
-                        params.doc_ids_bytes[slot * 8..slot * 8 + 8]
-                            .try_into()
-                            .unwrap(),
-                    );
-                    out.push(LeafCandidate {
-                        doc_id,
-                        dist: dists[l],
-                        lower_bound: lbs[l],
-                    });
+                    emit(slot as u32, dists[l], lbs[l]);
                 }
             }
         }
     }
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn refine_ex1_avx512<const METRIC: u8>(
+    c1_words: &[u64],
+    cex_words: &[u64],
+    rot_q_diff: &[f32],
+    sum_rot_q: f32,
+    res_norm_sq: f32,
+    ex_scale: f32,
+    q_res_norm_sq: f32,
+    zero_res_dist: f32,
+    g_error: f32,
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mut acc1 = _mm512_setzero_ps();
+    let mut acc2 = _mm512_setzero_ps();
+    let mut xor_pop = 0u32;
+    let ptr = rot_q_diff.as_ptr();
+    for w in 0..c1_words.len() {
+        let a = c1_words[w];
+        let b = cex_words[w];
+        xor_pop += (a ^ b).count_ones();
+        for c in 0..4usize {
+            let off = w * 64 + c * 16;
+            let v = unsafe { _mm512_loadu_ps(ptr.add(off)) };
+            let m1 = ((a >> (c * 16)) & 0xFFFF) as u16;
+            let m2 = ((b >> (c * 16)) & 0xFFFF) as u16;
+            acc1 = _mm512_mask_add_ps(acc1, m1, acc1, v);
+            acc2 = _mm512_mask_add_ps(acc2, m2, acc2, v);
+        }
+    }
+    let sum_c1 = _mm512_reduce_add_ps(acc1);
+    let sum_cex = _mm512_reduce_add_ps(acc2);
+    let padded_dim = rot_q_diff.len();
+    let xbar_norm_sq = (9 * padded_dim as u32).saturating_sub(8 * xor_pop);
+    super::scalar::finish_ex1_dist::<METRIC>(
+        sum_c1,
+        sum_cex,
+        sum_rot_q,
+        res_norm_sq,
+        ex_scale,
+        xbar_norm_sq,
+        padded_dim,
+        q_res_norm_sq,
+        zero_res_dist,
+        g_error,
+    )
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn refine_ex1_avx2<const METRIC: u8>(
+    c1_words: &[u64],
+    cex_words: &[u64],
+    rot_q_diff: &[f32],
+    sum_rot_q: f32,
+    res_norm_sq: f32,
+    ex_scale: f32,
+    q_res_norm_sq: f32,
+    zero_res_dist: f32,
+    g_error: f32,
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut xor_pop = 0u32;
+    let ptr = rot_q_diff.as_ptr();
+    for w in 0..c1_words.len() {
+        let a = c1_words[w];
+        let b = cex_words[w];
+        xor_pop += (a ^ b).count_ones();
+        for c in 0..8usize {
+            let off = w * 64 + c * 8;
+            let v = unsafe { _mm256_loadu_ps(ptr.add(off)) };
+            let m1 = unsafe { mask8_from_bits(((a >> (c * 8)) & 0xFF) as u8) };
+            let m2 = unsafe { mask8_from_bits(((b >> (c * 8)) & 0xFF) as u8) };
+            acc1 = _mm256_add_ps(acc1, _mm256_and_ps(v, m1));
+            acc2 = _mm256_add_ps(acc2, _mm256_and_ps(v, m2));
+        }
+    }
+    let mut arr = [0.0f32; 8];
+    unsafe { _mm256_storeu_ps(arr.as_mut_ptr(), acc1) };
+    let sum_c1: f32 = arr.iter().sum();
+    unsafe { _mm256_storeu_ps(arr.as_mut_ptr(), acc2) };
+    let sum_cex: f32 = arr.iter().sum();
+    let padded_dim = rot_q_diff.len();
+    let xbar_norm_sq = (9 * padded_dim as u32).saturating_sub(8 * xor_pop);
+    super::scalar::finish_ex1_dist::<METRIC>(
+        sum_c1,
+        sum_cex,
+        sum_rot_q,
+        res_norm_sq,
+        ex_scale,
+        xbar_norm_sq,
+        padded_dim,
+        q_res_norm_sq,
+        zero_res_dist,
+        g_error,
+    )
 }

@@ -16,7 +16,7 @@ Errors: `DimensionMismatch` and `NonFiniteVector` for a bad query; `InvalidFilte
 Vectors live in a clustering tree (about 100 children per internal node by default; `TreeConfig::large_scale` uses a shallower, wider tree with larger leaves). A query:
 
 1. **Selects leaves** by descending the tree with an intermediate routing beam decoupled from the leaf probe budget `nprobe`. The default path scores `f16` centroids from an in-memory flat arena, exact-rescoring only the winners of a bounded per-level heap; an optional centroid graph over leaf centroids can replace tree descent.
-2. **Scans the surviving leaves** using 1-bit RaBitQ codes (v4 Fastscan layout; v3 leaves remain readable). Candidates carry RaBitQ lower bounds so the scan can prune slots that cannot beat the running top-k threshold.
+2. **Scans the surviving leaves** using 1-bit RaBitQ codes (compact v5 Fastscan layout with `f16` factors/centroids and optional inline 2-bit refinement via `TreeConfig::with_rabitq_bits(2)`). Candidates carry RaBitQ lower bounds so the scan can prune slots that cannot beat the running top-k threshold.
 3. Optionally **reranks** the best candidates using their exact full-precision vectors, reading only candidates whose lower bound beats the running exact k-th distance.
 
 Wider probes look at more clusters (higher recall, more latency). Reranking fixes the ordering error that RaBitQ codes introduce. `SearchOptions::auto(k)` scales `nprobe` from the leaf count and enables adaptive probing for large collections.

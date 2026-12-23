@@ -189,11 +189,83 @@ fn fastscan_luts(params: &super::FastscanLeafScoreParams<'_>) -> Vec<u8> {
     lut
 }
 
+/// Scalar-refined NEON candidate summation for 2-bit extended RaBitQ.
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn score_leaf_fastscan_neon<const METRIC: u8, const MASKED: bool>(
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn refine_ex1_neon<const METRIC: u8>(
+    c1_words: &[u64],
+    cex_words: &[u64],
+    rot_q_diff: &[f32],
+    sum_rot_q: f32,
+    res_norm_sq: f32,
+    ex_scale: f32,
+    q_res_norm_sq: f32,
+    zero_res_dist: f32,
+    g_error: f32,
+) -> (f32, f32) {
+    use std::arch::aarch64::*;
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut xor_pop = 0u32;
+    let ptr = rot_q_diff.as_ptr();
+    for w in 0..c1_words.len() {
+        let a = c1_words[w];
+        let b = cex_words[w];
+        xor_pop += (a ^ b).count_ones();
+        for c in 0..16usize {
+            let off = w * 64 + c * 4;
+            let v = unsafe { vld1q_f32(ptr.add(off)) };
+            let bits1 = ((a >> (c * 4)) & 0xF) as u32;
+            let bits2 = ((b >> (c * 4)) & 0xF) as u32;
+            let man1 = [
+                if bits1 & 1 != 0 { u32::MAX } else { 0 },
+                if bits1 & 2 != 0 { u32::MAX } else { 0 },
+                if bits1 & 4 != 0 { u32::MAX } else { 0 },
+                if bits1 & 8 != 0 { u32::MAX } else { 0 },
+            ];
+            let man2 = [
+                if bits2 & 1 != 0 { u32::MAX } else { 0 },
+                if bits2 & 2 != 0 { u32::MAX } else { 0 },
+                if bits2 & 4 != 0 { u32::MAX } else { 0 },
+                if bits2 & 8 != 0 { u32::MAX } else { 0 },
+            ];
+            let m1 = unsafe { vld1q_u32(man1.as_ptr()) };
+            let m2 = unsafe { vld1q_u32(man2.as_ptr()) };
+            let masked1 =
+                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(v), m1));
+            let masked2 =
+                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(v), m2));
+            acc1 = vaddq_f32(acc1, masked1);
+            acc2 = vaddq_f32(acc2, masked2);
+        }
+    }
+    let sum_c1 = vaddvq_f32(acc1);
+    let sum_cex = vaddvq_f32(acc2);
+    let padded_dim = rot_q_diff.len();
+    let xbar_norm_sq = (9 * padded_dim as u32).saturating_sub(8 * xor_pop);
+    super::scalar::finish_ex1_dist::<METRIC>(
+        sum_c1,
+        sum_cex,
+        sum_rot_q,
+        res_norm_sq,
+        ex_scale,
+        xbar_norm_sq,
+        padded_dim,
+        q_res_norm_sq,
+        zero_res_dist,
+        g_error,
+    )
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn score_leaf_fastscan_neon<
+    const METRIC: u8,
+    const MASKED: bool,
+    F: FnMut(u32, f32, f32),
+>(
     params: &super::FastscanLeafScoreParams<'_>,
     allowed_slots: &[u64],
-    out: &mut Vec<LeafCandidate>,
+    emit: &mut F,
 ) {
     use std::arch::aarch64::*;
     use super::scalar::fastscan_slot_dist;
@@ -201,28 +273,11 @@ pub(super) unsafe fn score_leaf_fastscan_neon<const METRIC: u8, const MASKED: bo
     let n = params.slot_cap;
     let groups = params.padded_dim / 4;
     let blocks = n.div_ceil(32);
-    if !MASKED {
-        out.reserve(n);
-    }
     let lut = fastscan_luts(params);
     let codes_ptr = params.codes_bytes.as_ptr();
     let lut_ptr = lut.as_ptr();
     let mask0f = vdupq_n_u8(0x0F);
-    // p_x comes from the stored popcounts (see the x86 kernels).
-    let read_pop = |slot: usize| -> u32 {
-        if params.popcount_u32 {
-            u32::from_le_bytes(
-                params.code_popcounts_bytes[slot * 4..slot * 4 + 4]
-                    .try_into()
-                    .unwrap(),
-            )
-        } else {
-            u16::from_le_bytes([
-                params.code_popcounts_bytes[slot * 2],
-                params.code_popcounts_bytes[slot * 2 + 1],
-            ]) as u32
-        }
-    };
+    let pop_lut = vld1q_u8(super::NIBBLE_POPCOUNT_LUT.as_ptr());
 
     for block in 0..blocks {
         unsafe {
@@ -230,6 +285,10 @@ pub(super) unsafe fn score_leaf_fastscan_neon<const METRIC: u8, const MASKED: bo
             let mut qe_hi = vdupq_n_u16(0);
             let mut qo_lo = vdupq_n_u16(0);
             let mut qo_hi = vdupq_n_u16(0);
+            let mut pe_lo = vdupq_n_u16(0);
+            let mut pe_hi = vdupq_n_u16(0);
+            let mut po_lo = vdupq_n_u16(0);
+            let mut po_hi = vdupq_n_u16(0);
             let block_ptr = codes_ptr.add(block * groups * 16);
             for s in 0..groups {
                 let packed = vld1q_u8(block_ptr.add(s * 16));
@@ -238,17 +297,29 @@ pub(super) unsafe fn score_leaf_fastscan_neon<const METRIC: u8, const MASKED: bo
                 let odd_idx = vandq_u8(vshrq_n_u8::<4>(packed), mask0f);
                 let even_q = vqtbl1q_u8(lutv, even_idx);
                 let odd_q = vqtbl1q_u8(lutv, odd_idx);
+                let even_px = vqtbl1q_u8(pop_lut, even_idx);
+                let odd_px = vqtbl1q_u8(pop_lut, odd_idx);
                 qe_lo = vaddq_u16(qe_lo, vmovl_u8(vget_low_u8(even_q)));
                 qe_hi = vaddq_u16(qe_hi, vmovl_u8(vget_high_u8(even_q)));
                 qo_lo = vaddq_u16(qo_lo, vmovl_u8(vget_low_u8(odd_q)));
                 qo_hi = vaddq_u16(qo_hi, vmovl_u8(vget_high_u8(odd_q)));
+                pe_lo = vaddq_u16(pe_lo, vmovl_u8(vget_low_u8(even_px)));
+                pe_hi = vaddq_u16(pe_hi, vmovl_u8(vget_high_u8(even_px)));
+                po_lo = vaddq_u16(po_lo, vmovl_u8(vget_low_u8(odd_px)));
+                po_hi = vaddq_u16(po_hi, vmovl_u8(vget_high_u8(odd_px)));
             }
             let mut ew = [0u16; 16];
             let mut ow = [0u16; 16];
+            let mut pxe = [0u16; 16];
+            let mut pxo = [0u16; 16];
             vst1q_u16(ew.as_mut_ptr(), qe_lo);
             vst1q_u16(ew.as_mut_ptr().add(8), qe_hi);
             vst1q_u16(ow.as_mut_ptr(), qo_lo);
             vst1q_u16(ow.as_mut_ptr().add(8), qo_hi);
+            vst1q_u16(pxe.as_mut_ptr(), pe_lo);
+            vst1q_u16(pxe.as_mut_ptr().add(8), pe_hi);
+            vst1q_u16(pxo.as_mut_ptr(), po_lo);
+            vst1q_u16(pxo.as_mut_ptr().add(8), po_hi);
 
             for lane in 0..32usize {
                 let slot = block * 32 + lane;
@@ -258,28 +329,18 @@ pub(super) unsafe fn score_leaf_fastscan_neon<const METRIC: u8, const MASKED: bo
                 if MASKED && ((allowed_slots[slot / 64] >> (slot % 64)) & 1) == 0 {
                     continue;
                 }
-                let weighted = if lane & 1 == 0 {
-                    ew[lane / 2] as u32
+                let (weighted, pops) = if lane & 1 == 0 {
+                    (ew[lane / 2] as u32, pxe[lane / 2] as u32)
                 } else {
-                    ow[lane / 2] as u32
+                    (ow[lane / 2] as u32, pxo[lane / 2] as u32)
                 };
-                let pops = read_pop(slot);
                 let (dist, lb) = fastscan_slot_dist::<METRIC>(params, slot, weighted, pops);
                 if let Some(t) = params.prune_threshold
                     && lb > t
                 {
                     continue;
                 }
-                let doc_id = u64::from_le_bytes(
-                    params.doc_ids_bytes[slot * 8..slot * 8 + 8]
-                        .try_into()
-                        .unwrap(),
-                );
-                out.push(LeafCandidate {
-                    doc_id,
-                    dist,
-                    lower_bound: lb,
-                });
+                emit(slot as u32, dist, lb);
             }
         }
     }

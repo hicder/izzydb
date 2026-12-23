@@ -31,7 +31,11 @@ pub const FTS_BLOCK_SIZE: usize = ROW_BLOCK_SIZE;
 pub const FTS_SKIP_CHUNK_SIZE: usize = 256;
 
 /// Number of contiguous rows packed into one sealed-segment vector chunk (`cf_vector_chunks`).
-pub const VECTOR_CHUNK_SIZE: usize = 64;
+///
+/// 8-slot chunks (`8 × dim × elem_bytes + 1 B` presence mask) fit a handful of
+/// scattered rerank reads into a single 4 KiB SSD page while cutting read
+/// amplification 8× versus the former 64-slot slabs.
+pub const VECTOR_CHUNK_SIZE: usize = 8;
 
 /// Number of contiguous rows packed into one sealed-segment RaBitQ code chunk (`cf_rabitq_codes`).
 pub const RABITQ_CHUNK_SIZE: usize = 256;
@@ -337,13 +341,83 @@ impl DistanceMetric {
     }
 }
 
+/// Persisted element encoding of exact vectors in `cf_vectors` / `cf_vector_chunks`.
+///
+/// Chosen per collection via [`TreeConfig::vector_storage_dtype`] and persisted in
+/// [`AnnMeta`](izzydb_storage::node::AnnMeta); `F32` is the exact default and
+/// `F16` halves vector storage at a small relative-precision cost.
+///
+/// ```text
+/// let cfg = TreeConfig::new(96, DistanceMetric::L2Squared)
+///     .with_vector_storage_dtype(VectorStorageDtype::F16);
+/// assert_eq!(VectorStorageDtype::F16.vec_bytes(96), 192);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum VectorStorageDtype {
+    /// IEEE-754 binary32 (`4` bytes per component), the default exact encoding.
+    #[default]
+    F32 = 0,
+    /// IEEE-754 binary16 (`2` bytes per component) with nearest-even rounding.
+    F16 = 1,
+}
+
+impl VectorStorageDtype {
+    /// Persisted one-byte discriminant.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a persisted discriminant, rejecting unknown values as corruption.
+    #[inline]
+    pub fn from_u8(val: u8) -> Result<Self> {
+        match val {
+            0 => Ok(Self::F32),
+            1 => Ok(Self::F16),
+            other => Err(TreeError::CorruptedData(format!(
+                "unknown VectorStorageDtype byte: {other}"
+            ))),
+        }
+    }
+
+    /// Bytes per vector component in this encoding.
+    #[inline]
+    pub const fn elem_bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 => 2,
+        }
+    }
+
+    /// Encoded byte length of one vector of dimensionality `dim`.
+    #[inline]
+    pub const fn vec_bytes(self, dim: usize) -> usize {
+        dim * self.elem_bytes()
+    }
+}
+
 /// Configuration for a clustering tree database.
+///
+/// Controls vector geometry, on-disk vector storage dtype, RaBitQ leaf precision,
+/// tree fanout/leaf bounds, multi-assignment replication, and LIRE reassignment.
+///
+/// ```text
+/// let cfg = TreeConfig::new(96, DistanceMetric::L2Squared)
+///     .with_vector_storage_dtype(VectorStorageDtype::F16)
+///     .with_rabitq_bits(2);
+/// cfg.validate()?;
+/// ```
 #[derive(Debug, Clone)]
 pub struct TreeConfig {
     /// Vector dimensionality.
     pub dim: usize,
     /// Similarity/distance metric.
     pub metric: DistanceMetric,
+    /// On-disk vector element dtype for `cf_vector_chunks` (`F32` default, opt-in `F16`).
+    pub vector_storage_dtype: VectorStorageDtype,
+    /// RaBitQ code precision persisted in leaves (`1` default, `2` opt-in extended code).
+    pub rabitq_bits: u8,
 
     /// Minimum number of children in a non-root internal node.
     pub min_internal_fanout: usize,
@@ -379,6 +453,8 @@ impl TreeConfig {
         Self {
             dim,
             metric,
+            vector_storage_dtype: VectorStorageDtype::F32,
+            rabitq_bits: 1,
             min_internal_fanout: 32,
             max_internal_fanout: 160,
             min_leaf_size: 32,
@@ -406,6 +482,8 @@ impl TreeConfig {
         Self {
             dim,
             metric,
+            vector_storage_dtype: VectorStorageDtype::F32,
+            rabitq_bits: 1,
             min_internal_fanout: 64,
             max_internal_fanout: 256,
             min_leaf_size: 256,
@@ -450,6 +528,18 @@ impl TreeConfig {
         self
     }
 
+    /// Override the persisted vector storage element dtype (`F32` default or `F16`).
+    pub fn with_vector_storage_dtype(mut self, dtype: VectorStorageDtype) -> Self {
+        self.vector_storage_dtype = dtype;
+        self
+    }
+
+    /// Override the RaBitQ leaf code precision (`1` default or `2` extended inline code).
+    pub fn with_rabitq_bits(mut self, bits: u8) -> Self {
+        self.rabitq_bits = bits;
+        self
+    }
+
     /// Hard per-leaf entry cap accounting for replicated entries: `ceil(max_leaf_size * 1.5)`.
     pub fn leaf_replica_cap(&self) -> usize {
         leaf_replica_cap(self.max_leaf_size)
@@ -459,6 +549,12 @@ impl TreeConfig {
     pub fn validate(&self) -> Result<()> {
         if self.dim == 0 {
             return Err(TreeError::InvalidConfig("dim must be > 0".into()));
+        }
+        if self.rabitq_bits != 1 && self.rabitq_bits != 2 {
+            return Err(TreeError::InvalidConfig(format!(
+                "rabitq_bits must be 1 or 2, got {}",
+                self.rabitq_bits
+            )));
         }
         if self.min_leaf_size < 1 {
             return Err(TreeError::InvalidConfig(
@@ -652,6 +748,14 @@ mod tests {
         assert!(bad.validate().is_err());
         let bad2 = TreeConfig::new(8, DistanceMetric::L2Squared).with_replication(9, 0.35, 1.0, true);
         assert!(bad2.validate().is_err());
+        let bad3 = TreeConfig::new(8, DistanceMetric::L2Squared).with_rabitq_bits(3);
+        assert!(bad3.validate().is_err());
+        let f16 = TreeConfig::new(8, DistanceMetric::L2Squared)
+            .with_vector_storage_dtype(VectorStorageDtype::F16)
+            .with_rabitq_bits(2);
+        f16.validate().unwrap();
+        assert_eq!(f16.vector_storage_dtype, VectorStorageDtype::F16);
+        assert_eq!(f16.rabitq_bits, 2);
         let small = TreeConfig::new(8, DistanceMetric::Cosine);
         assert_eq!(small.max_replicas, 1);
         assert_eq!(small.leaf_replica_cap(), 240);

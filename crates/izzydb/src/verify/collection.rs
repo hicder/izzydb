@@ -405,7 +405,8 @@ pub fn verify_collection_invariants(
                 }
                 let expected_len = (entry.meta.row_count - base_local)
                     .min(VECTOR_CHUNK_SIZE as u32) as usize;
-                let view = VectorChunkView::parse(v, dim)?;
+                let view =
+                    VectorChunkView::parse(v, dim, storage.vector_dtype())?;
                 if view.chunk_len() != expected_len {
                     return Err(TreeError::InvariantViolation(format!(
                         "cf_vector_chunks ({seg}, {chunk_idx}) len {} != expected {expected_len}",
@@ -417,9 +418,9 @@ pub fn verify_collection_invariants(
                     let slot = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     let row = RowId::new(seg, base_local + slot as u32);
-                    let vbytes = view.vector_bytes(slot).expect("bit set in mask");
+                    let vb = view.vector_view(slot).expect("bit set in mask");
                     if chunk_vectors
-                        .insert(row, decode_f32_slice(vbytes, dim)?)
+                        .insert(row, vb.decode_f32(dim)?)
                         .is_some()
                     {
                         return Err(TreeError::InvariantViolation(format!(

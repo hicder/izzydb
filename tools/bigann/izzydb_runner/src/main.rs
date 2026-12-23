@@ -27,7 +27,7 @@ use arrow_array::{
     ListArray, RecordBatch, UInt32Array, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema};
-use izzydb::config::DistanceMetric;
+use izzydb::config::{DistanceMetric, VectorStorageDtype};
 use izzydb::{AnnSearchProfile, Collection, CollectionConfig, SearchOptions, TreeConfig};
 use izzydb_bulk::{BulkImportConfig, bulk_import};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -52,7 +52,7 @@ impl DType {
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  izzydb_runner build --db DIR (--input FILE | --parquet FILE) --dim D --dtype f32|u8 --metric l2|cosine|dot [options]\n  izzydb_runner serve --db DIR --dim D --metric l2|cosine|dot [options]\n  izzydb_runner build-graph --db DIR --dim D --metric l2|cosine|dot [--block-cache-mb N]\n  izzydb_runner shard-parquet --input FILE --output FILE --dim D --num-shards N --shard S\n  izzydb_runner compute-gt --parquet FILE --queries FILE --output FILE --dim D --k N [--parent-gt FILE --num-shards N --shard S]\n  izzydb_runner bench --db DIR --dim D --metric l2|cosine|dot --queries FILE --gt FILE [--parent-gt FILE --num-shards N --shard S] [--k N --nprobe N --beam-width N --rerank N --routing-probe-expand F --centroid-beam-scale F --max-extra N --centroid-prune-eps F --adaptive-probing B --centroid-graph B --block-cache-mb N --direct-io B --warmup N --reps N --concurrency N --max-queries N --profile-stages B --json-out FILE]"
+        "usage:\n  izzydb_runner build --db DIR (--input FILE | --parquet FILE) --dim D --dtype f32|u8 --metric l2|cosine|dot [--vector-storage-dtype f32|f16] [--rabitq-bits 1|2] [options]\n  izzydb_runner serve --db DIR --dim D --metric l2|cosine|dot [--vector-storage-dtype f32|f16] [--rabitq-bits 1|2] [options]\n  izzydb_runner build-graph --db DIR --dim D --metric l2|cosine|dot [--vector-storage-dtype f32|f16] [--rabitq-bits 1|2] [--block-cache-mb N]\n  izzydb_runner shard-parquet --input FILE --output FILE --dim D --num-shards N --shard S\n  izzydb_runner compute-gt --parquet FILE --queries FILE --output FILE --dim D --k N [--parent-gt FILE --num-shards N --shard S]\n  izzydb_runner bench --db DIR --dim D --metric l2|cosine|dot --queries FILE --gt FILE [--vector-storage-dtype f32|f16] [--rabitq-bits 1|2] [--parent-gt FILE --num-shards N --shard S] [--k N --nprobe N --beam-width N --rerank N --routing-probe-expand F --centroid-beam-scale F --max-extra N --centroid-prune-eps F --adaptive-probing B --centroid-graph B --block-cache-mb N --direct-io B --warmup N --reps N --concurrency N --max-queries N --profile-stages B --json-out FILE]"
     );
     std::process::exit(2);
 }
@@ -75,6 +75,17 @@ fn parse_dtype(s: &str) -> DType {
         "u8" | "uint8" => DType::U8,
         other => {
             eprintln!("unknown dtype: {other}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn parse_vector_storage_dtype(s: &str) -> VectorStorageDtype {
+    match s {
+        "f32" | "float32" => VectorStorageDtype::F32,
+        "f16" | "float16" => VectorStorageDtype::F16,
+        other => {
+            eprintln!("unknown vector storage dtype: {other}");
             std::process::exit(2);
         }
     }
@@ -107,6 +118,8 @@ struct Cli {
     centroid_graph: bool,
     block_cache_mb: Option<usize>,
     direct_io: bool,
+    vector_storage_dtype: VectorStorageDtype,
+    rabitq_bits: u8,
     queries: Option<PathBuf>,
     gt: Option<PathBuf>,
     k: usize,
@@ -154,6 +167,8 @@ fn parse_cli() -> Cli {
     let mut centroid_graph = false;
     let mut block_cache_mb: Option<usize> = None;
     let mut direct_io = false;
+    let mut vector_storage_dtype = VectorStorageDtype::F32;
+    let mut rabitq_bits: u8 = 1;
     let mut queries: Option<PathBuf> = None;
     let mut gt: Option<PathBuf> = None;
     let mut k: usize = 10;
@@ -256,6 +271,16 @@ fn parse_cli() -> Cli {
                     _ => usage(),
                 };
             }
+            "--vector-storage-dtype" => {
+                vector_storage_dtype = parse_vector_storage_dtype(&next());
+            }
+            "--rabitq-bits" => {
+                rabitq_bits = match next().as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    _ => usage(),
+                };
+            }
             "--queries" => queries = Some(PathBuf::from(next())),
             "--gt" => gt = Some(PathBuf::from(next())),
             "--k" => k = next().parse().unwrap_or_else(|_| usage()),
@@ -336,6 +361,8 @@ fn parse_cli() -> Cli {
         centroid_graph,
         block_cache_mb,
         direct_io,
+        vector_storage_dtype,
+        rabitq_bits,
         queries,
         gt,
         k,
@@ -389,6 +416,9 @@ fn collection_config(cli: &Cli) -> CollectionConfig {
             cli.enable_rng_pruning.unwrap_or(d_rng),
         );
     }
+    tree = tree
+        .with_vector_storage_dtype(cli.vector_storage_dtype)
+        .with_rabitq_bits(cli.rabitq_bits);
     let mut cfg = CollectionConfig::new(tree);
     if let Some(mb) = cli.block_cache_mb {
         cfg = cfg.with_block_cache_bytes(mb * 1024 * 1024);

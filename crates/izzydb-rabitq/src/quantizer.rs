@@ -89,6 +89,47 @@ pub fn query_error_factor(_rot_res: &[f32], res_norm_sq: f32, _padded_dim: usize
     res_norm_sq.sqrt()
 }
 
+/// Confidence multiplier applied to the 2-bit extended RaBitQ error bound
+/// ([`ex1_error_factor`]) so `est_dist - err_scale * ex_f_error * g_error` is a valid
+/// lower bound for `>= 99%` of entries across dims `{64, 96, 128, 768}` and metrics
+/// `{L2Squared, Cosine, DotProduct}`.
+///
+/// The bound is calibrated by `test_ex1_f_error_lower_bound_coverage` in this module.
+pub const RABITQ_EX1_ERROR_CONFIDENCE: f32 = 3.0;
+
+/// Per-entry 2-bit extended RaBitQ error factor derived from stored factors and codes:
+///
+/// ```text
+/// o_2       = ||x - c|| / (ex_scale * sqrt(x_bar_norm_sq))   (clamped to [0, 1])
+/// ex_f_error = ||x - c|| * sqrt(1 - o_2^2) / (o_2 * sqrt(padded_dim - 1))
+///              * RABITQ_EX1_ERROR_CONFIDENCE
+/// ```
+///
+/// `xbar_norm_sq = 9 * padded_dim - 8 * popcnt(c_1 ^ c_ex)` is exact from the two codes,
+/// so no extra bytes need to be persisted per slot. Returns `0.0` for zero residuals.
+pub fn ex1_error_factor(
+    res_norm_sq: f32,
+    ex_scale: f32,
+    xbar_norm_sq: u32,
+    padded_dim: usize,
+) -> f32 {
+    if res_norm_sq <= 0.0 || ex_scale <= 0.0 || xbar_norm_sq == 0 || padded_dim < 2 {
+        return 0.0;
+    }
+    let norm = res_norm_sq.sqrt();
+    let denom = ex_scale * (xbar_norm_sq as f32).sqrt();
+    if denom <= 0.0 {
+        return 0.0;
+    }
+    let o_2 = (norm / denom).clamp(0.0, 1.0);
+    if o_2 <= 0.0 {
+        return 0.0;
+    }
+    let denom = (padded_dim - 1) as f32;
+    norm * (1.0 - o_2 * o_2).max(0.0).sqrt() / (o_2 * denom.sqrt())
+        * RABITQ_EX1_ERROR_CONFIDENCE
+}
+
 /// Reusable scratch buffers for zero-allocation RaBitQ encoding.
 #[derive(Debug, Clone, Default)]
 pub struct EncodeScratch {
@@ -105,15 +146,31 @@ pub struct QuantizedQueryMeta {
 }
 
 /// Reusable scratch buffers for zero-allocation query preparation across leaves in a beam.
+///
+/// Holds the rotated query, optional rotated residual, legacy query bit-planes, v5
+/// Fastscan query values, and leaf-centroid decode buffers so leaf scoring does not
+/// allocate per probed leaf.
+///
+/// ```text
+/// let mut scratch = QueryScratch::new(quantizer.padded_dim(), quantizer.num_words());
+/// quantizer.rotate_into(query, &mut scratch.rot_q);
+/// ```
 #[derive(Debug, Clone)]
 pub struct QueryScratch {
+    /// Rotated query vector `P^{-1}(q)` (`padded_dim` values).
     pub rot_q: Vec<f32>,
+    /// Rotated query residual `rot_q - rot_c` buffer (`padded_dim` values).
     pub rot_diff: Vec<f32>,
+    /// Four 4-bit query bit-planes for the legacy/popcount routing-style query kernels.
     pub planes: [Vec<u64>; 4],
-    /// Per-dimension 4-bit quantized query values (`0..=15`) for Fastscan leaf format v4:
+    /// Quantized 4-bit query coordinate values (`0..=15`) for Fastscan leaf format v5:
     /// `q_values[j]` is the quantized rotated query coordinate later folded by the
     /// transposed-nibble LUT kernels (`vl + delta * q_values[j]` approximates it).
     pub q_values: Vec<u8>,
+    /// Scratch buffer for decoding the current leaf centroid to `f32`.
+    pub centroid_f32: Vec<f32>,
+    /// Scratch buffer for decoding the current leaf rotated centroid to `f32`.
+    pub rotated_centroid_f32: Vec<f32>,
 }
 
 impl QueryScratch {
@@ -123,6 +180,8 @@ impl QueryScratch {
             rot_diff: vec![0.0f32; padded_dim],
             planes: std::array::from_fn(|_| vec![0u64; num_words]),
             q_values: vec![0u8; padded_dim],
+            centroid_f32: Vec::with_capacity(padded_dim),
+            rotated_centroid_f32: Vec::with_capacity(padded_dim),
         }
     }
 }
@@ -210,6 +269,26 @@ pub fn pack_query_values_from_diff_bytes(
         return meta;
     }
     pack_query_values_from_diff_bytes_scalar(rot_q, rot_c_bytes, q_values)
+}
+
+/// Quantize `rot_q - rot_c` (both `f32` slices) into 4-bit values (`0..=15`) plus scale
+/// metadata without requiring a pre-encoded byte buffer.
+pub fn pack_query_values_from_diff_f32(
+    rot_q: &[f32],
+    rot_c: &[f32],
+    q_values: &mut [u8],
+) -> QuantizedQueryMeta {
+    debug_assert_eq!(rot_q.len(), rot_c.len());
+    debug_assert_eq!(rot_q.len(), q_values.len());
+    #[cfg(target_endian = "little")]
+    {
+        pack_query_values_from_diff_bytes(rot_q, bytemuck::cast_slice(rot_c), q_values)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let bytes: Vec<u8> = rot_c.iter().flat_map(|x| x.to_le_bytes()).collect();
+        pack_query_values_from_diff_bytes(rot_q, &bytes, q_values)
+    }
 }
 
 fn pack_query_values_from_diff_bytes_scalar(
@@ -401,6 +480,116 @@ impl RabitqQuantizer {
         let o_bar_dot_o = (abs_sum * (self.inv_sqrt_padded_dim as f64)).max(1e-12);
         let scale = (norm / o_bar_dot_o) as f32;
         (norm_sq as f32, scale, popcnt)
+    }
+
+    /// Quantize `vec` relative to its leaf `centroid` into a 1-bit code (`code1_out`) plus an
+    /// inline 1-bit residual extension (`ex_code_out`), returning
+    /// `(res_norm_sq, scale_1bit, ex_scale)`.
+    ///
+    /// The 2-bit approximation is `x_bar[j] = 4 * c_1[j] + 2 * c_ex[j] - 3 ∈ {-3, -1, +1, +3}`,
+    /// choosing the magnitude threshold `tau` from a small grid around the Half-Normal optimum
+    /// `0.9816 / sqrt(padded_dim)` to maximize `<o, x_bar> / ||x_bar||`. `ex_scale` is
+    /// `||x - c|| / <x_bar, o>` and `scale_1bit` is identical to [`Self::encode_into_with_popcnt`].
+    ///
+    /// ```text
+    /// let qtz = RabitqQuantizer::new(96, 7);
+    /// let mut scratch = EncodeScratch::default();
+    /// let mut code1 = vec![0u64; qtz.num_words()];
+    /// let mut ex_code = vec![0u64; qtz.num_words()];
+    /// let (res_norm_sq, scale, ex_scale) =
+    ///     qtz.encode_2bit_into(&x, &c, &mut scratch, &mut code1, &mut ex_code);
+    /// ```
+    pub fn encode_2bit_into(
+        &self,
+        vec: &[f32],
+        centroid: &[f32],
+        scratch: &mut EncodeScratch,
+        code1_out: &mut [u64],
+        ex_code_out: &mut [u64],
+    ) -> (f32, f32, f32) {
+        debug_assert_eq!(vec.len(), self.dim);
+        debug_assert_eq!(centroid.len(), self.dim);
+        debug_assert_eq!(code1_out.len(), self.num_words);
+        debug_assert_eq!(ex_code_out.len(), self.num_words);
+
+        scratch.residual.clear();
+        let mut norm_sq = 0.0f64;
+        for (&x, &c) in vec.iter().zip(centroid.iter()) {
+            let d = x - c;
+            scratch.residual.push(d);
+            norm_sq += (d as f64) * (d as f64);
+        }
+        if norm_sq <= 0.0 {
+            code1_out.fill(0);
+            ex_code_out.fill(0);
+            return (0.0, 0.0, 0.0);
+        }
+        let norm = norm_sq.sqrt();
+        let inv_norm = (1.0 / norm) as f32;
+        for r in &mut scratch.residual {
+            *r *= inv_norm;
+        }
+        self.rotate_into(&scratch.residual, &mut scratch.rotated);
+
+        // 5-point magnitude-threshold grid around the Half-Normal optimum.
+        const TAU_MULTIPLIERS: [f32; 5] = [0.85, 0.93, 1.0, 1.07, 1.15];
+        let base_tau = 0.9816 * self.inv_sqrt_padded_dim;
+        let taus = TAU_MULTIPLIERS.map(|m| base_tau * m);
+        let mut large_sums = [0.0f64; 5];
+        let mut large_counts = [0u32; 5];
+        let mut abs_sum = 0.0f64;
+
+        for (word_idx, chunk) in scratch.rotated.as_chunks::<64>().0.iter().enumerate() {
+            let mut word = 0u64;
+            for (bit, &val) in chunk.iter().enumerate() {
+                if val >= 0.0 {
+                    word |= 1u64 << bit;
+                }
+                let a = val.abs() as f64;
+                abs_sum += a;
+                for k in 0..TAU_MULTIPLIERS.len() {
+                    if val.abs() >= taus[k] {
+                        large_sums[k] += a;
+                        large_counts[k] += 1;
+                    }
+                }
+            }
+            code1_out[word_idx] = word;
+        }
+
+        let padded_dim = self.padded_dim as f64;
+        let mut best_k = 0usize;
+        let mut best_score = f64::NEG_INFINITY;
+        for k in 0..TAU_MULTIPLIERS.len() {
+            let dot = abs_sum + 2.0 * large_sums[k];
+            let norm_xbar = (padded_dim + 8.0 * large_counts[k] as f64).sqrt();
+            let score = dot / norm_xbar.max(1e-12);
+            if score > best_score {
+                best_score = score;
+                best_k = k;
+            }
+        }
+        let tau = taus[best_k];
+        let dot = (abs_sum + 2.0 * large_sums[best_k]).max(1e-12);
+
+        ex_code_out.fill(0);
+        for (word_idx, chunk) in scratch.rotated.as_chunks::<64>().0.iter().enumerate() {
+            let c1_word = code1_out[word_idx];
+            let mut ex_word = 0u64;
+            for (bit, &val) in chunk.iter().enumerate() {
+                let c1 = (c1_word >> bit) & 1 != 0;
+                let large = val.abs() >= tau;
+                if c1 == large {
+                    ex_word |= 1u64 << bit;
+                }
+            }
+            ex_code_out[word_idx] = ex_word;
+        }
+
+        let o_bar_dot_o = (abs_sum * (self.inv_sqrt_padded_dim as f64)).max(1e-12);
+        let scale_1bit = (norm / o_bar_dot_o) as f32;
+        let ex_scale = (norm / dot) as f32;
+        (norm_sq as f32, scale_1bit, ex_scale)
     }
 
     /// Quantize `vec - centroid` in the rotated FWHT domain into 4-bit packed nibbles
@@ -1134,4 +1323,149 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn test_ex1_f_error_lower_bound_coverage() {
+        let mut rng = SmallRng::seed_from_u64(4243);
+        for dim in [64usize, 96, 128, 768] {
+            let qtz = RabitqQuantizer::new(dim, 7);
+            let words = qtz.num_words();
+            let padded_dim = qtz.padded_dim();
+            for metric in [
+                DistanceMetric::L2Squared,
+                DistanceMetric::Cosine,
+                DistanceMetric::DotProduct,
+            ] {
+                let raw_c: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+                let c = prepare_vector(&raw_c, dim, metric).unwrap();
+                let trials = 600;
+                let mut covered = 0usize;
+                let mut scratch = EncodeScratch::default();
+                let mut code1 = vec![0u64; words];
+                let mut ex = vec![0u64; words];
+                for _ in 0..trials {
+                    let raw_x: Vec<f32> =
+                        c.iter().map(|&ci| ci + rng.random_range(-0.4..0.4)).collect();
+                    let x = prepare_vector(&raw_x, dim, metric).unwrap();
+                    let raw_q: Vec<f32> =
+                        c.iter().map(|&ci| ci + rng.random_range(-0.4..0.4)).collect();
+                    let q = prepare_vector(&raw_q, dim, metric).unwrap();
+                    let (res_norm_sq, _scale, ex_scale) = qtz.encode_2bit_into(
+                        &x,
+                        &c,
+                        &mut scratch,
+                        &mut code1,
+                        &mut ex,
+                    );
+                    let mut rot_diff = Vec::new();
+                    let (q_res_norm_sq, zero_res_dist) = match metric {
+                        DistanceMetric::L2Squared => {
+                            let q_res: Vec<f32> =
+                                q.iter().zip(c.iter()).map(|(&a, &b)| a - b).collect();
+                            qtz.rotate_into(&q_res, &mut rot_diff);
+                            let d2 = l2_squared(&q, &c);
+                            (d2, d2)
+                        }
+                        DistanceMetric::Cosine => {
+                            let q_res: Vec<f32> =
+                                q.iter().zip(c.iter()).map(|(&a, &b)| a - b).collect();
+                            qtz.rotate_into(&q_res, &mut rot_diff);
+                            let d2 = l2_squared(&q, &c);
+                            (d2, (1.0 - dot_product(&q, &c)).max(0.0))
+                        }
+                        DistanceMetric::DotProduct => {
+                            qtz.rotate_into(&q, &mut rot_diff);
+                            (0.0, -dot_product(&q, &c))
+                        }
+                    };
+                    let g_error = match metric {
+                        DistanceMetric::DotProduct => {
+                            query_error_factor(&rot_diff, dot_product(&q, &q), padded_dim)
+                        }
+                        _ => query_error_factor(&rot_diff, q_res_norm_sq, padded_dim),
+                    };
+                    let sum_rot_q: f32 = rot_diff.iter().sum();
+                    let (_, lb) = crate::simd::refine_ex1_candidate(
+                        &code1,
+                        &ex,
+                        &rot_diff,
+                        sum_rot_q,
+                        res_norm_sq,
+                        ex_scale,
+                        q_res_norm_sq,
+                        zero_res_dist,
+                        g_error,
+                        metric,
+                    );
+                    let exact = search_distance(metric, &q, &x);
+                    if lb <= exact + 1e-5 {
+                        covered += 1;
+                    }
+                }
+                let frac = covered as f64 / trials as f64;
+                assert!(
+                    frac >= 0.99,
+                    "ex1 dim={dim} metric={metric:?}: lower-bound coverage {frac:.4} below 0.99"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_ex1_two_bit_mse_improves_over_one_bit() {
+        let mut rng = SmallRng::seed_from_u64(990);
+        let dim = 96;
+        let qtz = RabitqQuantizer::new(dim, 11);
+        let words = qtz.num_words();
+        let padded_dim = qtz.padded_dim();
+        let metric = DistanceMetric::L2Squared;
+        let raw_c: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let c = prepare_vector(&raw_c, dim, metric).unwrap();
+        let mut scratch = EncodeScratch::default();
+        let mut code1 = vec![0u64; words];
+        let mut ex = vec![0u64; words];
+        let mut mse1 = 0.0f64;
+        let mut mse2 = 0.0f64;
+        let trials = 200;
+        for _ in 0..trials {
+            let raw_x: Vec<f32> =
+                c.iter().map(|&ci| ci + rng.random_range(-0.4..0.4)).collect();
+            let x = prepare_vector(&raw_x, dim, metric).unwrap();
+            let raw_q: Vec<f32> =
+                c.iter().map(|&ci| ci + rng.random_range(-0.4..0.4)).collect();
+            let q = prepare_vector(&raw_q, dim, metric).unwrap();
+            let (res_norm_sq, scale) = qtz.encode_into(&x, &c, &mut scratch, &mut code1);
+            let mut code_copy = code1.clone();
+            let (res2, _scale2, ex_scale) =
+                qtz.encode_2bit_into(&x, &c, &mut scratch, &mut code_copy, &mut ex);
+            let q_res: Vec<f32> = q.iter().zip(c.iter()).map(|(&a, &b)| a - b).collect();
+            let mut rot_diff = Vec::new();
+            qtz.rotate_into(&q_res, &mut rot_diff);
+            let q_res_norm_sq = l2_squared(&q, &c);
+            let state = qtz.prepare_leaf_query(&q, &c, metric, None);
+            let est1 = state.estimate_distance(res_norm_sq, scale, &code_copy);
+            let g_error = query_error_factor(&rot_diff, q_res_norm_sq, padded_dim);
+            let (est2, _) = crate::simd::refine_ex1_candidate(
+                &code_copy,
+                &ex,
+                &rot_diff,
+                rot_diff.iter().sum(),
+                res2,
+                ex_scale,
+                q_res_norm_sq,
+                q_res_norm_sq,
+                g_error,
+                metric,
+            );
+            let exact = l2_squared(&q, &x);
+            mse1 += ((est1 - exact) as f64).powi(2);
+            mse2 += ((est2 - exact) as f64).powi(2);
+        }
+        mse1 /= trials as f64;
+        mse2 /= trials as f64;
+        assert!(
+            mse2 < mse1 * 0.6,
+            "2-bit MSE {mse2} should be significantly lower than 1-bit MSE {mse1}"
+        );
+    }
 }

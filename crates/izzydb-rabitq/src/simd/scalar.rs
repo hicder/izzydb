@@ -1,3 +1,7 @@
+use izzydb_core::simd::f16_bits_to_f32;
+
+use crate::quantizer::ex1_error_factor;
+
 #[inline(always)]
 fn read_popcount_scalar(params: &super::RabitqLeafScoreParams<'_>, slot: usize) -> u32 {
     if params.popcount_u32 {
@@ -13,6 +17,19 @@ fn read_popcount_scalar(params: &super::RabitqLeafScoreParams<'_>, slot: usize) 
             params.code_popcounts_bytes[off],
             params.code_popcounts_bytes[off + 1],
         ]) as u32
+    }
+}
+
+/// Read one stored leaf factor (`f32` when `factors_f16` is false, else IEEE binary16)
+/// at `slot` from a little-endian padded byte slice.
+#[inline(always)]
+pub(super) fn read_factor_at(bytes: &[u8], factors_f16: bool, slot: usize) -> f32 {
+    if factors_f16 {
+        let off = slot * 2;
+        f16_bits_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
+    } else {
+        let off = slot * 4;
+        f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
     }
 }
 
@@ -114,14 +131,8 @@ pub(super) fn score_leaf_scalar<const METRIC: u8, const MASKED: bool>(
     }
 }
 
-/// Read one little-endian `f32` SoA entry from a leaf byte slice.
-#[inline(always)]
-pub(super) fn read_f32_at(bytes: &[u8], slot: usize) -> f32 {
-    f32::from_le_bytes(bytes[slot * 4..slot * 4 + 4].try_into().unwrap())
-}
-
 /// Finish one Fastscan slot estimate from its integer accumulators: returns
-/// `(dist, lower_bound)` using the same estimator algebra as the v3 popcount kernels
+/// `(dist, lower_bound)` using the same estimator algebra as the popcount kernels
 /// plus the stored-`f_error` lower bound (`dist - err_scale * f_error * g_error`).
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -131,11 +142,11 @@ pub(super) fn fastscan_slot_dist<const METRIC: u8>(
     weighted_pop: u32,
     p_x: u32,
 ) -> (f32, f32) {
-    let res_norm_sq = read_f32_at(params.res_norm_sqs_bytes, slot);
+    let res_norm_sq = read_factor_at(params.res_norm_sqs_bytes, params.factors_f16, slot);
     if res_norm_sq == 0.0 {
         return (params.zero_res_dist, params.zero_res_dist);
     }
-    let scale = read_f32_at(params.scales_bytes, slot);
+    let scale = read_factor_at(params.scales_bytes, params.factors_f16, slot);
     let dist = finish_rabitq_dist::<METRIC>(
         p_x,
         weighted_pop,
@@ -151,9 +162,7 @@ pub(super) fn fastscan_slot_dist<const METRIC: u8>(
         params.q_res_norm_sq,
         params.zero_res_dist,
     );
-    // `finish_rabitq_dist` weighted term uses p0 + 2*p1 + 4*p2 + 8*p3; passing the full
-    // weighted sum as p0 with the rest zero yields exactly `delta * weighted_pop`.
-    let f_error = read_f32_at(params.f_errors_bytes, slot);
+    let f_error = read_factor_at(params.f_errors_bytes, params.factors_f16, slot);
     let err_scale = if METRIC == super::METRIC_L2 { 2.0 } else { 1.0 };
     let mut lb = dist - err_scale * f_error * params.g_error;
     if METRIC != super::METRIC_DOT {
@@ -162,13 +171,17 @@ pub(super) fn fastscan_slot_dist<const METRIC: u8>(
     (dist, lb)
 }
 
-/// Scalar Fastscan v4 kernel: 32-wide transposed-nibble codes accumulated per slot with
-/// the shared finish/prune logic (reference for the SIMD kernels).
+/// Scalar Fastscan v5 kernel: 32-wide transposed-nibble codes accumulated per slot with
+/// on-the-fly nibble-popcount `p_x` and `f16`/`f32` factor widening.
 #[inline]
-pub(super) fn score_leaf_fastscan_scalar<const METRIC: u8, const MASKED: bool>(
+pub(super) fn score_leaf_fastscan_scalar<
+    const METRIC: u8,
+    const MASKED: bool,
+    F: FnMut(u32, f32, f32),
+>(
     params: &super::FastscanLeafScoreParams<'_>,
     allowed_slots: &[u64],
-    out: &mut Vec<super::LeafCandidate>,
+    emit: &mut F,
 ) {
     let n = params.slot_cap;
     if n == 0 {
@@ -178,9 +191,6 @@ pub(super) fn score_leaf_fastscan_scalar<const METRIC: u8, const MASKED: bool>(
     debug_assert_eq!(params.q_values.len(), params.padded_dim);
     let groups = params.padded_dim / 4;
     let blocks = n.div_ceil(32);
-    if !MASKED {
-        out.reserve(n);
-    }
     for block in 0..blocks {
         let block_base = block * groups * 16;
         let block_bytes = &params.codes_bytes[block_base..block_base + groups * 16];
@@ -197,10 +207,10 @@ pub(super) fn score_leaf_fastscan_scalar<const METRIC: u8, const MASKED: bool>(
             for s in 0..groups {
                 let byte = block_bytes[s * 16 + lane / 2];
                 let nib = if lane & 1 == 0 { byte & 0x0F } else { byte >> 4 };
+                p_x += nib.count_ones();
                 for j in 0..4 {
                     if (nib >> j) & 1 != 0 {
                         weighted += params.q_values[s * 4 + j] as u32;
-                        p_x += 1;
                     }
                 }
             }
@@ -210,16 +220,90 @@ pub(super) fn score_leaf_fastscan_scalar<const METRIC: u8, const MASKED: bool>(
             {
                 continue;
             }
-            let doc_id = u64::from_le_bytes(
-                params.doc_ids_bytes[slot * 8..slot * 8 + 8]
-                    .try_into()
-                    .unwrap(),
-            );
-            out.push(super::LeafCandidate {
-                doc_id,
-                dist,
-                lower_bound: lb,
-            });
+            emit(slot as u32, dist, lb);
         }
     }
+}
+
+/// Finish a refined 2-bit estimate from the summed query projections and exact
+/// `xbar_norm_sq`, returning `(dist, lower_bound)`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) fn finish_ex1_dist<const METRIC: u8>(
+    sum_c1: f32,
+    sum_cex: f32,
+    sum_rot_q: f32,
+    res_norm_sq: f32,
+    ex_scale: f32,
+    xbar_norm_sq: u32,
+    padded_dim: usize,
+    q_res_norm_sq: f32,
+    zero_res_dist: f32,
+    g_error: f32,
+) -> (f32, f32) {
+    if res_norm_sq <= 0.0 {
+        return (zero_res_dist, zero_res_dist);
+    }
+    let est_r_dot_q = ex_scale * (4.0 * sum_c1 + 2.0 * sum_cex - 3.0 * sum_rot_q);
+    let dist = match METRIC {
+        super::METRIC_L2 => (res_norm_sq + q_res_norm_sq - 2.0 * est_r_dot_q).max(0.0),
+        super::METRIC_COSINE => {
+            (0.5 * (res_norm_sq + q_res_norm_sq - 2.0 * est_r_dot_q)).max(0.0)
+        }
+        _ => zero_res_dist - est_r_dot_q,
+    };
+    let f_error = ex1_error_factor(res_norm_sq, ex_scale, xbar_norm_sq, padded_dim);
+    let err_scale = if METRIC == super::METRIC_L2 { 2.0 } else { 1.0 };
+    let mut lb = dist - err_scale * f_error * g_error;
+    if METRIC != super::METRIC_DOT {
+        lb = lb.max(0.0);
+    }
+    (dist, lb)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn refine_ex1_scalar<const METRIC: u8>(
+    c1_words: &[u64],
+    cex_words: &[u64],
+    rot_q_diff: &[f32],
+    sum_rot_q: f32,
+    res_norm_sq: f32,
+    ex_scale: f32,
+    q_res_norm_sq: f32,
+    zero_res_dist: f32,
+    g_error: f32,
+) -> (f32, f32) {
+    let mut sum_c1 = 0.0f32;
+    let mut sum_cex = 0.0f32;
+    let mut xor_pop = 0u32;
+    for (w, (&a, &b)) in c1_words.iter().zip(cex_words.iter()).enumerate() {
+        xor_pop += (a ^ b).count_ones();
+        let base = w * 64;
+        let mut bits = a;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            sum_c1 += rot_q_diff[base + bit];
+        }
+        let mut bits = b;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            sum_cex += rot_q_diff[base + bit];
+        }
+    }
+    let padded_dim = rot_q_diff.len();
+    let xbar_norm_sq = (9 * padded_dim as u32).saturating_sub(8 * xor_pop);
+    finish_ex1_dist::<METRIC>(
+        sum_c1,
+        sum_cex,
+        sum_rot_q,
+        res_norm_sq,
+        ex_scale,
+        xbar_norm_sq,
+        padded_dim,
+        q_res_norm_sq,
+        zero_res_dist,
+        g_error,
+    )
 }

@@ -9,7 +9,7 @@ use rocksdb::{
 };
 
 use izzydb_core::config::{
-    AttrId, DocId, NodeId, ROW_BLOCK_SIZE, RowId, SegmentId,
+    AttrId, DocId, NodeId, ROW_BLOCK_SIZE, RowId, SegmentId, VectorStorageDtype,
 };
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::CollectionSchema;
@@ -22,7 +22,7 @@ use crate::codec::{
 use crate::leaf_attrs::{LeafAttrSpec, NodeSummary};
 use crate::node::{AnnMeta, PackedInternalNode, PackedLeafNode, decode_f32_slice};
 use crate::rabitq_chunks::{RabitqChunkView, rabitq_slot_stride};
-use crate::vector_chunks::VectorChunkView;
+use crate::vector_chunks::{VectorBytes, VectorChunkView};
 
 
 use super::*;
@@ -276,11 +276,11 @@ impl Storage {
             let Some(slice) = self.db.get_pinned_cf(cf, key).map_err(map_db_err)? else {
                 return Ok(None);
             };
-            let view = VectorChunkView::parse(&slice, self.dim)?;
-            let Some(vbytes) = view.vector_bytes(row.vector_chunk_slot()) else {
+            let view = VectorChunkView::parse(&slice, self.dim, self.vector_dtype)?;
+            let Some(vb) = view.vector_view(row.vector_chunk_slot()) else {
                 return Ok(None);
             };
-            return Ok(Some(decode_f32_slice(vbytes, self.dim)?));
+            return Ok(Some(vb.decode_f32(self.dim)?));
         }
         let cf = self.cf(CF_VECTORS)?;
         match self
@@ -414,7 +414,7 @@ impl Storage {
     pub fn visit_vectors_pinned(
         &self,
         sorted_rows: &[RowId],
-        visit: impl FnMut(usize, Option<&[u8]>) -> Result<()>,
+        visit: impl FnMut(usize, Option<VectorBytes<'_>>) -> Result<()>,
     ) -> Result<()> {
         if sorted_rows.is_empty() {
             return Ok(());
@@ -429,7 +429,7 @@ impl Storage {
         &self,
         seg_snap: &SegmentTableSnapshot,
         sorted_rows: &[RowId],
-        mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<()>,
+        mut visit: impl FnMut(usize, Option<VectorBytes<'_>>) -> Result<()>,
     ) -> Result<()> {
         if sorted_rows.is_empty() {
             return Ok(());
@@ -496,7 +496,11 @@ impl Storage {
             Vec::with_capacity(chunk_slices.len());
         for opt_slice in &chunk_slices {
             match opt_slice.as_deref() {
-                Some(bytes) => chunk_views.push(Some(VectorChunkView::parse(bytes, self.dim)?)),
+                Some(bytes) => chunk_views.push(Some(VectorChunkView::parse(
+                    bytes,
+                    self.dim,
+                    self.vector_dtype,
+                )?)),
                 None => chunk_views.push(None),
             }
         }
@@ -510,11 +514,14 @@ impl Storage {
         for (idx, row_ref) in refs.into_iter().enumerate() {
             match row_ref {
                 RowVecRef::Chunk(cidx, slot) => {
-                    let opt_bytes = chunk_views[cidx].as_ref().and_then(|v| v.vector_bytes(slot));
-                    visit(idx, opt_bytes)?;
+                    let opt_vb = chunk_views[cidx].as_ref().and_then(|v| v.vector_view(slot));
+                    visit(idx, opt_vb)?;
                 }
                 RowVecRef::Open(oidx) => {
-                    visit(idx, open_slices[oidx].as_deref())?;
+                    let opt_vb = open_slices[oidx]
+                        .as_deref()
+                        .map(|b| VectorBytes::new(b, VectorStorageDtype::F32));
+                    visit(idx, opt_vb)?;
                 }
             }
         }

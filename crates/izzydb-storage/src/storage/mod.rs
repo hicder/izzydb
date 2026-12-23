@@ -25,7 +25,7 @@ use rocksdb::{
     IngestExternalFileOptions, IteratorMode, Options, WriteBatch, WriteOptions,
 };
 
-use izzydb_core::config::{AttrId, DocId, NodeId, ROW_BLOCK_SIZE, SegmentId};
+use izzydb_core::config::{AttrId, DocId, NodeId, ROW_BLOCK_SIZE, SegmentId, VectorStorageDtype};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::CollectionConfig;
 
@@ -163,6 +163,8 @@ pub struct Storage {
     pub(super) dim: usize,
     pub(super) padded_dim: usize,
     pub(super) rabitq_words: usize,
+    pub(super) vector_dtype: VectorStorageDtype,
+    pub(super) rabitq_bits: u8,
     pub(super) segments: SegmentTable,
     pub(super) dropped_segments: Arc<RwLock<Arc<RoaringBitmap>>>,
     pub(super) doc_id_block_cache: RwLock<DocIdBlockCache>,
@@ -276,11 +278,25 @@ impl Storage {
                         actual: format!("{:?}", vcfg.metric),
                     });
                 }
-                if existing.rabitq_bits != 1 {
+                if existing.rabitq_bits != 1 && existing.rabitq_bits != 2 {
                     return Err(TreeError::CorruptedData(format!(
                         "unsupported rabitq_bits: {}",
                         existing.rabitq_bits
                     )));
+                }
+                if existing.rabitq_bits != vcfg.rabitq_bits {
+                    return Err(TreeError::ConfigMismatch {
+                        field: "rabitq_bits",
+                        expected: existing.rabitq_bits.to_string(),
+                        actual: vcfg.rabitq_bits.to_string(),
+                    });
+                }
+                if existing.vector_dtype != vcfg.vector_storage_dtype {
+                    return Err(TreeError::ConfigMismatch {
+                        field: "vector_storage_dtype",
+                        expected: format!("{:?}", existing.vector_dtype),
+                        actual: format!("{:?}", vcfg.vector_storage_dtype),
+                    });
                 }
                 Some(existing)
             }
@@ -302,12 +318,13 @@ impl Storage {
                     metric: vcfg.metric,
                     num_vectors: 0,
                     rabitq_seed: rand::random::<u64>(),
-                    rabitq_bits: 1,
+                    rabitq_bits: vcfg.rabitq_bits,
                     stale_rows: 0,
                     vacuum_epoch: 0,
                     vacuum_cursor: 0,
                     num_leaf_entries: 0,
                     max_replicas: vcfg.max_replicas,
+                    vector_dtype: vcfg.vector_storage_dtype,
                 };
                 let init_leaf = PackedLeafNode::empty(None, vcfg.dim, storage.padded_dim);
                 let mut batch = storage.new_batch();
@@ -379,6 +396,11 @@ impl Storage {
             dim,
             padded_dim,
             rabitq_words,
+            vector_dtype: config
+                .vector
+                .as_ref()
+                .map_or(VectorStorageDtype::F32, |v| v.vector_storage_dtype),
+            rabitq_bits: config.vector.as_ref().map_or(1, |v| v.rabitq_bits),
             segments: SegmentTable::new(SegmentTableSnapshot::default()),
             dropped_segments,
             doc_id_block_cache: RwLock::new(DocIdBlockCache::new(DOC_ID_BLOCK_CACHE_CAP)),
@@ -681,6 +703,18 @@ impl Storage {
     #[inline]
     pub fn rabitq_words(&self) -> usize {
         self.rabitq_words
+    }
+
+    /// Persisted element encoding of vectors in this collection (`F32` or `F16`).
+    #[inline]
+    pub fn vector_dtype(&self) -> VectorStorageDtype {
+        self.vector_dtype
+    }
+
+    /// Persisted RaBitQ leaf code precision (`1` or `2`).
+    #[inline]
+    pub fn rabitq_bits(&self) -> u8 {
+        self.rabitq_bits
     }
 
     #[inline]

@@ -13,6 +13,8 @@ fn small_config(dim: usize, metric: DistanceMetric, enable_lire: bool) -> TreeCo
     TreeConfig {
         dim,
         metric,
+        vector_storage_dtype: Default::default(),
+        rabitq_bits: 1,
         min_internal_fanout: 2,
         max_internal_fanout: 5,
         min_leaf_size: 2,

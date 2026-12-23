@@ -432,13 +432,14 @@ pub(crate) fn prune_and_remap_leaf(
     leaf: &mut PackedLeafNode,
     rabitq_words: usize,
 ) -> Result<(u64, u64)> {
+    let rabitq_bits = tx.ann_meta().map_or(1, |m| m.rabitq_bits);
     let pairs = leaf.live_slot_row_pairs();
     let mut dropped = 0u64;
     let mut remapped = 0u64;
     for (slot, row_id) in pairs {
         match tx.resolve_row(row_id) {
             None => {
-                leaf.remove_slot(slot as usize, rabitq_words);
+                leaf.remove_slot(slot as usize, rabitq_bits, rabitq_words);
                 dropped += 1;
             }
             Some(new_row) if new_row != row_id => {
@@ -534,18 +535,51 @@ pub(crate) fn insert_replicas_in_tx(
         config.soar_lambda,
         config.enable_rng_pruning,
     );
+    let rabitq_bits = meta.rabitq_bits;
     let words = quantizer.num_words();
     let cap = config.leaf_replica_cap();
     let mut scratch = EncodeScratch::default();
     let mut code = vec![0u64; words];
+    let mut ex_code = vec![0u64; words];
     for leaf_id in secondaries {
         let mut leaf = tx.get_leaf_node(leaf_id)?;
         if leaf.entry_count() == 0 || leaf.entry_count() >= cap || leaf.find_slot(row).is_some() {
             continue;
         }
-        let (res_norm_sq, scale, popcnt) =
-            quantizer.encode_into_with_popcnt(vec, &leaf.centroid, &mut scratch, &mut code);
-        leaf.upsert_entry(row, None, res_norm_sq, scale, &code, popcnt, words);
+        if rabitq_bits >= 2 {
+            let (res_norm_sq, scale, ex_scale) = quantizer.encode_2bit_into(
+                vec,
+                &leaf.centroid,
+                &mut scratch,
+                &mut code,
+                &mut ex_code,
+            );
+            leaf.upsert_entry(
+                row,
+                None,
+                res_norm_sq,
+                scale,
+                &code,
+                Some(&ex_code),
+                ex_scale,
+                rabitq_bits,
+                words,
+            );
+        } else {
+            let (res_norm_sq, scale) =
+                quantizer.encode_into(vec, &leaf.centroid, &mut scratch, &mut code);
+            leaf.upsert_entry(
+                row,
+                None,
+                res_norm_sq,
+                scale,
+                &code,
+                None,
+                0.0,
+                rabitq_bits,
+                words,
+            );
+        }
         tx.put_leaf_node(leaf_id, leaf);
         tx.ann_meta_mut()?.num_leaf_entries += 1;
     }
@@ -580,6 +614,7 @@ pub(crate) fn insert_in_tx(
         meta.num_leaf_entries += 1;
     }
 
+    let rabitq_bits = config.rabitq_bits;
     let words = quantizer.num_words();
     let mut dropped_on_overflow = 0u64;
     let mut remapped_on_overflow = 0u64;
@@ -596,9 +631,9 @@ pub(crate) fn insert_in_tx(
         if new_count == 1 {
             leaf.centroid = vec.to_vec();
             let mut scratch = EncodeScratch::default();
-            leaf.reset_and_encode(&[row], vec, quantizer, config.dim, &mut scratch);
+            leaf.reset_and_encode(&[row], vec, quantizer, config.dim, &mut scratch, rabitq_bits);
         } else if needs_compact || dropped_on_overflow > 0 {
-            leaf.insert_slot_for_reencode(row, words);
+            leaf.insert_slot_for_reencode(row, rabitq_bits, words);
             let live_rows = leaf.live_row_ids();
             let flat_vecs = tx.get_vectors_flat(&live_rows)?;
             leaf.centroid = compute_mean_centroid_flat(
@@ -609,12 +644,12 @@ pub(crate) fn insert_in_tx(
             );
             let mut scratch = EncodeScratch::default();
             if needs_compact {
-                leaf.reset_and_encode(&live_rows, &flat_vecs, quantizer, config.dim, &mut scratch);
+                leaf.reset_and_encode(&live_rows, &flat_vecs, quantizer, config.dim, &mut scratch, rabitq_bits);
             } else {
-                leaf.re_encode_existing(&flat_vecs, quantizer, config.dim, &mut scratch);
+                leaf.re_encode_existing(&flat_vecs, quantizer, config.dim, &mut scratch, rabitq_bits);
             }
         } else if new_count.is_multiple_of(SMALL_LEAF_REENCODE_THRESHOLD) {
-            leaf.insert_slot_for_reencode(row, words);
+            leaf.insert_slot_for_reencode(row, rabitq_bits, words);
             let live_rows = leaf.live_row_ids();
             let flat_vecs = tx.get_vectors_flat(&live_rows)?;
             leaf.centroid = compute_mean_centroid_flat(
@@ -624,24 +659,60 @@ pub(crate) fn insert_in_tx(
                 config.metric,
             );
             let mut scratch = EncodeScratch::default();
-            leaf.re_encode_existing(&flat_vecs, quantizer, config.dim, &mut scratch);
+            leaf.re_encode_existing(&flat_vecs, quantizer, config.dim, &mut scratch, rabitq_bits);
         } else {
             leaf.centroid = incremental_mean(&leaf.centroid, vec, new_count, config.metric);
             let drifted = cluster_distance(config.metric, &old_centroid, &leaf.centroid)
                 > config.centroid_drift_eps;
             if new_count <= SMALL_LEAF_REENCODE_THRESHOLD || drifted {
-                leaf.insert_slot_for_reencode(row, words);
+                leaf.insert_slot_for_reencode(row, rabitq_bits, words);
                 let live_rows = leaf.live_row_ids();
                 let flat_vecs = tx.get_vectors_flat(&live_rows)?;
                 let mut scratch = EncodeScratch::default();
-                leaf.re_encode_existing(&flat_vecs, quantizer, config.dim, &mut scratch);
+                leaf.re_encode_existing(&flat_vecs, quantizer, config.dim, &mut scratch, rabitq_bits);
             } else {
                 quantizer.rotate_into(&leaf.centroid, &mut leaf.rotated_centroid);
                 let mut scratch = EncodeScratch::default();
                 let mut code = vec![0u64; words];
-                let (res_norm_sq, scale, popcnt) =
-                    quantizer.encode_into_with_popcnt(vec, &leaf.centroid, &mut scratch, &mut code);
-                leaf.upsert_entry(row, None, res_norm_sq, scale, &code, popcnt, words);
+                if rabitq_bits >= 2 {
+                    let mut ex_code = vec![0u64; words];
+                    let (res_norm_sq, scale, ex_scale) = quantizer.encode_2bit_into(
+                        vec,
+                        &leaf.centroid,
+                        &mut scratch,
+                        &mut code,
+                        &mut ex_code,
+                    );
+                    leaf.upsert_entry(
+                        row,
+                        None,
+                        res_norm_sq,
+                        scale,
+                        &code,
+                        Some(&ex_code),
+                        ex_scale,
+                        rabitq_bits,
+                        words,
+                    );
+                } else {
+                    let (res_norm_sq, scale) = quantizer.encode_into(
+                        vec,
+                        &leaf.centroid,
+                        &mut scratch,
+                        &mut code,
+                    );
+                    leaf.upsert_entry(
+                        row,
+                        None,
+                        res_norm_sq,
+                        scale,
+                        &code,
+                        None,
+                        0.0,
+                        rabitq_bits,
+                        words,
+                    );
+                }
             }
         }
 
@@ -668,7 +739,7 @@ pub(crate) fn insert_in_tx(
         insert_replicas_in_tx(tx, row, vec, config, quantizer)?;
         Ok(None)
     } else {
-        leaf.insert_slot_for_reencode(row, words);
+        leaf.insert_slot_for_reencode(row, rabitq_bits, words);
         tx.put_leaf_node(target_leaf, leaf);
         let split_pair = split_node(tx, target_leaf, config, quantizer)?;
         insert_replicas_in_tx(tx, row, vec, config, quantizer)?;
