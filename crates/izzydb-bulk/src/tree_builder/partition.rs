@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
-use izzydb::config::{NodeId, RowId, TreeConfig};
+use izzydb::config::{NodeId, RowId, TreeConfig, VectorStorageDtype};
 use izzydb::error::{Result, TreeError};
 use izzydb::kmeans::balanced_two_means;
 use izzydb::metric::{cluster_distance, compute_mean_centroid};
@@ -382,7 +382,13 @@ fn vec_ref(vectors: &[f32], rec_idx: u32, dim: usize) -> &[f32] {
     &vectors[start..start + dim]
 }
 
-fn empty_built_tree(dim: usize, metric: izzydb::config::DistanceMetric, rabitq_seed: u64) -> BuiltTree {
+fn empty_built_tree(
+    dim: usize,
+    metric: izzydb::config::DistanceMetric,
+    rabitq_seed: u64,
+    rabitq_bits: u8,
+    vector_dtype: VectorStorageDtype,
+) -> BuiltTree {
     BuiltTree {
         meta: AnnMeta {
             root_id: 1,
@@ -392,12 +398,13 @@ fn empty_built_tree(dim: usize, metric: izzydb::config::DistanceMetric, rabitq_s
             metric,
             num_vectors: 0,
             rabitq_seed,
-            rabitq_bits: 1,
+            rabitq_bits,
             stale_rows: 0,
             vacuum_epoch: 0,
             vacuum_cursor: 0,
             num_leaf_entries: 0,
             max_replicas: 1,
+            vector_dtype,
         },
         routing_ref: None,
         internal_nodes: Vec::new(),
@@ -495,7 +502,7 @@ fn build_tree_and_assign_for_small(
     pool: &rayon::ThreadPool,
 ) -> Result<BuiltTree> {
     if entries.is_empty() {
-        return Ok(empty_built_tree(config.dim, config.metric, rabitq_seed));
+        return Ok(empty_built_tree(config.dim, config.metric, rabitq_seed, config.rabitq_bits, config.vector_storage_dtype));
     }
     super::build_tree_and_assign(
         entries,
@@ -919,12 +926,13 @@ pub(crate) fn build_tree_partitioned(
         metric,
         num_vectors: n as u64,
         rabitq_seed,
-        rabitq_bits: 1,
+        rabitq_bits: config.rabitq_bits,
         stale_rows: 0,
         vacuum_epoch: 0,
         vacuum_cursor: 0,
         num_leaf_entries: 0,
         max_replicas: 1,
+        vector_dtype: config.vector_storage_dtype,
     };
     let route_cache = tree.build_routing_cache(dim, metric);
 
@@ -1283,7 +1291,7 @@ pub(crate) fn build_tree_partitioned(
         tree.internals[pid].children.push(lid);
     }
     tree.repair_internals(config)?;
-    let built = tree.finalize_with_leaf_order(final_leaf_order, dim, metric, rabitq_seed, pool);
+    let built = tree.finalize_with_leaf_order(final_leaf_order, dim, metric, rabitq_seed, config.rabitq_bits, config.vector_storage_dtype, pool);
 
     Ok(PartitionedTreeOutput {
         tree: built,

@@ -16,7 +16,7 @@ use izzydb::codec::{
 };
 use izzydb::config::{
     AttrId, DocId, LocalId, RABITQ_CHUNK_SIZE, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentConfig,
-    SegmentId, VECTOR_CHUNK_SIZE,
+    SegmentId, VECTOR_CHUNK_SIZE, VectorStorageDtype,
 };
 use izzydb::error::Result;
 use izzydb::fts::{AttrFtsStats, DocLenBlock, FtsAnalyzer, ReusableBuffer, TermRecord};
@@ -49,6 +49,7 @@ pub fn emit_segment_range_ssts(
     num_segs: u32,
     has_vectors: bool,
     dim: usize,
+    vector_dtype: VectorStorageDtype,
     rabitq_ctx: Option<(&RabitqQuantizer, &[f32])>,
     existing_fts_terms: &HashMap<(AttrId, String), TermRecord>,
     fts_next_term_id_init: u32,
@@ -341,7 +342,7 @@ pub fn emit_segment_range_ssts(
                     let mut bsi_builders: Vec<BsiChunkBuilder> = Vec::new();
                     let mut bsi_planes: BTreeMap<(AttrId, u32, u8), Vec<u8>> = BTreeMap::new();
                     let mut cur_vchunk = 0u32;
-                    let mut vec_chunk_builder = VectorChunkBuilder::new(dim);
+                    let mut vec_chunk_builder = VectorChunkBuilder::new(dim, vector_dtype);
                     let rabitq_words = rabitq_ctx.map_or(0, |(q, _)| q.num_words());
                     let mut cur_rchunk = 0u32;
                     let mut rabitq_chunk_builder = RabitqChunkBuilder::new(rabitq_words);
@@ -458,7 +459,7 @@ pub fn emit_segment_range_ssts(
                                 let off = (staged_row as usize) * vec_byte_len;
                                 &vectors_mmap[off..off + vec_byte_len]
                             };
-                            vec_chunk_builder.push_present_bytes(vbytes);
+                            vec_chunk_builder.push_present_f32_bytes(vbytes);
                             if let (Some(rsink), Some((quantizer, ref_vec))) =
                                 (rabitq_chunks_sink.as_mut(), rabitq_ctx)
                             {

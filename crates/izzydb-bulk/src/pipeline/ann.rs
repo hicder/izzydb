@@ -56,6 +56,7 @@ fn flush_leaf_pack_batch<'v, R: Fn(&VecEntry) -> &'v [f32] + Sync>(
     docs_idx_mmap: &[u8],
     docs_shards: &[MappedFile],
     read_entry_vec: &R,
+    rabitq_bits: u8,
     pool: &rayon::ThreadPool,
 ) -> Result<()> {
     let padded_dim = quantizer.padded_dim();
@@ -78,6 +79,7 @@ fn flush_leaf_pack_batch<'v, R: Fn(&VecEntry) -> &'v [f32] + Sync>(
                         docs_idx_mmap,
                         docs_shards,
                         read_entry_vec,
+                        rabitq_bits,
                     )?;
                     Ok((packed.encode(dim, padded_dim, rabitq_words), summary))
                 },
@@ -139,6 +141,7 @@ fn pack_leaf<'v, R: Fn(&VecEntry) -> &'v [f32]>(
     docs_idx_mmap: &[u8],
     docs_shards: &[MappedFile],
     read_entry_vec: &R,
+    rabitq_bits: u8,
 ) -> Result<(PackedLeafNode, Option<(u32, NodeSummary)>)> {
     let mut row_ids = Vec::with_capacity(entries.len());
     let mut flat_vecs = Vec::with_capacity(entries.len() * dim);
@@ -154,6 +157,7 @@ fn pack_leaf<'v, R: Fn(&VecEntry) -> &'v [f32]>(
         quantizer,
         dim,
         scratch,
+        rabitq_bits,
     );
     let summary = if !specs.is_empty() {
         let slot_cap = entries.len();
@@ -323,6 +327,7 @@ pub(super) fn emit_ann_leaf_ssts(
                     docs_idx_mmap,
                     docs_shards,
                     &read_entry_vec,
+                    config.rabitq_bits,
                     pool,
                 )?;
             }
@@ -338,6 +343,7 @@ pub(super) fn emit_ann_leaf_ssts(
                 docs_idx_mmap,
                 docs_shards,
                 &read_entry_vec,
+                config.rabitq_bits,
                 pool,
             )?;
         }
@@ -379,6 +385,7 @@ pub(super) fn emit_ann_leaf_ssts(
                             docs_idx_mmap,
                             docs_shards,
                             &read_entry_vec,
+                            config.rabitq_bits,
                         )?;
                         if let Some(s) = summary {
                             worker_summaries.push(s);

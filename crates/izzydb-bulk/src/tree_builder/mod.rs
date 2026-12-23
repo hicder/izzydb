@@ -67,12 +67,13 @@ pub fn build_tree_and_assign(
             metric,
             num_vectors: 0,
             rabitq_seed,
-            rabitq_bits: 1,
+            rabitq_bits: config.rabitq_bits,
             stale_rows: 0,
             vacuum_epoch: 0,
             vacuum_cursor: 0,
             num_leaf_entries: 0,
             max_replicas: 1,
+            vector_dtype: config.vector_storage_dtype,
         };
         let root_leaf = AssignedLeaf {
             leaf_id: 1,
@@ -110,12 +111,13 @@ pub fn build_tree_and_assign(
             metric,
             num_vectors: n as u64,
             rabitq_seed,
-            rabitq_bits: 1,
+            rabitq_bits: config.rabitq_bits,
             stale_rows: 0,
             vacuum_epoch: 0,
             vacuum_cursor: 0,
             num_leaf_entries: 0,
             max_replicas: 1,
+            vector_dtype: config.vector_storage_dtype,
         };
         let routing_ref =
             (metric != izzydb::config::DistanceMetric::DotProduct).then(|| leaf.centroid.clone());
@@ -168,12 +170,13 @@ pub fn build_tree_and_assign(
         metric,
         num_vectors: n as u64,
         rabitq_seed,
-        rabitq_bits: 1,
+        rabitq_bits: config.rabitq_bits,
         stale_rows: 0,
         vacuum_epoch: 0,
         vacuum_cursor: 0,
         num_leaf_entries: 0,
         max_replicas: 1,
+        vector_dtype: config.vector_storage_dtype,
     };
     let route_cache = tree.build_routing_cache(dim, metric);
 
@@ -217,7 +220,7 @@ pub fn build_tree_and_assign(
     drop(assigned_leaf_for_entry);
 
     tree.repair(vectors_bytes, config, target_leaf_size, pool)?;
-    Ok(tree.finalize(dim, metric, rabitq_seed, pool))
+    Ok(tree.finalize(dim, metric, rabitq_seed, config.rabitq_bits, config.vector_storage_dtype, pool))
 }
 
 /// One spilled secondary-replica record for the external sorter, keyed by

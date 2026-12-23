@@ -165,7 +165,7 @@ pub(super) fn split_leaf(
     let mut encode_leaf = |centroid: Vec<f32>, ids: &[RowId], vecs: &[f32]| {
         let mut half = PackedLeafNode::empty(parent_id, dim, padded_dim);
         half.centroid = centroid;
-        half.reset_and_encode(ids, vecs, quantizer, dim, &mut scratch);
+        half.reset_and_encode(ids, vecs, quantizer, dim, &mut scratch, config.rabitq_bits);
         half
     };
     let mut left_leaf = encode_leaf(split.centroid1, &left_rows, &left_vecs);

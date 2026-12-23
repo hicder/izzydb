@@ -19,6 +19,8 @@ fn build_model_config(with_vectors: bool, seal_rows: u32) -> CollectionConfig {
         CollectionConfig::new(TreeConfig {
             dim: 6,
             metric: DistanceMetric::L2Squared,
+            vector_storage_dtype: Default::default(),
+            rabitq_bits: 1,
             min_internal_fanout: 2,
             max_internal_fanout: 5,
             min_leaf_size: 4,

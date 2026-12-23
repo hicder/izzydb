@@ -32,6 +32,8 @@ fn small_tree_cfg(dim: usize, metric: DistanceMetric) -> TreeConfig {
     TreeConfig {
         dim,
         metric,
+        vector_storage_dtype: Default::default(),
+        rabitq_bits: 1,
         min_internal_fanout: 2,
         max_internal_fanout: 5,
         min_leaf_size: 4,
@@ -415,6 +417,8 @@ fn test_vectors_only_recall_parity_and_invariants() {
     let cfg = CollectionConfig::new(TreeConfig {
         dim,
         metric: DistanceMetric::L2Squared,
+        vector_storage_dtype: Default::default(),
+        rabitq_bits: 1,
         min_internal_fanout: 4,
         max_internal_fanout: 16,
         min_leaf_size: 8,
@@ -1873,6 +1877,8 @@ fn test_bulk_replicas_import_and_append_invariants() {
     let cfg = CollectionConfig::new(TreeConfig {
         dim,
         metric: DistanceMetric::L2Squared,
+        vector_storage_dtype: Default::default(),
+        rabitq_bits: 1,
         min_internal_fanout: 4,
         max_internal_fanout: 16,
         min_leaf_size: 8,
@@ -1935,4 +1941,142 @@ fn test_bulk_replicas_import_and_append_invariants() {
     let uniq: HashSet<DocId> = ids.iter().copied().collect();
     assert_eq!(uniq.len(), ids.len(), "duplicate hits after bulk append: {ids:?}");
     assert!(ids.contains(&rows_b[0].id));
+}
+
+#[test]
+fn test_f16_two_bit_bulk_import_and_append() {
+    use izzydb::config::VectorStorageDtype;
+
+    let dir = TempDir::new().unwrap();
+    let dim = 32;
+    let n_clusters = 10usize;
+    let mut rng = SmallRng::seed_from_u64(515);
+
+    let centers: Vec<Vec<f32>> = (0..n_clusters)
+        .map(|_| (0..dim).map(|_| rng.random_range(-1.0f32..1.0f32)).collect())
+        .collect();
+    let make_rows = |count: usize, id_base: u64, rng: &mut SmallRng| -> Vec<TestRow> {
+        (0..count)
+            .map(|i| {
+                let c = &centers[(id_base as usize + i) % n_clusters];
+                let v: Vec<f32> = c
+                    .iter()
+                    .map(|&x| x + rng.random_range(-0.12f32..0.12f32))
+                    .collect();
+                TestRow {
+                    id: id_base + i as u64,
+                    vec: v,
+                    attrs: Attributes::new(),
+                }
+            })
+            .collect()
+    };
+
+    let rows_a = make_rows(500, 100_000, &mut rng);
+    let pq_a = dir.path().join("a.parquet");
+    write_full_parquet(&pq_a, &rows_a, dim, 200, false, None);
+
+    let cfg = CollectionConfig::new(TreeConfig {
+        dim,
+        metric: DistanceMetric::L2Squared,
+        vector_storage_dtype: VectorStorageDtype::F16,
+        rabitq_bits: 2,
+        min_internal_fanout: 4,
+        max_internal_fanout: 16,
+        min_leaf_size: 4,
+        max_leaf_size: 24,
+        insert_beam_width: 4,
+        lire_neighbor_count: 8,
+        enable_lire: true,
+        centroid_drift_eps: 1e-3,
+        max_replicas: 1,
+        boundary_epsilon: 0.0,
+        soar_lambda: 0.0,
+        enable_rng_pruning: false,
+    });
+    let mut cfg = cfg;
+    cfg.segment.seal_rows = 200;
+
+    let check_vec = |col: &Collection, id: DocId, expected: &[f32]| {
+        let doc = col.get(id).unwrap().unwrap();
+        let got = doc.embedding.unwrap();
+        assert_eq!(got.len(), expected.len());
+        for (&g, &e) in got.iter().zip(expected.iter()) {
+            let tol = e.abs() * 0.002 + 1e-4;
+            assert!((g - e).abs() <= tol, "id={id}: got {g} expected {e}");
+        }
+    };
+
+    let bulk_dir = dir.path().join("bulk");
+    bulk_import(
+        &bulk_dir,
+        &[pq_a],
+        BulkImportConfig::new(cfg.clone(), "id", "vector", dir.path().join("wa")),
+        None,
+    )
+    .unwrap();
+    let col = Collection::open(&bulk_dir, cfg.clone()).unwrap();
+    col.verify_invariants().unwrap();
+    let meta = col.ann_meta().unwrap();
+    assert_eq!(meta.vector_dtype, VectorStorageDtype::F16);
+    assert_eq!(meta.rabitq_bits, 2);
+    for r in rows_a.iter().take(20) {
+        check_vec(&col, r.id, &r.vec);
+    }
+    drop(col);
+
+    // Incremental append (<= 30%): tree inserts online with 2-bit leaves.
+    let rows_b = make_rows(120, 200_000, &mut rng);
+    let pq_b = dir.path().join("b.parquet");
+    write_full_parquet(&pq_b, &rows_b, dim, 120, false, None);
+    let rep_b = bulk_append(
+        &bulk_dir,
+        &[pq_b],
+        BulkImportConfig::new(cfg.clone(), "id", "vector", dir.path().join("wb")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep_b.docs_appended, 120);
+    assert!(!rep_b.rebuilt_ann_tree);
+    let col = Collection::open(&bulk_dir, cfg.clone()).unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(col.ann_meta().unwrap().vector_dtype, VectorStorageDtype::F16);
+    assert_eq!(col.ann_meta().unwrap().rabitq_bits, 2);
+    check_vec(&col, rows_b[3].id, &rows_b[3].vec);
+    // Search sanity: query a stored vector in a cluster and find nearby docs.
+    let q = &rows_b[10].vec;
+    let opts = SearchOptions::new(10, 8).with_nprobe(256).with_rerank(400);
+    let hits = col.search(q, opts, None).unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].id, rows_b[10].id);
+    drop(col);
+
+    // Large append (> 30%): full ANN rebuild with F16 + 2-bit leaves, replacing 50 docs.
+    let mut rows_c = make_rows(550, 300_000, &mut rng);
+    for (i, r) in rows_c.iter_mut().take(50).enumerate() {
+        r.id = rows_a[i].id;
+    }
+    let pq_c = dir.path().join("c.parquet");
+    write_full_parquet(&pq_c, &rows_c, dim, 200, false, None);
+    let rep_c = bulk_append(
+        &bulk_dir,
+        &[pq_c],
+        BulkImportConfig::new(cfg.clone(), "id", "vector", dir.path().join("wc")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep_c.docs_appended, 550);
+    assert_eq!(rep_c.docs_replaced, 50);
+    assert!(rep_c.rebuilt_ann_tree);
+    let col = Collection::open(&bulk_dir, cfg).unwrap();
+    col.verify_invariants().unwrap();
+    let meta = col.ann_meta().unwrap();
+    assert_eq!(meta.vector_dtype, VectorStorageDtype::F16);
+    assert_eq!(meta.rabitq_bits, 2);
+    check_vec(&col, rows_c[0].id, &rows_c[0].vec);
+    check_vec(&col, rows_a[200].id, &rows_a[200].vec);
+    let hits = col
+        .search(&rows_c[100].vec, SearchOptions::new(10, 8).with_nprobe(256).with_rerank(500), None)
+        .unwrap();
+    assert!(!hits.is_empty());
 }

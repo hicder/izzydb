@@ -26,6 +26,8 @@ fn tree_cfg(max_leaf: usize, min_leaf: usize) -> TreeConfig {
     TreeConfig {
         dim: DIM,
         metric: DistanceMetric::L2Squared,
+        vector_storage_dtype: Default::default(),
+        rabitq_bits: 1,
         min_internal_fanout: 2,
         max_internal_fanout: 6,
         min_leaf_size: min_leaf,

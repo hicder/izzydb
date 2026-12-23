@@ -372,6 +372,8 @@ mod tests {
         let config = CollectionConfig::new(TreeConfig {
             dim: 2,
             metric: DistanceMetric::L2Squared,
+            vector_storage_dtype: Default::default(),
+            rabitq_bits: 1,
             min_internal_fanout: 2,
             max_internal_fanout: 6,
             min_leaf_size: 2,

@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
-use izzydb::config::{DistanceMetric, NodeId, SegmentId};
+use izzydb::config::{DistanceMetric, NodeId, SegmentId, VectorStorageDtype};
 use izzydb::error::{Result, TreeError};
 use izzydb::node::AnnMeta;
 use izzydb::schema::{CollectionConfig, CollectionSchema};
@@ -12,7 +12,7 @@ use izzydb::codec::Manifest;
 use rocksdb::{Options, SstFileWriter};
 use serde::{Deserialize, Serialize};
 
-pub const SST_BUNDLE_FORMAT_VERSION: u32 = 6;
+pub const SST_BUNDLE_FORMAT_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManifestAnnMeta {
@@ -31,6 +31,8 @@ pub struct ManifestAnnMeta {
     pub num_leaf_entries: u64,
     #[serde(default = "default_max_replicas_one")]
     pub max_replicas: u8,
+    /// Persisted `VectorStorageDtype` discriminant (`0 = F32`, `1 = F16`).
+    pub vector_dtype: u8,
 }
 
 fn default_max_replicas_one() -> u8 {
@@ -53,6 +55,7 @@ impl From<&AnnMeta> for ManifestAnnMeta {
             vacuum_cursor: m.vacuum_cursor,
             num_leaf_entries: m.num_leaf_entries,
             max_replicas: m.max_replicas,
+            vector_dtype: m.vector_dtype.as_u8(),
         }
     }
 }
@@ -81,6 +84,7 @@ impl ManifestAnnMeta {
             } else {
                 self.max_replicas
             },
+            vector_dtype: VectorStorageDtype::from_u8(self.vector_dtype)?,
         })
     }
 }

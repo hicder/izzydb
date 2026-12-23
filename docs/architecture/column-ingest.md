@@ -47,7 +47,7 @@ After commit, `AttrPostingCache` entries for touched `attr_id`s and `ColumnDictC
 
 Adding a brand-new attribute needs no special path: declare it in `CollectionConfig` on reopen (`CollectionSchema::reconcile` registers it; existing rows read `Null`), then bulk-ingest it like any other field. Because values land in `cf_rows`/`cf_columns`/`cf_attr_postings`, ingested fields automatically gain bit-sliced range indexes, leaf-colocated ANN pruning, and the posting cache.
 
-`izzydb-bulk`'s `izzydb-import columns` subcommand scans Parquet columns (`scan_columns_from_parquet`) into `column_ingest` + `publish_columns`. Offline initial import/append writes every attribute through the unified row/column/posting SST pipeline (`SST_BUNDLE_FORMAT_VERSION = 6`).
+`izzydb-bulk`'s `izzydb-import columns` subcommand scans Parquet columns (`scan_columns_from_parquet`) into `column_ingest` + `publish_columns`. Offline initial import/append writes every attribute through the unified row/column/posting SST pipeline (`SST_BUNDLE_FORMAT_VERSION = 7`).
 
 ---
 

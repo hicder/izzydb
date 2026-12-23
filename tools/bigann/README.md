@@ -113,6 +113,13 @@ IZZYDB_INDEX_DIR=/path/to/izzydb-indices \
 - Optional `adaptive_probing` — staged leaf probing with early stop.
 - Optional `centroid_graph` — route through the persisted centroid graph.
 
+The runner CLI also accepts `--vector-storage-dtype f32|f16` and
+`--rabitq-bits 1|2` (passed to `TreeConfig` for `build`/`build-graph`/`serve`/
+`bench`; pass the persisted values when opening an `f16` or 2-bit collection),
+plus `--block-cache-mb N` and `--direct-io true|false` for collection open
+tuning. `--direct-io` bypasses the OS page cache via `O_DIRECT`; on the
+USB-attached test SSD it was much slower than buffered reads.
+
 Build parameters can be added to the YAML `args` dict: `fill_factor`,
 `train_sample`, `memory_mb`, `threads`, `max_leaf_size`, `min_leaf_size`,
 `enable_lire`, `large_scale`, `max_replicas`, `boundary_epsilon`,

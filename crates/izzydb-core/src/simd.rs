@@ -279,7 +279,32 @@ pub fn f32_to_f16_bits(x: f32) -> u16 {
         return sign | (((m + half - 1 + lsb) >> shift) as u16);
     }
     let rounded = (mant + 0x0FFF + ((mant >> 13) & 1)) >> 13;
-    sign | ((e as u16) << 10) | (rounded as u16)
+    let exp16 = (e as u16) + ((rounded >> 10) as u16);
+    if exp16 >= 31 {
+        return sign | 0x7BFF;
+    }
+    sign | (exp16 << 10) | ((rounded as u16) & 0x3FF)
+}
+
+/// Convert a non-negative finite `f32` to binary16 bits, rounding **up** when needed so
+/// `f16_bits_to_f32(result) >= x` (used for conservative `f_error` factors).
+///
+/// ```text
+/// for x in [0.0f32, 1.0, 0.1, 1234.5] {
+///     let h = f32_to_f16_bits_ceil(x);
+///     assert!(f16_bits_to_f32(h) >= x);
+/// }
+/// ```
+pub fn f32_to_f16_bits_ceil(x: f32) -> u16 {
+    let h = f32_to_f16_bits(x);
+    if !x.is_finite() || x <= 0.0 {
+        return h;
+    }
+    if f16_bits_to_f32(h) < x && h < 0x7BFF {
+        h + 1
+    } else {
+        h
+    }
 }
 
 /// Convert IEEE-754 binary16 bits back to `f32` (exact for all finite values).
@@ -305,6 +330,85 @@ pub fn f16_bits_to_f32(h: u16) -> f32 {
         return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
     }
     f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+/// Squared Euclidean distance between `a` and a little-endian IEEE-754 binary16 (`f16`)
+/// byte slice `b_bytes` without requiring alignment; `b_bytes.len() == a.len() * 2`.
+///
+/// ```text
+/// let a = [1.0f32, 2.0, 3.0, 4.0];
+/// let b: Vec<u8> = [1.0f32, 2.0, 3.0, 5.0]
+///     .iter()
+///     .flat_map(|x| f32_to_f16_bits(*x).to_le_bytes())
+///     .collect();
+/// assert!((l2_squared_f16_bytes(&a, &b) - 1.0).abs() < 1e-3);
+/// ```
+#[inline]
+pub fn l2_squared_f16_bytes(a: &[f32], b_bytes: &[u8]) -> f32 {
+    assert_eq!(
+        a.len(),
+        b_bytes.len() / 2,
+        "l2_squared_f16_bytes requires b_bytes to hold exactly one f16 per a element"
+    );
+    assert!(
+        b_bytes.len().is_multiple_of(2),
+        "l2_squared_f16_bytes requires an even byte length"
+    );
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if is_x86_feature_detected!("avx512f") {
+            // Safety: checked `avx512f` at runtime; b_bytes holds 2 B per a element.
+            return unsafe { l2_squared_f16_bytes_avx512(a, b_bytes) };
+        }
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+        {
+            // Safety: checked `avx2` + `fma` + `f16c` at runtime; lengths match.
+            return unsafe { l2_squared_f16_bytes_avx2(a, b_bytes) };
+        }
+    }
+    let mut sum = 0.0f32;
+    for (&x, chunk) in a.iter().zip(b_bytes.as_chunks::<2>().0) {
+        let y = f16_bits_to_f32(u16::from_le_bytes(*chunk));
+        let d = x - y;
+        sum += d * d;
+    }
+    sum
+}
+
+/// Inner product between `a` and a little-endian IEEE-754 binary16 (`f16`) byte slice
+/// `b_bytes` without requiring alignment; `b_bytes.len() == a.len() * 2`.
+#[inline]
+pub fn dot_product_f16_bytes(a: &[f32], b_bytes: &[u8]) -> f32 {
+    assert_eq!(
+        a.len(),
+        b_bytes.len() / 2,
+        "dot_product_f16_bytes requires b_bytes to hold exactly one f16 per a element"
+    );
+    assert!(
+        b_bytes.len().is_multiple_of(2),
+        "dot_product_f16_bytes requires an even byte length"
+    );
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if is_x86_feature_detected!("avx512f") {
+            // Safety: checked `avx512f` at runtime; b_bytes holds 2 B per a element.
+            return unsafe { dot_product_f16_bytes_avx512(a, b_bytes) };
+        }
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+        {
+            // Safety: checked `avx2` + `fma` + `f16c` at runtime; lengths match.
+            return unsafe { dot_product_f16_bytes_avx2(a, b_bytes) };
+        }
+    }
+    let mut sum = 0.0f32;
+    for (&x, chunk) in a.iter().zip(b_bytes.as_chunks::<2>().0) {
+        sum += x * f16_bits_to_f32(u16::from_le_bytes(*chunk));
+    }
+    sum
 }
 
 /// Squared Euclidean distance from `a` to each of `count` contiguous `dim`-element `f16`
@@ -1099,6 +1203,122 @@ unsafe fn dot_product_avx2(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
 #[target_feature(enable = "avx512f")]
+unsafe fn l2_squared_f16_bytes_avx512(a: &[f32], b_bytes: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = a.len();
+    let mut i = 0usize;
+    let mut acc = _mm512_setzero_ps();
+    let ap = a.as_ptr();
+    let bp = b_bytes.as_ptr();
+    while i + 16 <= len {
+        unsafe {
+            let va = _mm512_loadu_ps(ap.add(i));
+            let vb = _mm512_cvtph_ps(_mm256_loadu_si256(bp.add(i * 2) as *const __m256i));
+            let d = _mm512_sub_ps(va, vb);
+            acc = _mm512_fmadd_ps(d, d, acc);
+        }
+        i += 16;
+    }
+    let mut sum = _mm512_reduce_add_ps(acc);
+    while i < len {
+        let y = f16_bits_to_f32(u16::from_le_bytes(
+            b_bytes[i * 2..i * 2 + 2].try_into().unwrap(),
+        ));
+        let d = unsafe { *ap.add(i) } - y;
+        sum += d * d;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_product_f16_bytes_avx512(a: &[f32], b_bytes: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = a.len();
+    let mut i = 0usize;
+    let mut acc = _mm512_setzero_ps();
+    let ap = a.as_ptr();
+    let bp = b_bytes.as_ptr();
+    while i + 16 <= len {
+        unsafe {
+            let va = _mm512_loadu_ps(ap.add(i));
+            let vb = _mm512_cvtph_ps(_mm256_loadu_si256(bp.add(i * 2) as *const __m256i));
+            acc = _mm512_fmadd_ps(va, vb, acc);
+        }
+        i += 16;
+    }
+    let mut sum = _mm512_reduce_add_ps(acc);
+    while i < len {
+        let y = f16_bits_to_f32(u16::from_le_bytes(
+            b_bytes[i * 2..i * 2 + 2].try_into().unwrap(),
+        ));
+        sum += unsafe { *ap.add(i) } * y;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn l2_squared_f16_bytes_avx2(a: &[f32], b_bytes: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = a.len();
+    let mut i = 0usize;
+    let mut acc = _mm256_setzero_ps();
+    let ap = a.as_ptr();
+    let bp = b_bytes.as_ptr();
+    while i + 8 <= len {
+        unsafe {
+            let va = _mm256_loadu_ps(ap.add(i));
+            let vb = _mm256_cvtph_ps(_mm_loadu_si128(bp.add(i * 2) as *const __m128i));
+            let d = _mm256_sub_ps(va, vb);
+            acc = _mm256_fmadd_ps(d, d, acc);
+        }
+        i += 8;
+    }
+    let mut sum = unsafe { hsum_avx2(acc) };
+    while i < len {
+        let y = f16_bits_to_f32(u16::from_le_bytes(
+            b_bytes[i * 2..i * 2 + 2].try_into().unwrap(),
+        ));
+        let d = unsafe { *ap.add(i) } - y;
+        sum += d * d;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_product_f16_bytes_avx2(a: &[f32], b_bytes: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = a.len();
+    let mut i = 0usize;
+    let mut acc = _mm256_setzero_ps();
+    let ap = a.as_ptr();
+    let bp = b_bytes.as_ptr();
+    while i + 8 <= len {
+        unsafe {
+            let va = _mm256_loadu_ps(ap.add(i));
+            let vb = _mm256_cvtph_ps(_mm_loadu_si128(bp.add(i * 2) as *const __m128i));
+            acc = _mm256_fmadd_ps(va, vb, acc);
+        }
+        i += 8;
+    }
+    let mut sum = unsafe { hsum_avx2(acc) };
+    while i < len {
+        let y = f16_bits_to_f32(u16::from_le_bytes(
+            b_bytes[i * 2..i * 2 + 2].try_into().unwrap(),
+        ));
+        sum += unsafe { *ap.add(i) } * y;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx512f")]
 unsafe fn l2_squared_bytes_avx512(a: &[f32], b_bytes: &[u8]) -> f32 {
     use std::arch::x86_64::*;
     let len = a.len();
@@ -1536,6 +1756,76 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_f16_single_bytes_match_scalar_across_dims_and_alignments() {
+        let mut rng = 0x55aa_1234_9876_fedcu64;
+        for dim in [0usize, 1, 7, 8, 15, 16, 96, 128, 384] {
+            let a: Vec<f32> = (0..dim).map(|_| next_f32(&mut rng) * 8.0).collect();
+            let b: Vec<f32> = (0..dim).map(|_| next_f32(&mut rng) * 8.0).collect();
+            let decoded: Vec<f32> = b.iter().map(|&x| f16_bits_to_f32(f32_to_f16_bits(x))).collect();
+            let ref_l2 = l2_squared_scalar(&a, &decoded);
+            let ref_dot = dot_product_scalar(&a, &decoded);
+            let raw: Vec<u8> = b
+                .iter()
+                .flat_map(|&x| f32_to_f16_bits(x).to_le_bytes())
+                .collect();
+            for offset in 0..4 {
+                let mut padded = vec![0xA5u8; offset + raw.len() + 4];
+                padded[offset..offset + raw.len()].copy_from_slice(&raw);
+                let bytes = &padded[offset..offset + raw.len()];
+                let got_l2 = l2_squared_f16_bytes(&a, bytes);
+                let got_dot = dot_product_f16_bytes(&a, bytes);
+                let tol = 1e-2f32.max(ref_l2.abs() * 1e-4);
+                let dot_tol = 1e-2f32.max(ref_dot.abs() * 1e-4);
+                assert!(
+                    (got_l2 - ref_l2).abs() <= tol,
+                    "l2_squared_f16_bytes dim={dim} offset={offset}: got={got_l2} ref={ref_l2}"
+                );
+                assert!(
+                    (got_dot - ref_dot).abs() <= dot_tol,
+                    "dot_product_f16_bytes dim={dim} offset={offset}: got={got_dot} ref={ref_dot}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_f32_to_f16_bits_ceil_is_conservative() {
+        let values = [
+            0.0f32,
+            1e-7,
+            1e-5,
+            0.1,
+            0.33333334,
+            1.0,
+            1.0 + 1.0 / 1024.0,
+            std::f32::consts::PI,
+            100.0,
+            1024.5,
+            65504.0,
+            f32::MIN_POSITIVE,
+        ];
+        for x in values {
+            let h = f32_to_f16_bits_ceil(x);
+            let back = f16_bits_to_f32(h);
+            assert!(back >= x, "ceil({x}) = {back} < {x}");
+            let nearest = f32_to_f16_bits(x);
+            assert!(
+                h == nearest || h == nearest + 1,
+                "ceil({x}) must round at most one step up"
+            );
+        }
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..2000 {
+            let x = next_f32(&mut state).abs() * 1000.0;
+            let back = f16_bits_to_f32(f32_to_f16_bits_ceil(x));
+            assert!(
+                back >= x || x > 65504.0,
+                "ceil({x}) = {back} under-shoots"
+            );
         }
     }
 

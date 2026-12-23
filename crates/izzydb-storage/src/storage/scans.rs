@@ -81,16 +81,16 @@ impl Storage {
         for item in self.db.iterator_cf(chunk_cf, IteratorMode::Start) {
             let (k, v) = item.map_err(map_db_err)?;
             let (seg, chunk_idx) = decode_vector_chunk_key(&k)?;
-            let view = VectorChunkView::parse(&v, self.dim)?;
+            let view = VectorChunkView::parse(&v, self.dim, self.vector_dtype)?;
             let base_local = chunk_idx * (VECTOR_CHUNK_SIZE as u32);
             let mut mask = view.mask();
             while mask != 0 {
                 let slot = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                let vbytes = view.vector_bytes(slot).expect("bit set in mask");
+                let vb = view.vector_view(slot).expect("bit set in mask");
                 out.push((
                     RowId::new(seg, base_local + slot as u32),
-                    decode_f32_slice(vbytes, self.dim)?,
+                    vb.decode_f32(self.dim)?,
                 ));
             }
         }

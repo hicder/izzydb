@@ -18,6 +18,8 @@ fn clustered_config(dim: usize, max_replicas: u8) -> TreeConfig {
     TreeConfig {
         dim,
         metric: DistanceMetric::L2Squared,
+        vector_storage_dtype: Default::default(),
+        rabitq_bits: 1,
         min_internal_fanout: 4,
         max_internal_fanout: 16,
         min_leaf_size: 16,

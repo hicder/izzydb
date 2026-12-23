@@ -172,13 +172,56 @@ Two follow-up PRs (#72, #73) built on the above without further on-disk format c
   warmup 1000, reps 3, concurrency 1, single-core pinned, 4096 MB block cache; headline p50
   spread 1.10%, 0 duplicates, all configs spread ≤ 3.30%.
 
-## Not measured
+## Full Deep1B build and query results (2026-12-22/23)
 
-- **Full deep-10M / deep-1B build gates** (recall ≥ 0.95 @ ≤ 2.0 ms p50, ≤ 1 GiB routing
-  RAM, ≤ 550 GiB disk): a full 1B build was not produced here. The pre-converted 1B parquet
-  exists at `/mnt/games/parquet/deep1b/`, but this host has ~349 GiB free disk — below the
-  ~500 GiB baseline index footprint. The runner flags are wired (`tools/bigann/izzydb.yaml`
-  `high-recall` group; `--large-scale`, `--max-replicas`, `--boundary-epsilon`,
-  `--soar-lambda`, `--centroid-graph`, `--nprobe`-style query params;
-  `IZZYDB_FEATURES=io-uring` for async reads) for a host with sufficient disk. The Deep1B
-  shard-0 results above used an existing prebuilt collection query-only.
+A full **deep-1B** collection was built from the pre-converted Parquet file
+(`/mnt/games/parquet/deep1b/Deep1BDataset-1000000000.parquet`) with
+`izzydb_runner build --large-scale true --max-replicas 3 --boundary-epsilon 0.35
+--soar-lambda 1.0 --enable-rng-pruning true --fill-factor 0.75 --train-sample 2000000
+--memory-mb 32768 --threads 16`:
+
+| metric | value |
+|---|---:|
+| docs / segments / leaves | 1,000,000,000 / 15,259 / 1,356,160 |
+| build wall time | 6h 13m |
+| phase timings | scan 20m 35s; tree 2h 55m; emit SSTs 2h 56m; ingest 13s |
+| collection size | 499 GiB (535,355,739,681 bytes) |
+| `cf_leaf_entries` during build | 41.9 GiB (168 SST parts) |
+
+The full index did not meet the ≤ 2 ms latency target on this host, because the
+499 GiB collection lives on a USB-attached SSD (`Extreme 55AE`) while RAM is 124 GiB.
+With `io-uring` enabled, the selected operating point **`tree_nprobe384_rr500`** reached
+Recall@10 **0.9515** (cleared the ≥ 0.95 gate), with p50 **20.4 ms**, p99 **33.8 ms**
+(10k queries, warmup 1000, reps 3, single-core, 4 GiB block cache, warmed OS cache from
+the sweep). A fresh OS-cache-evicted full-10k run measured p50 **43.15 ms**, p99
+**76.90 ms**, 24.3 QPS. `rr=200` saturated around Recall@10 0.93; `rr=400` at
+`nprobe=384` gave 0.9463, and `nprobe=512` / `rr=400` gave 0.9537.
+
+Query profiling (`nprobe=384`, `rerank=500`, partly warm, p50 9.24 ms) showed
+rerank 4.66 ms (45%), leaf I/O 3.25 ms (32%), leaf scan 1.48 ms (14%), routing 0.72 ms
+(7%), dedup+resolve 0.19 ms (2%). The dominant traffic is storage: 384 leaf blobs
+(~33 KiB each, ~12.7 MiB/query) plus ~448 exact-vector reads where each 64-row
+`cf_vector_chunks` chunk is 24 KiB (~10.5 MiB worst-case/query).
+
+### No-rebuild experiments
+
+Tested on the existing collection without rebuilding the index:
+
+- **Block-cache isolation for vectors + 60 GiB cache + single-wave rerank** (working-tree
+  changes: `fill_cache(false)` on `cf_vector_chunks` reads, single row-sorted rerank
+  `MultiGet`): on a controlled 2,000-query run with OS page cache evicted between runs
+  (warmup 1000, reps 3), p50 improved from **8.54 ms → 5.26 ms** (p99 10.54 → 6.70 ms,
+  QPS 121 → 198). On a fresh OS-cache-evicted full-10k cold rep, p50 improved from
+  **43.15 ms → 36.65 ms** (p99 76.90 → 64.38 ms, QPS 24.3 → 28.5); steady full-10k reps
+  remained ~26 ms p50 because the exact-vector working set (~100+ GiB per 10k sweep)
+  still exceeds RAM. A 60 GiB cache alone (fill enabled) improved the small 2k warm
+  working set to 3.85 ms p50 but did not improve the full-10k cold run (43.85 ms).
+- **`--direct-io true`:** catastrophic on this USB/btrfs disk — 60.1 ms p50 vs 5.41 ms
+  in the same isolated-cache setup; rejected.
+- **Adaptive probing re-tune** (`eps=0.9–1.2` at `np384/rr500`): recall fell to
+  0.945–0.949 (< 0.95); raising to `np448/np512` recovered recall but did not beat the
+  plain operating point.
+
+**Not measured:** full deep-10M / deep-1B latency gates on NVMe or a host with enough
+RAM to hold the leaf index plus rerank vectors; the full 1B result above is I/O-bound by
+the USB SSD and still misses the ≤ 2.0 ms p50 target on this hardware.

@@ -8,7 +8,7 @@ use izzydb_core::schema::Attributes;
 use izzydb_storage::codec::{
     RowView, decode_row_attributes,
 };
-use izzydb_storage::node::decode_f32_slice;
+
 
 use crate::filter_plan::FilterPlanTrace;
 use crate::planner::{CostParams, ExecStats, FilterQuery};
@@ -86,14 +86,14 @@ impl Collection {
         if !vec_rows.is_empty() {
             let dim = self.storage.dim();
             let vrows: Vec<RowId> = vec_rows.iter().map(|&(r, _)| r).collect();
-            self.storage.visit_vectors_pinned(&vrows, |i, opt_vec| {
+            self.storage.visit_vectors_pinned(&vrows, |i, opt_vb| {
                 let (row, idx) = vec_rows[i];
-                let slice = opt_vec.ok_or_else(|| {
+                let vb = opt_vb.ok_or_else(|| {
                     TreeError::InvariantViolation(format!(
                         "row {row:?} has_vector=1 missing in vector storage"
                     ))
                 })?;
-                embeddings[idx] = Some(decode_f32_slice(slice, dim)?);
+                embeddings[idx] = Some(vb.decode_f32(dim)?);
                 Ok(())
             })?;
         }

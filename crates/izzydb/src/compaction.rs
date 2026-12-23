@@ -25,7 +25,6 @@ use izzydb_storage::codec::{
 };
 use izzydb_storage::column::{ColumnBlockBuilder, StringChunkColumnBuilder};
 use izzydb_storage::bsi::{BSI_CHUNK_ROWS, BsiChunkBuilder, ordered_value};
-use izzydb_storage::node::decode_f32_into;
 use izzydb_storage::{
     RabitqChunkBuilder, SegmentTableSnapshot, TxContext, VectorChunkBuilder,
 };
@@ -361,7 +360,8 @@ where
     let mut pending_batch_rows = 0usize;
     let dim = coll.storage.dim();
     let mut cur_vec_chunk: u32 = 0;
-    let mut vec_chunk_builder = VectorChunkBuilder::new(dim);
+    let mut vec_chunk_builder =
+        VectorChunkBuilder::new(dim, coll.storage.vector_dtype());
     let rabitq_ref: Option<Vec<f32>> = if dim > 0 {
         coll.ann.as_ref().map(|ann| {
             if ann.config.metric == DistanceMetric::DotProduct {
@@ -381,7 +381,6 @@ where
     let mut rabitq_chunk_builder = RabitqChunkBuilder::new(rabitq_words);
     let mut rabitq_scratch = EncodeScratch::default();
     let mut rabitq_nibbles = vec![0u8; coll.ann.as_ref().map_or(0, |a| a.quantizer.padded_dim() / 2)];
-    let mut rabitq_vec_buf = vec![0.0f32; dim];
 
     let flush_current_block = |blk: u32,
                                row_count_in_blk: usize,
@@ -449,18 +448,18 @@ where
                 vec_src_rows.push((idx, src_row));
             }
         }
-        let mut vec_bytes_by_idx: Vec<Option<Vec<u8>>> = vec![None; src_live_rows.len()];
+        let mut vec_by_idx: Vec<Option<Vec<f32>>> = vec![None; src_live_rows.len()];
         if !vec_src_rows.is_empty() {
             has_any_vector = true;
             let vrows: Vec<RowId> = vec_src_rows.iter().map(|&(_, r)| r).collect();
-            coll.storage.visit_vectors_pinned(&vrows, |i, opt_slice| {
+            coll.storage.visit_vectors_pinned(&vrows, |i, opt_vb| {
                 let (idx, row) = vec_src_rows[i];
-                let s = opt_slice.ok_or_else(|| {
+                let vb = opt_vb.ok_or_else(|| {
                     TreeError::InvariantViolation(format!(
                         "row {row:?} has_vector=1 missing in vector storage during compaction"
                     ))
                 })?;
-                vec_bytes_by_idx[idx] = Some(s.to_vec());
+                vec_by_idx[idx] = Some(vb.decode_f32(dim)?);
                 Ok(())
             })?;
         }
@@ -513,12 +512,11 @@ where
                     }
                     cur_rabitq_chunk = rchunk;
                 }
-                if let Some(ref vbytes) = vec_bytes_by_idx[idx] {
-                    vec_chunk_builder.push_present_bytes(vbytes);
+                if let Some(ref vec) = vec_by_idx[idx] {
+                    vec_chunk_builder.push_present(vec);
                     if let (Some(ann), Some(ref_vec)) = (&coll.ann, &rabitq_ref) {
-                        decode_f32_into(vbytes, &mut rabitq_vec_buf)?;
                         let (rn, vl, delta) = ann.quantizer.encode_4bit_into(
-                            &rabitq_vec_buf,
+                            vec,
                             ref_vec,
                             &mut rabitq_scratch,
                             &mut rabitq_nibbles,

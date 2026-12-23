@@ -84,7 +84,7 @@ pub(crate) fn run_lire_in_tx(
                     leaf.centroid = vec![0.0; config.dim];
                     leaf.rotated_centroid.fill(0.0);
                     let mut scratch = EncodeScratch::default();
-                    leaf.reset_and_encode(&[], &[], quantizer, config.dim, &mut scratch);
+                    leaf.reset_and_encode(&[], &[], quantizer, config.dim, &mut scratch, config.rabitq_bits);
                 } else {
                     let live_rows = leaf.live_row_ids();
                     let flat_vecs = tx.get_vectors_flat(&live_rows)?;
@@ -95,7 +95,7 @@ pub(crate) fn run_lire_in_tx(
                         config.metric,
                     );
                     let mut scratch = EncodeScratch::default();
-                    leaf.reset_and_encode(&live_rows, &flat_vecs, quantizer, config.dim, &mut scratch);
+                    leaf.reset_and_encode(&live_rows, &flat_vecs, quantizer, config.dim, &mut scratch, config.rabitq_bits);
                 }
                 let parent_id = leaf.parent_id;
                 let new_c = leaf.centroid.clone();
@@ -371,7 +371,7 @@ fn apply_leaf_moves_in_tx(
         if count == 0 {
             leaf.centroid = vec![0.0; dim];
             leaf.rotated_centroid.fill(0.0);
-            leaf.reset_and_encode(&[], &[], quantizer, dim, &mut scratch);
+            leaf.reset_and_encode(&[], &[], quantizer, dim, &mut scratch, config.rabitq_bits);
         } else {
             let mut flat_vecs = vec![0.0f32; count * dim];
             let mut missing: Vec<(RowId, usize)> = Vec::new();
@@ -391,7 +391,7 @@ fn apply_leaf_moves_in_tx(
                 }
             }
             leaf.centroid = compute_mean_centroid_flat(&flat_vecs, count, dim, metric);
-            leaf.reset_and_encode(&row_ids, &flat_vecs, quantizer, dim, &mut scratch);
+            leaf.reset_and_encode(&row_ids, &flat_vecs, quantizer, dim, &mut scratch, config.rabitq_bits);
         }
 
         let parent_id = leaf.parent_id;

@@ -207,7 +207,7 @@ pub(crate) fn vacuum_ann_storage(
                     if leaf_id == cur_root_id {
                         leaf.centroid = vec![0.0; dim];
                         leaf.rotated_centroid.fill(0.0);
-                        leaf.reset_and_encode(&[], &[], quantizer, dim, &mut scratch);
+                        leaf.reset_and_encode(&[], &[], quantizer, dim, &mut scratch, config.rabitq_bits);
                         tx.put_leaf_node(leaf_id, leaf);
                         stats.leaves_rewritten += 1;
                     } else {
@@ -230,7 +230,7 @@ pub(crate) fn vacuum_ann_storage(
                             dim,
                             config.metric,
                         );
-                        leaf.reset_and_encode(&live_rows, &flat_vecs, quantizer, dim, &mut scratch);
+                        leaf.reset_and_encode(&live_rows, &flat_vecs, quantizer, dim, &mut scratch, config.rabitq_bits);
                     }
                     let parent_id = leaf.parent_id;
                     let new_c = leaf.centroid.clone();

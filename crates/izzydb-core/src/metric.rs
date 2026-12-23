@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::config::DistanceMetric;
+use crate::config::{DistanceMetric, VectorStorageDtype};
 use crate::error::{Result, TreeError};
 use crate::simd;
 
@@ -183,6 +183,39 @@ pub fn search_distance_bytes(metric: DistanceMetric, a: &[f32], b_bytes: &[u8]) 
         DistanceMetric::L2Squared => simd::l2_squared_bytes(a, b_bytes),
         DistanceMetric::Cosine => (1.0 - simd::dot_product_bytes(a, b_bytes)).max(0.0),
         DistanceMetric::DotProduct => -simd::dot_product_bytes(a, b_bytes),
+    }
+}
+
+/// Search distance against an unaligned little-endian `f16` byte slice.
+#[inline]
+pub fn search_distance_f16_bytes(metric: DistanceMetric, a: &[f32], b_bytes: &[u8]) -> f32 {
+    match metric {
+        DistanceMetric::L2Squared => simd::l2_squared_f16_bytes(a, b_bytes),
+        DistanceMetric::Cosine => (1.0 - simd::dot_product_f16_bytes(a, b_bytes)).max(0.0),
+        DistanceMetric::DotProduct => -simd::dot_product_f16_bytes(a, b_bytes),
+    }
+}
+
+/// Search distance against an unaligned stored-vector byte slice in `dtype` encoding.
+///
+/// ```text
+/// let d = search_distance_storage_bytes(
+///     DistanceMetric::L2Squared,
+///     &[1.0, 2.0],
+///     &stored_bytes,
+///     VectorStorageDtype::F16,
+/// );
+/// ```
+#[inline]
+pub fn search_distance_storage_bytes(
+    metric: DistanceMetric,
+    a: &[f32],
+    b_bytes: &[u8],
+    dtype: VectorStorageDtype,
+) -> f32 {
+    match dtype {
+        VectorStorageDtype::F32 => search_distance_bytes(metric, a, b_bytes),
+        VectorStorageDtype::F16 => search_distance_f16_bytes(metric, a, b_bytes),
     }
 }
 

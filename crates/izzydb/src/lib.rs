@@ -67,9 +67,9 @@ pub use filter_plan::{FilterPlanTrace, FilteredSearchRegime};
 pub use planner::{ExecStats, NodeRows, QueryOutput, QueryPlanReport, QueryRequest, QueryTrace};
 pub use fts_index::{FtsIndex, LivenessMaskProvider};
 pub use config::{
-    AttrId, DEFAULT_SEAL_ROWS, DistanceMetric, DocId, LocalId, MAX_SEGMENT_ROWS,
-    NodeId, ROW_BLOCK_SIZE, RowBlock, RowId, SegmentConfig, SegmentId, SkipChunk, TermId,
-    TreeConfig, leaf_replica_cap, select_secondary_leaves,
+    AttrId, DEFAULT_SEAL_ROWS, DistanceMetric, DocId, LocalId, MAX_SEGMENT_ROWS, NodeId,
+    ROW_BLOCK_SIZE, RowBlock, RowId, SegmentConfig, SegmentId, SkipChunk, TermId, TreeConfig,
+    VectorStorageDtype, leaf_replica_cap, select_secondary_leaves,
 };
 pub use error::{Result, TreeError};
 pub use facet::{

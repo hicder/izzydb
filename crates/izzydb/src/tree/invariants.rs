@@ -46,6 +46,18 @@ pub fn verify_tree_invariants(
             disk_meta.root_id, disk_meta.next_node_id
         )));
     }
+    if disk_meta.rabitq_bits != config.rabitq_bits {
+        return Err(TreeError::InvariantViolation(format!(
+            "AnnMeta rabitq_bits {} != config.rabitq_bits {}",
+            disk_meta.rabitq_bits, config.rabitq_bits
+        )));
+    }
+    if disk_meta.vector_dtype != config.vector_storage_dtype {
+        return Err(TreeError::InvariantViolation(format!(
+            "AnnMeta vector_dtype {:?} != config.vector_storage_dtype {:?}",
+            disk_meta.vector_dtype, config.vector_storage_dtype
+        )));
+    }
 
     let disk_internals: HashMap<NodeId, PackedInternalNode> =
         storage.all_internal_nodes()?.into_iter().collect();
@@ -141,6 +153,27 @@ pub fn verify_tree_invariants(
             min_leaf = min_leaf.min(count);
             max_leaf = max_leaf.max(count);
 
+            let padded_slots = leaf.slot_cap.next_multiple_of(8);
+            let padded_dim = config.dim.next_power_of_two().max(64);
+            let words = padded_dim / 64;
+            if disk_meta.rabitq_bits >= 2 {
+                if leaf.ex_codes.len() != padded_slots * words
+                    || leaf.ex_scales.len() != padded_slots
+                {
+                    return Err(TreeError::InvariantViolation(format!(
+                        "leaf {node_id} 2-bit ex_codes/ex_scales length mismatch: codes {} scales {} expected {}x{}",
+                        leaf.ex_codes.len(),
+                        leaf.ex_scales.len(),
+                        padded_slots,
+                        words
+                    )));
+                }
+            } else if !leaf.ex_codes.is_empty() || !leaf.ex_scales.is_empty() {
+                return Err(TreeError::InvariantViolation(format!(
+                    "leaf {node_id} has 2-bit extension arrays under rabitq_bits={}",
+                    disk_meta.rabitq_bits
+                )));
+            }
             let mut slot_live = 0usize;
             let mut leaf_seen: HashSet<RowId> = HashSet::new();
             for slot in 0..leaf.slot_cap {
@@ -183,6 +216,14 @@ pub fn verify_tree_invariants(
                     return Err(TreeError::InvariantViolation(format!(
                         "row {raw_row:?} in leaf {node_id} has invalid quantized entry"
                     )));
+                }
+                if disk_meta.rabitq_bits >= 2 {
+                    let ex_scale = leaf.ex_scales[slot];
+                    if !ex_scale.is_finite() || ex_scale < 0.0 {
+                        return Err(TreeError::InvariantViolation(format!(
+                            "row {raw_row:?} in leaf {node_id} has invalid 2-bit ex_scale"
+                        )));
+                    }
                 }
             }
             if slot_live != count {

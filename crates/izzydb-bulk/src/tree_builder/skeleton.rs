@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 
-use izzydb::config::{DistanceMetric, NodeId, TreeConfig};
+use izzydb::config::{DistanceMetric, NodeId, TreeConfig, VectorStorageDtype};
 use izzydb::error::Result;
 use izzydb::kmeans::balanced_two_means;
 use izzydb::metric::{cluster_distance, compute_mean_centroid, compute_weighted_centroid};
@@ -888,10 +888,20 @@ impl SkelTree {
         dim: usize,
         metric: DistanceMetric,
         rabitq_seed: u64,
+        rabitq_bits: u8,
+        vector_dtype: VectorStorageDtype,
         pool: &rayon::ThreadPool,
     ) -> BuiltTree {
         let leaf_order = self.traversal_leaf_order();
-        self.finalize_with_leaf_order(leaf_order, dim, metric, rabitq_seed, pool)
+        self.finalize_with_leaf_order(
+            leaf_order,
+            dim,
+            metric,
+            rabitq_seed,
+            rabitq_bits,
+            vector_dtype,
+            pool,
+        )
     }
 
     fn traversal_leaf_order(&self) -> Vec<usize> {
@@ -918,12 +928,15 @@ impl SkelTree {
         leaf_order
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn finalize_with_leaf_order(
         mut self,
         leaf_order: Vec<usize>,
         dim: usize,
         metric: DistanceMetric,
         rabitq_seed: u64,
+        rabitq_bits: u8,
+        vector_dtype: VectorStorageDtype,
         pool: &rayon::ThreadPool,
     ) -> BuiltTree {
         let mut internal_order: Vec<usize> = Vec::new();
@@ -1010,12 +1023,13 @@ impl SkelTree {
             metric,
             num_vectors: total_vectors,
             rabitq_seed,
-            rabitq_bits: 1,
+            rabitq_bits,
             stale_rows: 0,
             vacuum_epoch: 0,
             vacuum_cursor: 0,
             num_leaf_entries: 0,
             max_replicas: 1,
+            vector_dtype,
         };
 
         let routing_ref = if metric != DistanceMetric::DotProduct && !packed_internals.is_empty() {

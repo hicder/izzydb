@@ -8,7 +8,7 @@ use izzydb::codec::{
     ATTR_COUNT_TAG, FTS_DOC_LEN_TAG, INTERNAL_NODE_TAG, Manifest, doc_len_key_coord, seg_meta_key, zone_key,
 };
 use izzydb::config::{
-    NodeId, SegmentConfig, TreeConfig,
+    NodeId, SegmentConfig, TreeConfig, VectorStorageDtype,
 };
 use izzydb::error::Result;
 use izzydb::fts::FtsMeta;
@@ -174,6 +174,7 @@ pub fn emit_empty_import_ssts(
         num_segs,
         has_vectors,
         vec_cfg.map_or(0, |v| v.dim),
+        vec_cfg.map_or(VectorStorageDtype::F32, |v| v.vector_storage_dtype),
         rabitq_ctx,
         &empty_existing_terms,
         0,

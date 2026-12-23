@@ -175,7 +175,7 @@ pub(super) fn rebalance_underflowing_leaf(
         }
 
         sib_leaf.centroid = compute_mean_centroid_flat(&merged_vecs, total, dim, config.metric);
-        sib_leaf.reset_and_encode(&merged_ids, &merged_vecs, quantizer, dim, &mut scratch);
+        sib_leaf.reset_and_encode(&merged_ids, &merged_vecs, quantizer, dim, &mut scratch, config.rabitq_bits);
 
         let sib_sub = sib_leaf.entry_count() as u64;
         let sib_c = sib_leaf.centroid.clone();
@@ -219,7 +219,7 @@ pub(super) fn rebalance_underflowing_leaf(
                 vecs.extend_from_slice(v);
             }
             leaf.centroid = centroid;
-            leaf.reset_and_encode(&ids, &vecs, quantizer, dim, &mut scratch);
+            leaf.reset_and_encode(&ids, &vecs, quantizer, dim, &mut scratch, config.rabitq_bits);
         };
         reencode_half(&mut left_leaf, &split.part1, split.centroid1);
         reencode_half(&mut sib_leaf, &split.part2, split.centroid2);

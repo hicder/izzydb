@@ -401,7 +401,8 @@ fn test_vector_chunks_single_source_of_truth_mixed_open_sealed_and_vectorless() 
     use izzydb_storage::{CF_VECTOR_CHUNKS, CF_VECTORS};
 
     let dir = TempDir::new().unwrap();
-    // seal_rows = 70 (> VECTOR_CHUNK_SIZE = 64) to exercise both full (64) and partial (6) chunks.
+    // seal_rows = 70 (> VECTOR_CHUNK_SIZE = 8) to exercise full (8) and partial (6) chunks
+    // (ceil(70 / 8) = 9 chunks per sealed segment).
     let cfg = small_collection_config(4, DistanceMetric::L2Squared, 70);
     let mut col = Collection::open(dir.path(), cfg.clone()).unwrap();
 
@@ -439,7 +440,7 @@ fn test_vector_chunks_single_source_of_truth_mixed_open_sealed_and_vectorless() 
                 .count_keys_in_cf(Some(CF_VECTOR_CHUNKS), |k| k.len() >= 4
                     && u32::from_be_bytes(k[0..4].try_into().unwrap()) == sealed_seg)
                 .unwrap(),
-            2
+            9
         );
     }
     assert_eq!(

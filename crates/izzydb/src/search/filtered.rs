@@ -14,11 +14,11 @@ use izzydb_core::config::{DistanceMetric, NodeId, RowId, TreeConfig};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::filter::Filter;
 use izzydb_core::metric::{
-    prepare_vector_cow, search_distance, search_distance_bytes, search_distances_batch,
+    prepare_vector_cow, search_distance, search_distances_batch,
 };
 use izzydb_core::rowset::{FastRowSetLookup, RowSet};
 use izzydb_core::schema::CollectionSchema;
-use izzydb_rabitq::{QueryScratch, RabitqQuantizer, pack_query_bits_into};
+use izzydb_rabitq::{QueryScratch, RabitqQuantizer};
 use izzydb_storage::codec::{RowView, SegmentState};
 use izzydb_storage::node::{AnnMeta, LeafNodeView, PackedInternalNode};
 use izzydb_storage::storage::NodeSummaryCache;
@@ -349,20 +349,13 @@ pub(super) fn search_exact_rowset(
     if sorted_rows.is_empty() {
         return Ok(Vec::new());
     }
-    let expected_bytes = dim * 4;
     let mut exact = Vec::with_capacity(sorted_rows.len());
     let mut missing_rows: Vec<RowId> = Vec::new();
-    storage.visit_vectors_pinned(&sorted_rows, |idx, opt_slice| {
+    storage.visit_vectors_pinned(&sorted_rows, |idx, opt_vb| {
         let row_id = sorted_rows[idx];
-        match opt_slice {
-            Some(slice) => {
-                if slice.len() != expected_bytes {
-                    return Err(TreeError::CorruptedData(format!(
-                        "vector {row_id:?} expected {expected_bytes} bytes, got {}",
-                        slice.len()
-                    )));
-                }
-                exact.push((row_id, search_distance_bytes(metric, q, slice)));
+        match opt_vb {
+            Some(vb) => {
+                exact.push((row_id, vb.distance(metric, q, dim)?));
             }
             None => missing_rows.push(row_id),
         }
@@ -616,17 +609,9 @@ fn search_rabitq_rowset(
 
     let mut exact_open: Vec<(RowId, f32)> = Vec::new();
     if !open_rows.is_empty() {
-        let expected_bytes = dim * 4;
-        storage.visit_vectors_pinned(&open_rows, |idx, opt_slice| {
-            if let Some(slice) = opt_slice {
-                if slice.len() != expected_bytes {
-                    return Err(TreeError::CorruptedData(format!(
-                        "vector {:?} expected {expected_bytes} bytes, got {}",
-                        open_rows[idx],
-                        slice.len()
-                    )));
-                }
-                exact_open.push((open_rows[idx], search_distance_bytes(metric, q, slice)));
+        storage.visit_vectors_pinned(&open_rows, |idx, opt_vb| {
+            if let Some(vb) = opt_vb {
+                exact_open.push((open_rows[idx], vb.distance(metric, q, dim)?));
             }
             Ok(())
         })?;
@@ -683,20 +668,16 @@ pub(super) fn search_masked_traversal(
 
     let mut scratch = QueryScratch::new(padded_dim, rabitq_words);
     quantizer.rotate_into(q, &mut scratch.rot_q);
-    let dot_q_meta = if config.metric == DistanceMetric::DotProduct {
-        Some(pack_query_bits_into(&scratch.rot_q, &mut scratch.planes))
-    } else {
-        None
-    };
     let mut score_ctx = LeafScoreContext {
         q,
         scratch: &mut scratch,
-        dot_q_meta,
         inv_sqrt_padded_dim,
+        dim,
         padded_dim,
         rabitq_words,
         metric: config.metric,
         prune_threshold: None,
+        slot_hits: Vec::new(),
     };
 
     let target = opts.rerank_candidates.unwrap_or(opts.k).max(opts.k);
@@ -794,7 +775,7 @@ pub(super) fn search_masked_traversal(
                 }
             }
             any_forwarded |= leaf_forwarded;
-            score_leaf_view(&view, Some(&mask_buf), &mut score_ctx, &mut candidates);
+            score_leaf_view(&view, Some(&mask_buf), &mut score_ctx, &mut candidates, None)?;
         }
         // Replicated/forwarded RowIds across leaves must not count twice toward `target`.
         dedup_candidates(&mut candidates);
@@ -858,20 +839,16 @@ pub(super) fn search_post_filter(
 
     let mut scratch = QueryScratch::new(padded_dim, rabitq_words);
     quantizer.rotate_into(q, &mut scratch.rot_q);
-    let dot_q_meta = if config.metric == DistanceMetric::DotProduct {
-        Some(pack_query_bits_into(&scratch.rot_q, &mut scratch.planes))
-    } else {
-        None
-    };
     let mut score_ctx = LeafScoreContext {
         q,
         scratch: &mut scratch,
-        dot_q_meta,
         inv_sqrt_padded_dim,
+        dim,
         padded_dim,
         rabitq_words,
         metric: config.metric,
         prune_threshold: None,
+        slot_hits: Vec::new(),
     };
 
     let target = opts.rerank_candidates.unwrap_or(opts.k).max(opts.k);
@@ -960,7 +937,7 @@ pub(super) fn search_post_filter(
                 } else {
                     None
                 };
-                score_leaf_view(&view, allowed_slots, &mut score_ctx, &mut batch_cands);
+                score_leaf_view(&view, allowed_slots, &mut score_ctx, &mut batch_cands, None)?;
             } else {
                 let (any_live, leaf_forwarded) = build_effective_mask_with_rowset(
                     &view,
@@ -984,7 +961,7 @@ pub(super) fn search_post_filter(
                     }
                 }
                 batch_forwarded |= leaf_forwarded;
-                score_leaf_view(&view, Some(&mask_buf), &mut score_ctx, &mut batch_cands);
+                score_leaf_view(&view, Some(&mask_buf), &mut score_ctx, &mut batch_cands, None)?;
             }
         }
 

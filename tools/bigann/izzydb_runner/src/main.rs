@@ -27,7 +27,7 @@ use arrow_array::{
     ListArray, RecordBatch, UInt32Array, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema};
-use izzydb::config::DistanceMetric;
+use izzydb::config::{DistanceMetric, VectorStorageDtype};
 use izzydb::{AnnSearchProfile, Collection, CollectionConfig, SearchOptions, TreeConfig};
 use izzydb_bulk::{BulkImportConfig, bulk_import};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -52,7 +52,7 @@ impl DType {
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  izzydb_runner build --db DIR (--input FILE | --parquet FILE) --dim D --dtype f32|u8 --metric l2|cosine|dot [options]\n  izzydb_runner serve --db DIR --dim D --metric l2|cosine|dot [options]\n  izzydb_runner build-graph --db DIR --dim D --metric l2|cosine|dot [--block-cache-mb N]\n  izzydb_runner shard-parquet --input FILE --output FILE --dim D --num-shards N --shard S\n  izzydb_runner compute-gt --parquet FILE --queries FILE --output FILE --dim D --k N [--parent-gt FILE --num-shards N --shard S]\n  izzydb_runner bench --db DIR --dim D --metric l2|cosine|dot --queries FILE --gt FILE [--parent-gt FILE --num-shards N --shard S] [--k N --nprobe N --beam-width N --rerank N --routing-probe-expand F --centroid-beam-scale F --max-extra N --centroid-prune-eps F --adaptive-probing B --centroid-graph B --block-cache-mb N --warmup N --reps N --concurrency N --max-queries N --profile-stages B --json-out FILE]"
+        "usage:\n  izzydb_runner build --db DIR (--input FILE | --parquet FILE) --dim D --dtype f32|u8 --metric l2|cosine|dot [--vector-storage-dtype f32|f16] [--rabitq-bits 1|2] [options]\n  izzydb_runner serve --db DIR --dim D --metric l2|cosine|dot [--vector-storage-dtype f32|f16] [--rabitq-bits 1|2] [options]\n  izzydb_runner build-graph --db DIR --dim D --metric l2|cosine|dot [--vector-storage-dtype f32|f16] [--rabitq-bits 1|2] [--block-cache-mb N]\n  izzydb_runner shard-parquet --input FILE --output FILE --dim D --num-shards N --shard S\n  izzydb_runner compute-gt --parquet FILE --queries FILE --output FILE --dim D --k N [--parent-gt FILE --num-shards N --shard S]\n  izzydb_runner bench --db DIR --dim D --metric l2|cosine|dot --queries FILE --gt FILE [--vector-storage-dtype f32|f16] [--rabitq-bits 1|2] [--parent-gt FILE --num-shards N --shard S] [--k N --nprobe N --beam-width N --rerank N --routing-probe-expand F --centroid-beam-scale F --max-extra N --centroid-prune-eps F --adaptive-probing B --centroid-graph B --block-cache-mb N --direct-io B --warmup N --reps N --concurrency N --max-queries N --profile-stages B --json-out FILE]"
     );
     std::process::exit(2);
 }
@@ -75,6 +75,17 @@ fn parse_dtype(s: &str) -> DType {
         "u8" | "uint8" => DType::U8,
         other => {
             eprintln!("unknown dtype: {other}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn parse_vector_storage_dtype(s: &str) -> VectorStorageDtype {
+    match s {
+        "f32" | "float32" => VectorStorageDtype::F32,
+        "f16" | "float16" => VectorStorageDtype::F16,
+        other => {
+            eprintln!("unknown vector storage dtype: {other}");
             std::process::exit(2);
         }
     }
@@ -106,6 +117,9 @@ struct Cli {
     enable_rng_pruning: Option<bool>,
     centroid_graph: bool,
     block_cache_mb: Option<usize>,
+    direct_io: bool,
+    vector_storage_dtype: VectorStorageDtype,
+    rabitq_bits: u8,
     queries: Option<PathBuf>,
     gt: Option<PathBuf>,
     k: usize,
@@ -152,6 +166,9 @@ fn parse_cli() -> Cli {
     let mut enable_rng_pruning: Option<bool> = None;
     let mut centroid_graph = false;
     let mut block_cache_mb: Option<usize> = None;
+    let mut direct_io = false;
+    let mut vector_storage_dtype = VectorStorageDtype::F32;
+    let mut rabitq_bits: u8 = 1;
     let mut queries: Option<PathBuf> = None;
     let mut gt: Option<PathBuf> = None;
     let mut k: usize = 10;
@@ -247,6 +264,23 @@ fn parse_cli() -> Cli {
             "--block-cache-mb" => {
                 block_cache_mb = Some(next().parse().unwrap_or_else(|_| usage()));
             }
+            "--direct-io" => {
+                direct_io = match next().as_str() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => usage(),
+                };
+            }
+            "--vector-storage-dtype" => {
+                vector_storage_dtype = parse_vector_storage_dtype(&next());
+            }
+            "--rabitq-bits" => {
+                rabitq_bits = match next().as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    _ => usage(),
+                };
+            }
             "--queries" => queries = Some(PathBuf::from(next())),
             "--gt" => gt = Some(PathBuf::from(next())),
             "--k" => k = next().parse().unwrap_or_else(|_| usage()),
@@ -326,6 +360,9 @@ fn parse_cli() -> Cli {
         enable_rng_pruning,
         centroid_graph,
         block_cache_mb,
+        direct_io,
+        vector_storage_dtype,
+        rabitq_bits,
         queries,
         gt,
         k,
@@ -379,9 +416,15 @@ fn collection_config(cli: &Cli) -> CollectionConfig {
             cli.enable_rng_pruning.unwrap_or(d_rng),
         );
     }
+    tree = tree
+        .with_vector_storage_dtype(cli.vector_storage_dtype)
+        .with_rabitq_bits(cli.rabitq_bits);
     let mut cfg = CollectionConfig::new(tree);
     if let Some(mb) = cli.block_cache_mb {
         cfg = cfg.with_block_cache_bytes(mb * 1024 * 1024);
+    }
+    if cli.direct_io {
+        cfg = cfg.with_direct_io(true);
     }
     cfg
 }
@@ -1740,6 +1783,41 @@ fn opt_f32_json(v: Option<f32>) -> String {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct IoCounters {
+    rchar: u64,
+    read_bytes: u64,
+    syscr: u64,
+}
+
+fn io_counters() -> Option<IoCounters> {
+    let text = fs::read_to_string("/proc/self/io").ok()?;
+    let mut out = IoCounters::default();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let Some(value) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        match name {
+            "rchar:" => out.rchar = value,
+            "read_bytes:" => out.read_bytes = value,
+            "syscr:" => out.syscr = value,
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+fn vector_storage_dtype_str(dtype: VectorStorageDtype) -> &'static str {
+    match dtype {
+        VectorStorageDtype::F32 => "f32",
+        VectorStorageDtype::F16 => "f16",
+    }
+}
+
 fn vm_status_mb() -> (Option<f64>, Option<f64>) {
     let Ok(text) = fs::read_to_string("/proc/self/status") else {
         return (None, None);
@@ -1813,6 +1891,8 @@ struct StagesAgg {
     candidates_after_scan: usize,
     candidates_after_dedup: usize,
     exact_vectors_read: usize,
+    ex1_candidates_refined: usize,
+    vector_chunks_read: usize,
     used_centroid_graph_count: usize,
     graph_fell_back_count: usize,
     count: usize,
@@ -1831,6 +1911,8 @@ impl StagesAgg {
         self.candidates_after_scan += p.candidates_after_scan;
         self.candidates_after_dedup += p.candidates_after_dedup;
         self.exact_vectors_read += p.exact_vectors_read;
+        self.ex1_candidates_refined += p.ex1_candidates_refined;
+        self.vector_chunks_read += p.vector_chunks_read;
         if p.used_centroid_graph {
             self.used_centroid_graph_count += 1;
         }
@@ -1839,6 +1921,61 @@ impl StagesAgg {
         }
         self.count += 1;
     }
+
+    fn merge(&mut self, other: &StagesAgg) {
+        self.routing_ns += other.routing_ns;
+        self.leaf_io_ns += other.leaf_io_ns;
+        self.leaf_scan_ns += other.leaf_scan_ns;
+        self.dedup_ns += other.dedup_ns;
+        self.rerank_ns += other.rerank_ns;
+        self.resolve_ns += other.resolve_ns;
+        self.leaves_routed += other.leaves_routed;
+        self.leaves_probed += other.leaves_probed;
+        self.candidates_after_scan += other.candidates_after_scan;
+        self.candidates_after_dedup += other.candidates_after_dedup;
+        self.exact_vectors_read += other.exact_vectors_read;
+        self.ex1_candidates_refined += other.ex1_candidates_refined;
+        self.vector_chunks_read += other.vector_chunks_read;
+        self.used_centroid_graph_count += other.used_centroid_graph_count;
+        self.graph_fell_back_count += other.graph_fell_back_count;
+        self.count += other.count;
+    }
+}
+
+fn stages_avg_json(s: &StagesAgg) -> String {
+    let count = s.count;
+    let avg_ns = |total: u64| -> f64 {
+        if count > 0 {
+            total as f64 / count as f64
+        } else {
+            0.0
+        }
+    };
+    let avg_usize = |total: usize| -> f64 {
+        if count > 0 {
+            total as f64 / count as f64
+        } else {
+            0.0
+        }
+    };
+    format!(
+        "{{\"count\":{count},\"routing_ns_avg\":{:.1},\"leaf_io_ns_avg\":{:.1},\"leaf_scan_ns_avg\":{:.1},\"dedup_ns_avg\":{:.1},\"rerank_ns_avg\":{:.1},\"resolve_ns_avg\":{:.1},\"leaves_routed_avg\":{:.2},\"leaves_probed_avg\":{:.2},\"candidates_after_scan_avg\":{:.2},\"candidates_after_dedup_avg\":{:.2},\"exact_vectors_read_avg\":{:.2},\"ex1_candidates_refined_avg\":{:.2},\"vector_chunks_read_avg\":{:.2},\"used_centroid_graph_queries\":{},\"graph_fell_back_queries\":{}}}",
+        avg_ns(s.routing_ns),
+        avg_ns(s.leaf_io_ns),
+        avg_ns(s.leaf_scan_ns),
+        avg_ns(s.dedup_ns),
+        avg_ns(s.rerank_ns),
+        avg_ns(s.resolve_ns),
+        avg_usize(s.leaves_routed),
+        avg_usize(s.leaves_probed),
+        avg_usize(s.candidates_after_scan),
+        avg_usize(s.candidates_after_dedup),
+        avg_usize(s.exact_vectors_read),
+        avg_usize(s.ex1_candidates_refined),
+        avg_usize(s.vector_chunks_read),
+        s.used_centroid_graph_count,
+        s.graph_fell_back_count,
+    )
 }
 
 struct ParentGtFilter {
@@ -1916,6 +2053,9 @@ struct RepResult {
     wall_qps: f64,
     duplicate_violations: usize,
     stages: Option<StagesAgg>,
+    io_read_bytes: Option<u64>,
+    io_rchar_bytes: Option<u64>,
+    io_syscr: Option<u64>,
 }
 
 fn recall_and_check(
@@ -2006,6 +2146,7 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut reps: Vec<RepResult> = Vec::with_capacity(cli.reps);
     for _rep in 0..cli.reps {
+        let io_before = io_counters();
         if cli.profile_stages {
             let wall_start = Instant::now();
             let mut lat_ms = Vec::with_capacity(nq);
@@ -2043,6 +2184,9 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 wall_qps: nq as f64 / wall.max(1e-9),
                 duplicate_violations: violations,
                 stages: Some(stages),
+                io_read_bytes: None,
+                io_rchar_bytes: None,
+                io_syscr: None,
             });
         } else if cli.concurrency == 1 {
             let wall_start = Instant::now();
@@ -2078,6 +2222,9 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 wall_qps: nq as f64 / wall.max(1e-9),
                 duplicate_violations: violations,
                 stages: None,
+                io_read_bytes: None,
+                io_rchar_bytes: None,
+                io_syscr: None,
             });
         } else {
             let wall_start = Instant::now();
@@ -2150,7 +2297,19 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 wall_qps: nq as f64 / wall.max(1e-9),
                 duplicate_violations: violations,
                 stages: None,
+                io_read_bytes: None,
+                io_rchar_bytes: None,
+                io_syscr: None,
             });
+        }
+        let io_after = io_counters();
+        if let (Some(before), Some(after), Some(last)) =
+            (io_before, io_after, reps.last_mut())
+        {
+            last.io_read_bytes =
+                Some(after.read_bytes.saturating_sub(before.read_bytes));
+            last.io_rchar_bytes = Some(after.rchar.saturating_sub(before.rchar));
+            last.io_syscr = Some(after.syscr.saturating_sub(before.syscr));
         }
     }
 
@@ -2208,6 +2367,15 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let agg_p99 = median_of(stats.iter().map(|s| s.p99).collect());
     let agg_mean = median_of(stats.iter().map(|s| s.mean).collect());
     let agg_qps = median_of(stats.iter().map(|s| s.qps).collect());
+    let steady_stats: Vec<&RepStats> = if stats.len() >= 2 {
+        stats[1..].iter().collect()
+    } else {
+        stats.iter().collect()
+    };
+    let steady_p50 = median_of(steady_stats.iter().map(|s| s.p50).collect());
+    let steady_p99 = median_of(steady_stats.iter().map(|s| s.p99).collect());
+    let steady_mean = median_of(steady_stats.iter().map(|s| s.mean).collect());
+    let steady_qps = median_of(steady_stats.iter().map(|s| s.qps).collect());
     let total_violations: usize = stats.iter().map(|s| s.violations).sum();
     let p50_min = stats.iter().map(|s| s.p50).fold(f64::INFINITY, f64::min);
     let p50_max = stats.iter().map(|s| s.p50).fold(f64::NEG_INFINITY, f64::max);
@@ -2218,72 +2386,34 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     let (vmrss_mb, vmhwm_mb) = vm_status_mb();
 
-    let stages_json = match reps.iter().find_map(|r| r.stages.as_ref()) {
-        Some(_) => {
-            let total_count: usize = reps
-                .iter()
-                .filter_map(|r| r.stages.as_ref())
-                .map(|s| s.count)
-                .sum();
-            let sum = |f: &dyn Fn(&StagesAgg) -> u64| -> u64 {
-                reps.iter()
-                    .filter_map(|r| r.stages.as_ref())
-                    .map(f)
-                    .sum()
-            };
-            let avg_ns = |total: u64| -> f64 {
-                if total_count > 0 { total as f64 / total_count as f64 } else { 0.0 }
-            };
-            format!(
-                "{{\"count\":{total_count},\"routing_ns_avg\":{:.1},\"leaf_io_ns_avg\":{:.1},\"leaf_scan_ns_avg\":{:.1},\"dedup_ns_avg\":{:.1},\"rerank_ns_avg\":{:.1},\"resolve_ns_avg\":{:.1},\"leaves_routed_avg\":{:.2},\"leaves_probed_avg\":{:.2},\"candidates_after_scan_avg\":{:.2},\"candidates_after_dedup_avg\":{:.2},\"exact_vectors_read_avg\":{:.2},\"used_centroid_graph_queries\":{},\"graph_fell_back_queries\":{}}}",
-                avg_ns(sum(&|s| s.routing_ns)),
-                avg_ns(sum(&|s| s.leaf_io_ns)),
-                avg_ns(sum(&|s| s.leaf_scan_ns)),
-                avg_ns(sum(&|s| s.dedup_ns)),
-                avg_ns(sum(&|s| s.rerank_ns)),
-                avg_ns(sum(&|s| s.resolve_ns)),
-                if total_count > 0 {
-                    reps.iter().filter_map(|r| r.stages.as_ref()).map(|s| s.leaves_routed).sum::<usize>() as f64
-                        / total_count as f64
-                } else {
-                    0.0
-                },
-                if total_count > 0 {
-                    reps.iter().filter_map(|r| r.stages.as_ref()).map(|s| s.leaves_probed).sum::<usize>() as f64
-                        / total_count as f64
-                } else {
-                    0.0
-                },
-                if total_count > 0 {
-                    reps.iter().filter_map(|r| r.stages.as_ref()).map(|s| s.candidates_after_scan).sum::<usize>() as f64
-                        / total_count as f64
-                } else {
-                    0.0
-                },
-                if total_count > 0 {
-                    reps.iter().filter_map(|r| r.stages.as_ref()).map(|s| s.candidates_after_dedup).sum::<usize>() as f64
-                        / total_count as f64
-                } else {
-                    0.0
-                },
-                if total_count > 0 {
-                    reps.iter().filter_map(|r| r.stages.as_ref()).map(|s| s.exact_vectors_read).sum::<usize>() as f64
-                        / total_count as f64
-                } else {
-                    0.0
-                },
-                reps.iter().filter_map(|r| r.stages.as_ref()).map(|s| s.used_centroid_graph_count).sum::<usize>(),
-                reps.iter().filter_map(|r| r.stages.as_ref()).map(|s| s.graph_fell_back_count).sum::<usize>(),
-            )
+    let mut agg_stages = StagesAgg::default();
+    let mut has_stages = false;
+    for rep in &reps {
+        if let Some(stage) = &rep.stages {
+            agg_stages.merge(stage);
+            has_stages = true;
         }
-        None => "null".to_string(),
+    }
+    let stages_json = if has_stages {
+        stages_avg_json(&agg_stages)
+    } else {
+        "null".to_string()
     };
     let reps_json: Vec<String> = stats
         .iter()
         .enumerate()
         .map(|(i, s)| {
+            let rep_stages_json = reps[i]
+                .stages
+                .as_ref()
+                .map(stages_avg_json)
+                .unwrap_or_else(|| "null".to_string());
+            let io_read_bytes = reps[i].io_read_bytes;
+            let io_read_kib_per_query = io_read_bytes.map(|b| {
+                b as f64 / 1024.0 / reps[i].lat_ms.len().max(1) as f64
+            });
             format!(
-                "{{\"rep\":{i},\"n\":{},\"recall_at_k\":{:.6},\"filtered_parent_gt_recall\":{},\"p50_ms\":{:.6},\"p90_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"mean_ms\":{:.6},\"min_ms\":{:.6},\"max_ms\":{:.6},\"qps\":{:.3},\"duplicate_violations\":{}}}",
+                "{{\"rep\":{i},\"n\":{},\"recall_at_k\":{:.6},\"filtered_parent_gt_recall\":{},\"p50_ms\":{:.6},\"p90_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"mean_ms\":{:.6},\"min_ms\":{:.6},\"max_ms\":{:.6},\"qps\":{:.3},\"duplicate_violations\":{},\"io_read_bytes\":{},\"io_rchar_bytes\":{},\"io_syscr\":{},\"io_read_kib_per_query\":{},\"stages\":{}}}",
                 reps[i].lat_ms.len(),
                 s.recall,
                 opt_f64_json(s.filtered_recall),
@@ -2295,7 +2425,12 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 s.min,
                 s.max,
                 s.qps,
-                s.violations
+                s.violations,
+                opt_u64_json(io_read_bytes),
+                opt_u64_json(reps[i].io_rchar_bytes),
+                opt_u64_json(reps[i].io_syscr),
+                opt_f64_json(io_read_kib_per_query),
+                rep_stages_json
             )
         })
         .collect();
@@ -2307,13 +2442,16 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let filtered_gt_queries_json =
         opt_usize_json(parent_gt_filter.as_ref().map(|pg| pg.queries_with_docs));
     let json = format!(
-        "{{\"db\":\"{}\",\"queries\":\"{}\",\"gt\":\"{}\",\"parent_gt\":{},\"num_shards\":{},\"shard\":{},\"k\":{},\"nprobe\":{},\"beam_width\":{},\"rerank\":{},\"routing_probe_expand\":{},\"centroid_beam_scale\":{},\"max_extra\":{},\"centroid_prune_eps\":{},\"adaptive_probing\":{},\"centroid_graph\":{},\"block_cache_mb\":{},\"warmup\":{},\"reps\":{},\"concurrency\":{},\"max_queries\":{},\"profile_stages\":{},\"nq\":{},\"dim\":{},\"gt_k\":{},\"recall_at_k\":{:.6},\"filtered_parent_gt_recall\":{},\"filtered_parent_gt_queries\":{},\"p50_ms\":{:.6},\"p90_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"mean_ms\":{:.6},\"p50_spread_pct\":{:.4},\"qps\":{:.3},\"duplicate_violations\":{},\"vmrss_mb\":{},\"vmhwm_mb\":{},\"percentile_method\":\"nearest-rank ceil(p/100*n)-1 on sorted per-query ms\",\"stages\":{},\"rep_stats\":[{}]}}\n",
+        "{{\"db\":\"{}\",\"queries\":\"{}\",\"gt\":\"{}\",\"parent_gt\":{},\"num_shards\":{},\"shard\":{},\"vector_storage_dtype\":\"{}\",\"rabitq_bits\":{},\"direct_io\":{},\"k\":{},\"nprobe\":{},\"beam_width\":{},\"rerank\":{},\"routing_probe_expand\":{},\"centroid_beam_scale\":{},\"max_extra\":{},\"centroid_prune_eps\":{},\"adaptive_probing\":{},\"centroid_graph\":{},\"block_cache_mb\":{},\"warmup\":{},\"reps\":{},\"concurrency\":{},\"max_queries\":{},\"profile_stages\":{},\"nq\":{},\"dim\":{},\"gt_k\":{},\"recall_at_k\":{:.6},\"filtered_parent_gt_recall\":{},\"filtered_parent_gt_queries\":{},\"p50_ms\":{:.6},\"p90_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"mean_ms\":{:.6},\"p50_spread_pct\":{:.4},\"qps\":{:.3},\"steady_p50_ms\":{:.6},\"steady_p99_ms\":{:.6},\"steady_mean_ms\":{:.6},\"steady_qps\":{:.3},\"duplicate_violations\":{},\"vmrss_mb\":{},\"vmhwm_mb\":{},\"percentile_method\":\"nearest-rank ceil(p/100*n)-1 on sorted per-query ms\",\"stages\":{},\"rep_stats\":[{}]}}\n",
         json_escape(&cli.db.display().to_string()),
         json_escape(&queries_path.display().to_string()),
         json_escape(&gt_path.display().to_string()),
         parent_gt_json,
         opt_u64_json(cli.num_shards),
         opt_u64_json(cli.shard),
+        vector_storage_dtype_str(cli.vector_storage_dtype),
+        cli.rabitq_bits,
+        cli.direct_io,
         cli.k,
         opt_usize_json(cli.nprobe),
         beam_width,
@@ -2343,6 +2481,10 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         agg_mean,
         p50_spread_pct,
         agg_qps,
+        steady_p50,
+        steady_p99,
+        steady_mean,
+        steady_qps,
         total_violations,
         vmrss_mb.map(|v| format!("{v:.1}")).unwrap_or_else(|| "null".to_string()),
         vmhwm_mb.map(|v| format!("{v:.1}")).unwrap_or_else(|| "null".to_string()),
@@ -2351,7 +2493,7 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     println!(
-        "bench nq={nq} k={} nprobe={} rerank={} recall@{:.4}={:.6} filtered_parent_gt_recall={} p50={:.4}ms p99={:.4}ms mean={:.4}ms qps={:.1} spread={:.2}% dup_violations={}",
+        "bench nq={nq} k={} nprobe={} rerank={} recall@{:.4}={:.6} filtered_parent_gt_recall={} p50={:.4}ms p99={:.4}ms steady_p50={:.4}ms steady_p99={:.4}ms mean={:.4}ms qps={:.1} spread={:.2}% dup_violations={}",
         cli.k,
         opt_usize_json(cli.nprobe),
         opt_usize_json(cli.rerank),
@@ -2360,6 +2502,8 @@ fn cmd_bench(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         opt_f64_json(agg_filtered_recall),
         agg_p50,
         agg_p99,
+        steady_p50,
+        steady_p99,
         agg_mean,
         agg_qps,
         p50_spread_pct,
