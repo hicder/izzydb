@@ -677,8 +677,6 @@ pub(super) fn search_masked_traversal(
         rabitq_words,
         metric: config.metric,
         prune_threshold: None,
-        code_buf: Vec::with_capacity(rabitq_words),
-        ex_code_buf: Vec::with_capacity(rabitq_words),
         slot_hits: Vec::new(),
     };
 
@@ -850,8 +848,6 @@ pub(super) fn search_post_filter(
         rabitq_words,
         metric: config.metric,
         prune_threshold: None,
-        code_buf: Vec::with_capacity(rabitq_words),
-        ex_code_buf: Vec::with_capacity(rabitq_words),
         slot_hits: Vec::new(),
     };
 

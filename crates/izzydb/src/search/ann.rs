@@ -195,8 +195,6 @@ fn search_at_impl(
         rabitq_words,
         metric: config.metric,
         prune_threshold: None,
-        code_buf: Vec::with_capacity(rabitq_words),
-        ex_code_buf: Vec::with_capacity(rabitq_words),
         slot_hits: Vec::new(),
     };
     let initial_candidates_cap = target

@@ -206,6 +206,58 @@ pub struct FastscanLeafScoreParams<'a> {
     pub prune_threshold: Option<f32>,
 }
 
+/// Parameters for batched per-leaf inline 2-bit RaBitQ refinement of Fastscan survivors.
+///
+/// Carries the leaf's transposed 1-bit codes, slot-major 2-bit extension codes, factor
+/// arrays, row-id resolver, and the per-leaf query residual so one CPU-feature dispatch
+/// refines every surviving slot of the leaf without reconstructing intermediate word buffers.
+///
+/// ```text
+/// let params = FastscanEx1RefineParams {
+///     padded_dim, rabitq_words, row_ids: view.row_ids(),
+///     codes_bytes: view.codes_bytes, ex_codes_bytes: view.ex_codes_bytes,
+///     res_norm_sqs_bytes: view.res_norm_sqs_bytes,
+///     ex_scales_bytes: view.ex_scales_bytes, factors_f16: true,
+///     rot_q_diff: &rot_diff, sum_rot_q, q_res_norm_sq, zero_res_dist, g_error,
+///     metric, prune_threshold: None,
+/// };
+/// refine_ex1_fastscan_slots(&params, &slot_hits, &mut candidates, None);
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct FastscanEx1RefineParams<'a> {
+    /// Padded dimension of the leaf (`rabitq_words * 64`).
+    pub padded_dim: usize,
+    /// Number of 64-bit RaBitQ words per code (`padded_dim / 64`).
+    pub rabitq_words: usize,
+    /// Row-id resolver for surviving slots.
+    pub row_ids: FastscanRowIds<'a>,
+    /// Transposed 1-bit Fastscan codes for all slots in the leaf.
+    pub codes_bytes: &'a [u8],
+    /// Slot-major inline 2-bit extension codes (`padded_slots * rabitq_words * 8` bytes).
+    pub ex_codes_bytes: &'a [u8],
+    /// Per-slot squared residual norms (`f16` or `f32` LE, padded to `padded_slots`).
+    pub res_norm_sqs_bytes: &'a [u8],
+    /// Per-slot 2-bit extension scales (`f16` or `f32` LE, padded to `padded_slots`).
+    pub ex_scales_bytes: &'a [u8],
+    /// `true` when `res_norm_sqs_bytes` and `ex_scales_bytes` hold `f16` values; `false`
+    /// when they hold `f32` values.
+    pub factors_f16: bool,
+    /// Per-leaf rotated query residual (`padded_dim` values; rotated query for `DotProduct`).
+    pub rot_q_diff: &'a [f32],
+    /// Exact sum of `rot_q_diff` coordinates.
+    pub sum_rot_q: f32,
+    /// Squared residual norm `||q - c||^2` (`0` for `DotProduct`).
+    pub q_res_norm_sq: f32,
+    /// Exact search distance when a slot's residual norm is zero.
+    pub zero_res_dist: f32,
+    /// Raw per-leaf query error factor (without confidence multiplier).
+    pub g_error: f32,
+    /// Distance metric governing the returned distance scale.
+    pub metric: DistanceMetric,
+    /// When set, refined candidates whose lower bound exceeds this threshold are dropped.
+    pub prune_threshold: Option<f32>,
+}
+
 /// Score all `slot_cap` vectors in a packed leaf and append [`LeafCandidate`]s to `out`.
 pub fn score_leaf_rabitq(params: &RabitqLeafScoreParams<'_>, out: &mut Vec<LeafCandidate>) {
     score_leaf_rabitq_masked(params, None, out);
@@ -434,6 +486,120 @@ pub fn refine_ex1_candidate(
             q_res_norm_sq,
             zero_res_dist,
             g_error,
+        ),
+    }
+}
+
+/// Refine a batch of Fastscan leaf survivors with their inline 2-bit extended RaBitQ codes.
+///
+/// Dispatches once per leaf on CPU features and metric, appending surviving
+/// [`LeafCandidate`]s to `out` in `slot_hits` order after applying `params.prune_threshold`.
+/// Zero residual norms return `zero_res_dist`; zero extension scales keep the incoming
+/// 1-bit estimate; refined candidates increment `ex1_refined_count` when provided.
+///
+/// ```text
+/// let mut out = Vec::new();
+/// refine_ex1_fastscan_slots(&params, &slot_hits, &mut out, Some(&mut refined));
+/// ```
+pub fn refine_ex1_fastscan_slots(
+    params: &FastscanEx1RefineParams<'_>,
+    slot_hits: &[FastscanSlotCandidate],
+    out: &mut Vec<LeafCandidate>,
+    ex1_refined_count: Option<&mut usize>,
+) {
+    if slot_hits.is_empty() || params.padded_dim == 0 {
+        return;
+    }
+    debug_assert_eq!(params.rabitq_words * 64, params.padded_dim);
+    debug_assert_eq!(params.rot_q_diff.len(), params.padded_dim);
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("f16c") {
+            // Safety: runtime-checked AVX-512F + F16C; buffer lengths validated by caller/tests.
+            unsafe {
+                match params.metric {
+                    DistanceMetric::L2Squared => {
+                        x86::refine_ex1_fastscan_slots_avx512::<METRIC_L2>(
+                            params,
+                            slot_hits,
+                            out,
+                            ex1_refined_count,
+                        )
+                    }
+                    DistanceMetric::Cosine => {
+                        x86::refine_ex1_fastscan_slots_avx512::<METRIC_COSINE>(
+                            params,
+                            slot_hits,
+                            out,
+                            ex1_refined_count,
+                        )
+                    }
+                    DistanceMetric::DotProduct => {
+                        x86::refine_ex1_fastscan_slots_avx512::<METRIC_DOT>(
+                            params,
+                            slot_hits,
+                            out,
+                            ex1_refined_count,
+                        )
+                    }
+                }
+            }
+            return;
+        }
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+        {
+            // Safety: runtime-checked AVX2 + FMA + F16C; buffer lengths validated by caller/tests.
+            unsafe {
+                match params.metric {
+                    DistanceMetric::L2Squared => {
+                        x86::refine_ex1_fastscan_slots_avx2::<METRIC_L2>(
+                            params,
+                            slot_hits,
+                            out,
+                            ex1_refined_count,
+                        )
+                    }
+                    DistanceMetric::Cosine => {
+                        x86::refine_ex1_fastscan_slots_avx2::<METRIC_COSINE>(
+                            params,
+                            slot_hits,
+                            out,
+                            ex1_refined_count,
+                        )
+                    }
+                    DistanceMetric::DotProduct => {
+                        x86::refine_ex1_fastscan_slots_avx2::<METRIC_DOT>(
+                            params,
+                            slot_hits,
+                            out,
+                            ex1_refined_count,
+                        )
+                    }
+                }
+            }
+            return;
+        }
+    }
+    match params.metric {
+        DistanceMetric::L2Squared => scalar::refine_ex1_fastscan_slots_scalar::<METRIC_L2>(
+            params,
+            slot_hits,
+            out,
+            ex1_refined_count,
+        ),
+        DistanceMetric::Cosine => scalar::refine_ex1_fastscan_slots_scalar::<METRIC_COSINE>(
+            params,
+            slot_hits,
+            out,
+            ex1_refined_count,
+        ),
+        DistanceMetric::DotProduct => scalar::refine_ex1_fastscan_slots_scalar::<METRIC_DOT>(
+            params,
+            slot_hits,
+            out,
+            ex1_refined_count,
         ),
     }
 }
@@ -1642,6 +1808,332 @@ mod tests {
                         "dim={padded_dim} metric={metric:?} lb {} vs {}",
                         got.1,
                         expected.1
+                    );
+                }
+            }
+        }
+    }
+
+    fn encode_factor_array(values: &[f32], factors_f16: bool) -> (Vec<u8>, Vec<f32>) {
+        use izzydb_core::simd::{f16_bits_to_f32, f32_to_f16_bits};
+        if factors_f16 {
+            let mut bytes = Vec::with_capacity(values.len() * 2);
+            let mut decoded = Vec::with_capacity(values.len());
+            for &value in values {
+                let bits = f32_to_f16_bits(value);
+                bytes.extend_from_slice(&bits.to_le_bytes());
+                decoded.push(f16_bits_to_f32(bits));
+            }
+            (bytes, decoded)
+        } else {
+            let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            (bytes, values.to_vec())
+        }
+    }
+
+    fn pack_transposed_c1(
+        codes_bytes: &mut [u8],
+        padded_dim: usize,
+        slot: usize,
+        words: &[u64],
+    ) {
+        let groups = padded_dim / 4;
+        let block = slot / 32;
+        let lane = slot % 32;
+        let byte_in_block = (lane / 2) & 15;
+        for s in 0..groups {
+            let mut nib = 0u8;
+            for j in 0..4 {
+                let d = s * 4 + j;
+                if (words[d / 64] >> (d % 64)) & 1 != 0 {
+                    nib |= 1 << j;
+                }
+            }
+            let idx = block * groups * 16 + s * 16 + byte_in_block;
+            if lane & 1 == 0 {
+                codes_bytes[idx] |= nib;
+            } else {
+                codes_bytes[idx] |= nib << 4;
+            }
+        }
+    }
+
+    fn unpack_transposed_c1_reference(
+        codes_bytes: &[u8],
+        padded_dim: usize,
+        slot: usize,
+        out: &mut [u64],
+    ) {
+        out.fill(0);
+        let groups = padded_dim / 4;
+        let block = slot / 32;
+        let lane = slot % 32;
+        let byte_in_block = (lane / 2) & 15;
+        let shift = if lane & 1 == 0 { 0u8 } else { 4u8 };
+        let base = block * groups * 16;
+        for s in 0..groups {
+            let mut nib =
+                (codes_bytes[base + s * 16 + byte_in_block] >> shift) & 0x0F;
+            while nib != 0 {
+                let j = nib.trailing_zeros() as usize;
+                nib &= nib - 1;
+                let d = s * 4 + j;
+                out[d / 64] |= 1u64 << (d % 64);
+            }
+        }
+    }
+
+    fn unpack_ex_reference(
+        ex_codes_bytes: &[u8],
+        rabitq_words: usize,
+        slot: usize,
+        out: &mut [u64],
+    ) {
+        let base = slot * rabitq_words * 8;
+        let src = &ex_codes_bytes[base..base + rabitq_words * 8];
+        for (dst, chunk) in out.iter_mut().zip(src.as_chunks::<8>().0) {
+            *dst = u64::from_le_bytes(*chunk);
+        }
+    }
+
+    fn fastscan_ex1_reference(
+        params: &FastscanEx1RefineParams<'_>,
+        slot_hits: &[FastscanSlotCandidate],
+        mut refine: impl FnMut(&[u64], &[u64], f32, f32) -> (f32, f32),
+    ) -> (Vec<LeafCandidate>, usize) {
+        let words = params.rabitq_words;
+        let mut c1_buf = vec![0u64; words];
+        let mut ex_buf = vec![0u64; words];
+        let mut out = Vec::new();
+        let mut refined = 0usize;
+        for hit in slot_hits {
+            let slot = hit.slot as usize;
+            let res_norm_sq = super::scalar::read_factor_at(
+                params.res_norm_sqs_bytes,
+                params.factors_f16,
+                slot,
+            );
+            let (dist, lb) = if res_norm_sq <= 0.0 {
+                (params.zero_res_dist, params.zero_res_dist)
+            } else {
+                let ex_scale = super::scalar::read_factor_at(
+                    params.ex_scales_bytes,
+                    params.factors_f16,
+                    slot,
+                );
+                if ex_scale <= 0.0 {
+                    (hit.dist, hit.lower_bound)
+                } else {
+                    refined += 1;
+                    unpack_transposed_c1_reference(
+                        params.codes_bytes,
+                        params.padded_dim,
+                        slot,
+                        &mut c1_buf,
+                    );
+                    unpack_ex_reference(
+                        params.ex_codes_bytes,
+                        words,
+                        slot,
+                        &mut ex_buf,
+                    );
+                    refine(&c1_buf, &ex_buf, res_norm_sq, ex_scale)
+                }
+            };
+            if let Some(threshold) = params.prune_threshold
+                && lb > threshold
+            {
+                continue;
+            }
+            out.push(LeafCandidate {
+                doc_id: params.row_ids.get(slot),
+                dist,
+                lower_bound: lb,
+            });
+        }
+        (out, refined)
+    }
+
+    fn assert_candidates_bitwise_eq(got: &[LeafCandidate], expected: &[LeafCandidate], ctx: &str) {
+        assert_eq!(got.len(), expected.len(), "{ctx}: candidate count");
+        for (i, (a, b)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(a.doc_id, b.doc_id, "{ctx}: slot {i} doc_id");
+            assert_eq!(
+                a.dist.to_bits(),
+                b.dist.to_bits(),
+                "{ctx}: slot {i} dist {} vs {}",
+                a.dist,
+                b.dist
+            );
+            assert_eq!(
+                a.lower_bound.to_bits(),
+                b.lower_bound.to_bits(),
+                "{ctx}: slot {i} lower_bound {} vs {}",
+                a.lower_bound,
+                b.lower_bound
+            );
+        }
+    }
+
+    #[test]
+    fn test_refine_ex1_fastscan_slots_matches_reference() {
+        let mut rng = SmallRng::seed_from_u64(0xE1F5_CA11);
+        for padded_dim in [64usize, 128, 256] {
+            let words = padded_dim / 64;
+            let groups = padded_dim / 4;
+            let n = 70usize;
+            let padded_slots = n.next_multiple_of(8);
+            let blocks = n.div_ceil(32);
+            let row_ids_bytes: Vec<u8> = (0..padded_slots)
+                .flat_map(|slot| ((slot as u64) * 7 + 11).to_le_bytes())
+                .collect();
+            let row_ids = FastscanRowIds::RawU64(&row_ids_bytes);
+
+            for metric in [
+                DistanceMetric::L2Squared,
+                DistanceMetric::Cosine,
+                DistanceMetric::DotProduct,
+            ] {
+                let rot_q_diff: Vec<f32> = (0..padded_dim)
+                    .map(|_| rng.random_range(-1.5f32..1.5f32))
+                    .collect();
+                let sum_rot_q: f32 = rot_q_diff.iter().sum();
+                let q_res_norm_sq = 1.31f32;
+                let zero_res_dist = 0.73f32;
+                let g_error = 0.91f32;
+
+                let mut codes_bytes = vec![0u8; blocks * groups * 16];
+                let mut ex_codes_bytes = vec![0u8; padded_slots * words * 8];
+                for slot in 0..n {
+                    let c1: Vec<u64> = (0..words).map(|_| rng.random()).collect();
+                    let ex: Vec<u64> = (0..words).map(|_| rng.random()).collect();
+                    pack_transposed_c1(&mut codes_bytes, padded_dim, slot, &c1);
+                    let base = slot * words * 8;
+                    for (w, &word) in ex.iter().enumerate() {
+                        ex_codes_bytes[base + w * 8..base + (w + 1) * 8]
+                            .copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+
+                let mut res_values: Vec<f32> = (0..padded_slots)
+                    .map(|_| rng.random_range(0.2f32..2.5f32))
+                    .collect();
+                let mut ex_values: Vec<f32> = (0..padded_slots)
+                    .map(|_| rng.random_range(0.1f32..2.0f32))
+                    .collect();
+                res_values[3] = 0.0;
+                ex_values[7] = 0.0;
+                res_values[11] = 0.0;
+                ex_values[11] = 0.0;
+
+                let slot_hits: Vec<FastscanSlotCandidate> = (0..n)
+                    .map(|slot| {
+                        let dist = rng.random_range(-0.5f32..5.0f32);
+                        let lower_bound = dist - rng.random_range(-0.2f32..1.0f32);
+                        FastscanSlotCandidate {
+                            slot: slot as u32,
+                            dist,
+                            lower_bound,
+                        }
+                    })
+                    .collect();
+
+                for factors_f16 in [false, true] {
+                    let (res_bytes, _) = encode_factor_array(&res_values, factors_f16);
+                    let (ex_bytes, _) = encode_factor_array(&ex_values, factors_f16);
+                    let params = FastscanEx1RefineParams {
+                        padded_dim,
+                        rabitq_words: words,
+                        row_ids,
+                        codes_bytes: &codes_bytes,
+                        ex_codes_bytes: &ex_codes_bytes,
+                        res_norm_sqs_bytes: &res_bytes,
+                        ex_scales_bytes: &ex_bytes,
+                        factors_f16,
+                        rot_q_diff: &rot_q_diff,
+                        sum_rot_q,
+                        q_res_norm_sq,
+                        zero_res_dist,
+                        g_error,
+                        metric,
+                        prune_threshold: None,
+                    };
+                    let (expected, expected_refined) =
+                        fastscan_ex1_reference(&params, &slot_hits, |c1, cex, res, ex| {
+                            refine_ex1_candidate(
+                                c1,
+                                cex,
+                                &rot_q_diff,
+                                sum_rot_q,
+                                res,
+                                ex,
+                                q_res_norm_sq,
+                                zero_res_dist,
+                                g_error,
+                                metric,
+                            )
+                        });
+                    assert_eq!(expected.len(), n);
+                    assert_eq!(expected_refined, n - 3);
+                    assert_eq!(
+                        expected[3].dist.to_bits(),
+                        zero_res_dist.to_bits(),
+                        "dim={padded_dim} metric={metric:?} f16={factors_f16} res zero branch"
+                    );
+                    assert_eq!(
+                        expected[7].dist.to_bits(),
+                        slot_hits[7].dist.to_bits(),
+                        "dim={padded_dim} metric={metric:?} f16={factors_f16} ex zero branch"
+                    );
+                    assert_eq!(
+                        expected[11].dist.to_bits(),
+                        zero_res_dist.to_bits(),
+                        "dim={padded_dim} metric={metric:?} f16={factors_f16} both zero branch"
+                    );
+
+                    let mut got = Vec::new();
+                    let mut refined_count = 0usize;
+                    refine_ex1_fastscan_slots(
+                        &params,
+                        &slot_hits,
+                        &mut got,
+                        Some(&mut refined_count),
+                    );
+                    let ctx = format!(
+                        "dim={padded_dim} metric={metric:?} f16={factors_f16} no-prune"
+                    );
+                    assert_candidates_bitwise_eq(&got, &expected, &ctx);
+                    assert_eq!(refined_count, expected_refined, "{ctx}: refined count");
+
+                    let mut lbs: Vec<f32> = expected.iter().map(|c| c.lower_bound).collect();
+                    lbs.sort_unstable_by(|a, b| a.total_cmp(b));
+                    let threshold = lbs[lbs.len() / 2];
+                    let pruned_params = FastscanEx1RefineParams {
+                        prune_threshold: Some(threshold),
+                        ..params
+                    };
+                    let expected_pruned = expected
+                        .iter()
+                        .copied()
+                        .filter(|c| c.lower_bound <= threshold)
+                        .collect::<Vec<_>>();
+                    assert!(expected_pruned.len() < expected.len());
+                    assert!(!expected_pruned.is_empty());
+                    let mut pruned_out = Vec::new();
+                    let mut pruned_refined = 0usize;
+                    refine_ex1_fastscan_slots(
+                        &pruned_params,
+                        &slot_hits,
+                        &mut pruned_out,
+                        Some(&mut pruned_refined),
+                    );
+                    let ctx = format!(
+                        "dim={padded_dim} metric={metric:?} f16={factors_f16} pruned"
+                    );
+                    assert_candidates_bitwise_eq(&pruned_out, &expected_pruned, &ctx);
+                    assert_eq!(
+                        pruned_refined, expected_refined,
+                        "{ctx}: refined count before pruning"
                     );
                 }
             }

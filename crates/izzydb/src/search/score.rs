@@ -358,15 +358,14 @@ pub(crate) fn parse_leaf_views<'a>(
 
 /// Precomputed query state shared by every leaf scored during one search.
 ///
-/// Owns the rotated query scratch, the optional prune threshold, and reusable per-leaf
-/// buffers so [`score_leaf_view`] avoids per-leaf heap allocation.
+/// Owns the rotated query scratch, the optional prune threshold, and a reusable survivor
+/// buffer so [`score_leaf_view`] avoids per-leaf heap allocation.
 ///
 /// ```text
 /// let mut ctx = LeafScoreContext {
 ///     q: &query, dim, padded_dim, rabitq_words, scratch: &mut scratch,
 ///     inv_sqrt_padded_dim: quantizer.inv_sqrt_padded_dim(), metric,
-///     prune_threshold: None, code_buf: Vec::new(), ex_code_buf: Vec::new(),
-///     slot_hits: Vec::new(),
+///     prune_threshold: None, slot_hits: Vec::new(),
 /// };
 /// ```
 pub(crate) struct LeafScoreContext<'a> {
@@ -387,10 +386,6 @@ pub(crate) struct LeafScoreContext<'a> {
     /// When set, candidates whose lower bound exceeds this threshold are pruned at
     /// leaf-scan time instead of joining the candidate pool.
     pub prune_threshold: Option<f32>,
-    /// Reusable buffer for extracting 1-bit code words of a 2-bit refined slot.
-    pub code_buf: Vec<u64>,
-    /// Reusable buffer for extracting 2-bit extension code words of a refined slot.
-    pub ex_code_buf: Vec<u64>,
     /// Reusable survivors buffer for the 2-bit refinement path.
     pub slot_hits: Vec<FastscanSlotCandidate>,
 }
@@ -400,7 +395,7 @@ pub(crate) fn score_leaf_view(
     allowed_slots: Option<&[u64]>,
     ctx: &mut LeafScoreContext<'_>,
     candidates: &mut Vec<LeafCandidate>,
-    mut ex1_candidates_refined: Option<&mut usize>,
+    ex1_candidates_refined: Option<&mut usize>,
 ) -> Result<()> {
     let dim = ctx.dim;
     let padded_dim = ctx.padded_dim;
@@ -486,56 +481,34 @@ pub(crate) fn score_leaf_view(
                     ctx.scratch.rot_diff.push(q - c);
                 }
             }
-            let rabitq_words = ctx.rabitq_words;
-            let mut c1_buf = std::mem::take(&mut ctx.code_buf);
-            let mut ex_buf = std::mem::take(&mut ctx.ex_code_buf);
-            c1_buf.resize(rabitq_words, 0);
-            ex_buf.resize(rabitq_words, 0);
             let rot_slice: &[f32] = if uses_rot_diff {
                 &ctx.scratch.rot_diff
             } else {
                 &ctx.scratch.rot_q
             };
-            for hit in slot_hits.iter() {
-                let slot = hit.slot as usize;
-                let res_norm_sq = view.res_norm_sq(slot);
-                let ex_scale = view.ex_scale(slot);
-                let (dist, lb) = if res_norm_sq <= 0.0 {
-                    (zero_res_dist, zero_res_dist)
-                } else if ex_scale <= 0.0 {
-                    (hit.dist, hit.lower_bound)
-                } else {
-                    if let Some(count) = ex1_candidates_refined.as_deref_mut() {
-                        *count += 1;
-                    }
-                    view.slot_code_words_into(slot, &mut c1_buf);
-                    view.ex_code_words_into(slot, rabitq_words, &mut ex_buf);
-                    simd::refine_ex1_candidate(
-                        &c1_buf,
-                        &ex_buf,
-                        rot_slice,
-                        meta.sum_q,
-                        res_norm_sq,
-                        ex_scale,
-                        q_res_norm_sq,
-                        zero_res_dist,
-                        g_error,
-                        ctx.metric,
-                    )
-                };
-                if let Some(t) = ctx.prune_threshold
-                    && lb > t
-                {
-                    continue;
-                }
-                candidates.push(LeafCandidate {
-                    doc_id: view.row_id(slot).raw(),
-                    dist,
-                    lower_bound: lb,
-                });
-            }
-            ctx.code_buf = c1_buf;
-            ctx.ex_code_buf = ex_buf;
+            let refine_params = simd::FastscanEx1RefineParams {
+                padded_dim,
+                rabitq_words: ctx.rabitq_words,
+                row_ids: view.row_ids(),
+                codes_bytes: view.codes_bytes,
+                ex_codes_bytes: view.ex_codes_bytes,
+                res_norm_sqs_bytes: view.res_norm_sqs_bytes,
+                ex_scales_bytes: view.ex_scales_bytes,
+                factors_f16: !view.factors_f32(),
+                rot_q_diff: rot_slice,
+                sum_rot_q: meta.sum_q,
+                q_res_norm_sq,
+                zero_res_dist,
+                g_error,
+                metric: ctx.metric,
+                prune_threshold: ctx.prune_threshold,
+            };
+            simd::refine_ex1_fastscan_slots(
+                &refine_params,
+                &slot_hits,
+                candidates,
+                ex1_candidates_refined,
+            );
         }
         ctx.slot_hits = slot_hits;
     } else {

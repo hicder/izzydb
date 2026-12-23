@@ -1,6 +1,9 @@
 use crate::quantizer::QuantizedQueryMeta;
 use super::scalar::{score_leaf_scalar, score_single_entry_scalar};
-use super::{LeafCandidate, METRIC_COSINE, METRIC_L2, RabitqLeafScoreParams};
+use super::{
+    FastscanEx1RefineParams, FastscanSlotCandidate, LeafCandidate, METRIC_COSINE, METRIC_L2,
+    RabitqLeafScoreParams,
+};
 
 #[target_feature(enable = "popcnt")]
 pub(super) unsafe fn score_leaf_popcnt<const METRIC: u8, const MASKED: bool>(
@@ -1322,4 +1325,347 @@ pub(super) unsafe fn refine_ex1_avx2<const METRIC: u8>(
         zero_res_dist,
         g_error,
     )
+}
+
+/// Read one leaf factor (`f16` via F16C or little-endian `f32`) at `slot` from `ptr`.
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+macro_rules! read_x86_factor {
+    ($ptr:expr, $slot:expr, $factors_f16:expr) => {{
+        let ptr: *const u8 = $ptr;
+        let slot: usize = $slot;
+        if $factors_f16 {
+            let bits = unsafe { (ptr.add(slot * 2) as *const u16).read_unaligned() };
+            let half = std::arch::x86_64::_mm_cvtsi32_si128(bits as i32);
+            std::arch::x86_64::_mm_cvtss_f32(std::arch::x86_64::_mm_cvtph_ps(half))
+        } else {
+            let bits = unsafe { (ptr.add(slot * 4) as *const u32).read_unaligned() };
+            f32::from_bits(u32::from_le(bits))
+        }
+    }};
+}
+
+/// Extract one 16-group 1-bit code word for a 128-dim leaf slot directly from transposed
+/// `codes_bytes` without materializing intermediate buffers.
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn load_c1_word_128(
+    codes_ptr: *const u8,
+    base: usize,
+    byte_in_block: usize,
+    shift: u32,
+    word_off: usize,
+) -> u64 {
+    macro_rules! pack_nib {
+        ($g:expr) => {{
+            let g: usize = $g;
+            let byte = unsafe {
+                *codes_ptr.add(base + word_off + g * 16 + byte_in_block)
+            };
+            (((byte >> shift) & 0x0F) as u64) << (g * 4)
+        }};
+    }
+    pack_nib!(0)
+        | pack_nib!(1)
+        | pack_nib!(2)
+        | pack_nib!(3)
+        | pack_nib!(4)
+        | pack_nib!(5)
+        | pack_nib!(6)
+        | pack_nib!(7)
+        | pack_nib!(8)
+        | pack_nib!(9)
+        | pack_nib!(10)
+        | pack_nib!(11)
+        | pack_nib!(12)
+        | pack_nib!(13)
+        | pack_nib!(14)
+        | pack_nib!(15)
+}
+
+/// Batched AVX-512 2-bit refinement dispatch: specialized 128-dim register-resident query
+/// path or the generic per-slot AVX-512 helper for other padded dimensions.
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx512f,f16c")]
+pub(super) unsafe fn refine_ex1_fastscan_slots_avx512<const METRIC: u8>(
+    params: &FastscanEx1RefineParams<'_>,
+    slot_hits: &[FastscanSlotCandidate],
+    out: &mut Vec<LeafCandidate>,
+    ex1_refined_count: Option<&mut usize>,
+) {
+    if params.padded_dim == 128 && params.rabitq_words == 2 {
+        unsafe {
+            refine_ex1_fastscan_slots_avx512_dim128::<METRIC>(
+                params,
+                slot_hits,
+                out,
+                ex1_refined_count,
+            )
+        };
+    } else {
+        unsafe {
+            refine_ex1_fastscan_slots_avx512_generic::<METRIC>(
+                params,
+                slot_hits,
+                out,
+                ex1_refined_count,
+            )
+        };
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx512f,f16c")]
+unsafe fn refine_ex1_fastscan_slots_avx512_dim128<const METRIC: u8>(
+    params: &FastscanEx1RefineParams<'_>,
+    slot_hits: &[FastscanSlotCandidate],
+    out: &mut Vec<LeafCandidate>,
+    ex1_refined_count: Option<&mut usize>,
+) {
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(params.padded_dim, 128);
+    debug_assert_eq!(params.rabitq_words, 2);
+    let q_ptr = params.rot_q_diff.as_ptr();
+    let q0 = unsafe { _mm512_loadu_ps(q_ptr) };
+    let q1 = unsafe { _mm512_loadu_ps(q_ptr.add(16)) };
+    let q2 = unsafe { _mm512_loadu_ps(q_ptr.add(32)) };
+    let q3 = unsafe { _mm512_loadu_ps(q_ptr.add(48)) };
+    let q4 = unsafe { _mm512_loadu_ps(q_ptr.add(64)) };
+    let q5 = unsafe { _mm512_loadu_ps(q_ptr.add(80)) };
+    let q6 = unsafe { _mm512_loadu_ps(q_ptr.add(96)) };
+    let q7 = unsafe { _mm512_loadu_ps(q_ptr.add(112)) };
+
+    let res_ptr = params.res_norm_sqs_bytes.as_ptr();
+    let ex_scales_ptr = params.ex_scales_bytes.as_ptr();
+    let factors_f16 = params.factors_f16;
+    let codes_ptr = params.codes_bytes.as_ptr();
+    let ex_codes_ptr = params.ex_codes_bytes.as_ptr();
+    let mut refined = 0usize;
+
+    for hit in slot_hits {
+        let slot = hit.slot as usize;
+        let res_norm_sq = read_x86_factor!(res_ptr, slot, factors_f16);
+        let (dist, lb) = if res_norm_sq <= 0.0 {
+            (params.zero_res_dist, params.zero_res_dist)
+        } else {
+            let ex_scale = read_x86_factor!(ex_scales_ptr, slot, factors_f16);
+            if ex_scale <= 0.0 {
+                (hit.dist, hit.lower_bound)
+            } else {
+                refined += 1;
+                let block = slot >> 5;
+                let lane = slot & 31;
+                let byte_in_block = (lane >> 1) & 15;
+                let shift = ((lane & 1) << 2) as u32;
+                let base = block * 512;
+                let a0 = unsafe {
+                    load_c1_word_128(codes_ptr, base, byte_in_block, shift, 0)
+                };
+                let a1 = unsafe {
+                    load_c1_word_128(codes_ptr, base, byte_in_block, shift, 256)
+                };
+                let (b0, b1) = unsafe {
+                    let p = ex_codes_ptr.add(slot * 16);
+                    (
+                        u64::from_le((p as *const u64).read_unaligned()),
+                        u64::from_le((p.add(8) as *const u64).read_unaligned()),
+                    )
+                };
+                let mut acc1 = _mm512_setzero_ps();
+                let mut acc2 = _mm512_setzero_ps();
+                let mut xor_pop = 0u32;
+
+                xor_pop += (a0 ^ b0).count_ones();
+                acc1 = _mm512_mask_add_ps(acc1, a0 as u16, acc1, q0);
+                acc2 = _mm512_mask_add_ps(acc2, b0 as u16, acc2, q0);
+                acc1 = _mm512_mask_add_ps(acc1, (a0 >> 16) as u16, acc1, q1);
+                acc2 = _mm512_mask_add_ps(acc2, (b0 >> 16) as u16, acc2, q1);
+                acc1 = _mm512_mask_add_ps(acc1, (a0 >> 32) as u16, acc1, q2);
+                acc2 = _mm512_mask_add_ps(acc2, (b0 >> 32) as u16, acc2, q2);
+                acc1 = _mm512_mask_add_ps(acc1, (a0 >> 48) as u16, acc1, q3);
+                acc2 = _mm512_mask_add_ps(acc2, (b0 >> 48) as u16, acc2, q3);
+
+                xor_pop += (a1 ^ b1).count_ones();
+                acc1 = _mm512_mask_add_ps(acc1, a1 as u16, acc1, q4);
+                acc2 = _mm512_mask_add_ps(acc2, b1 as u16, acc2, q4);
+                acc1 = _mm512_mask_add_ps(acc1, (a1 >> 16) as u16, acc1, q5);
+                acc2 = _mm512_mask_add_ps(acc2, (b1 >> 16) as u16, acc2, q5);
+                acc1 = _mm512_mask_add_ps(acc1, (a1 >> 32) as u16, acc1, q6);
+                acc2 = _mm512_mask_add_ps(acc2, (b1 >> 32) as u16, acc2, q6);
+                acc1 = _mm512_mask_add_ps(acc1, (a1 >> 48) as u16, acc1, q7);
+                acc2 = _mm512_mask_add_ps(acc2, (b1 >> 48) as u16, acc2, q7);
+
+                let sum_c1 = _mm512_reduce_add_ps(acc1);
+                let sum_cex = _mm512_reduce_add_ps(acc2);
+                let xbar_norm_sq = (9 * 128u32).saturating_sub(8 * xor_pop);
+                super::scalar::finish_ex1_dist::<METRIC>(
+                    sum_c1,
+                    sum_cex,
+                    params.sum_rot_q,
+                    res_norm_sq,
+                    ex_scale,
+                    xbar_norm_sq,
+                    128,
+                    params.q_res_norm_sq,
+                    params.zero_res_dist,
+                    params.g_error,
+                )
+            }
+        };
+        if let Some(threshold) = params.prune_threshold
+            && lb > threshold
+        {
+            continue;
+        }
+        out.push(LeafCandidate {
+            doc_id: params.row_ids.get(slot),
+            dist,
+            lower_bound: lb,
+        });
+    }
+    if let Some(count) = ex1_refined_count {
+        *count += refined;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx512f,f16c")]
+unsafe fn refine_ex1_fastscan_slots_avx512_generic<const METRIC: u8>(
+    params: &FastscanEx1RefineParams<'_>,
+    slot_hits: &[FastscanSlotCandidate],
+    out: &mut Vec<LeafCandidate>,
+    ex1_refined_count: Option<&mut usize>,
+) {
+    let words = params.rabitq_words;
+    let padded_dim = params.padded_dim;
+    let res_ptr = params.res_norm_sqs_bytes.as_ptr();
+    let ex_scales_ptr = params.ex_scales_bytes.as_ptr();
+    let factors_f16 = params.factors_f16;
+    let mut bufs = super::scalar::FastscanEx1WordBufs::new(words);
+    let mut refined = 0usize;
+
+    for hit in slot_hits {
+        let slot = hit.slot as usize;
+        let res_norm_sq = read_x86_factor!(res_ptr, slot, factors_f16);
+        let (dist, lb) = if res_norm_sq <= 0.0 {
+            (params.zero_res_dist, params.zero_res_dist)
+        } else {
+            let ex_scale = read_x86_factor!(ex_scales_ptr, slot, factors_f16);
+            if ex_scale <= 0.0 {
+                (hit.dist, hit.lower_bound)
+            } else {
+                refined += 1;
+                let (c1_buf, ex_buf) = bufs.words_mut();
+                super::scalar::extract_fastscan_c1_words(
+                    params.codes_bytes,
+                    padded_dim,
+                    slot,
+                    c1_buf,
+                );
+                super::scalar::extract_fastscan_ex_words(
+                    params.ex_codes_bytes,
+                    words,
+                    slot,
+                    ex_buf,
+                );
+                unsafe {
+                    refine_ex1_avx512::<METRIC>(
+                        c1_buf,
+                        ex_buf,
+                        params.rot_q_diff,
+                        params.sum_rot_q,
+                        res_norm_sq,
+                        ex_scale,
+                        params.q_res_norm_sq,
+                        params.zero_res_dist,
+                        params.g_error,
+                    )
+                }
+            }
+        };
+        if let Some(threshold) = params.prune_threshold
+            && lb > threshold
+        {
+            continue;
+        }
+        out.push(LeafCandidate {
+            doc_id: params.row_ids.get(slot),
+            dist,
+            lower_bound: lb,
+        });
+    }
+    if let Some(count) = ex1_refined_count {
+        *count += refined;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn refine_ex1_fastscan_slots_avx2<const METRIC: u8>(
+    params: &FastscanEx1RefineParams<'_>,
+    slot_hits: &[FastscanSlotCandidate],
+    out: &mut Vec<LeafCandidate>,
+    ex1_refined_count: Option<&mut usize>,
+) {
+    let words = params.rabitq_words;
+    let padded_dim = params.padded_dim;
+    let res_ptr = params.res_norm_sqs_bytes.as_ptr();
+    let ex_scales_ptr = params.ex_scales_bytes.as_ptr();
+    let factors_f16 = params.factors_f16;
+    let mut bufs = super::scalar::FastscanEx1WordBufs::new(words);
+    let mut refined = 0usize;
+
+    for hit in slot_hits {
+        let slot = hit.slot as usize;
+        let res_norm_sq = read_x86_factor!(res_ptr, slot, factors_f16);
+        let (dist, lb) = if res_norm_sq <= 0.0 {
+            (params.zero_res_dist, params.zero_res_dist)
+        } else {
+            let ex_scale = read_x86_factor!(ex_scales_ptr, slot, factors_f16);
+            if ex_scale <= 0.0 {
+                (hit.dist, hit.lower_bound)
+            } else {
+                refined += 1;
+                let (c1_buf, ex_buf) = bufs.words_mut();
+                super::scalar::extract_fastscan_c1_words(
+                    params.codes_bytes,
+                    padded_dim,
+                    slot,
+                    c1_buf,
+                );
+                super::scalar::extract_fastscan_ex_words(
+                    params.ex_codes_bytes,
+                    words,
+                    slot,
+                    ex_buf,
+                );
+                unsafe {
+                    refine_ex1_avx2::<METRIC>(
+                        c1_buf,
+                        ex_buf,
+                        params.rot_q_diff,
+                        params.sum_rot_q,
+                        res_norm_sq,
+                        ex_scale,
+                        params.q_res_norm_sq,
+                        params.zero_res_dist,
+                        params.g_error,
+                    )
+                }
+            }
+        };
+        if let Some(threshold) = params.prune_threshold
+            && lb > threshold
+        {
+            continue;
+        }
+        out.push(LeafCandidate {
+            doc_id: params.row_ids.get(slot),
+            dist,
+            lower_bound: lb,
+        });
+    }
+    if let Some(count) = ex1_refined_count {
+        *count += refined;
+    }
 }
