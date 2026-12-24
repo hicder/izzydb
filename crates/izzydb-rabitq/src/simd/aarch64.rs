@@ -1,5 +1,8 @@
 use super::scalar::score_single_entry_scalar;
-use super::{LeafCandidate, METRIC_COSINE, METRIC_L2, RabitqLeafScoreParams};
+use super::{
+    FastscanEx1RefineParams, FastscanSlotCandidate, LeafCandidate, METRIC_COSINE, METRIC_L2,
+    RabitqLeafScoreParams,
+};
 
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn score_leaf_neon<const METRIC: u8, const MASKED: bool>(
@@ -255,6 +258,82 @@ pub(super) unsafe fn refine_ex1_neon<const METRIC: u8>(
         zero_res_dist,
         g_error,
     )
+}
+
+/// Batched NEON 2-bit refinement over Fastscan v5 survivors.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn refine_ex1_fastscan_slots_neon<const METRIC: u8>(
+    params: &FastscanEx1RefineParams<'_>,
+    slot_hits: &[FastscanSlotCandidate],
+    out: &mut Vec<LeafCandidate>,
+    ex1_refined_count: Option<&mut usize>,
+) {
+    let words = params.rabitq_words;
+    let padded_dim = params.padded_dim;
+    let mut bufs = super::scalar::FastscanEx1WordBufs::new(words);
+    let mut refined = 0usize;
+
+    for hit in slot_hits {
+        let slot = hit.slot as usize;
+        let res_norm_sq = super::scalar::read_factor_at(
+            params.res_norm_sqs_bytes,
+            params.factors_f16,
+            slot,
+        );
+        let (dist, lb) = if res_norm_sq <= 0.0 {
+            (params.zero_res_dist, params.zero_res_dist)
+        } else {
+            let ex_scale = super::scalar::read_factor_at(
+                params.ex_scales_bytes,
+                params.factors_f16,
+                slot,
+            );
+            if ex_scale <= 0.0 {
+                (hit.dist, hit.lower_bound)
+            } else {
+                refined += 1;
+                let (c1_buf, ex_buf) = bufs.words_mut();
+                super::scalar::extract_fastscan_c1_words(
+                    params.codes_bytes,
+                    padded_dim,
+                    slot,
+                    c1_buf,
+                );
+                super::scalar::extract_fastscan_ex_words(
+                    params.ex_codes_bytes,
+                    words,
+                    slot,
+                    ex_buf,
+                );
+                unsafe {
+                    refine_ex1_neon::<METRIC>(
+                        c1_buf,
+                        ex_buf,
+                        params.rot_q_diff,
+                        params.sum_rot_q,
+                        res_norm_sq,
+                        ex_scale,
+                        params.q_res_norm_sq,
+                        params.zero_res_dist,
+                        params.g_error,
+                    )
+                }
+            }
+        };
+        if let Some(threshold) = params.prune_threshold
+            && lb > threshold
+        {
+            continue;
+        }
+        out.push(LeafCandidate {
+            doc_id: params.row_ids.get(slot),
+            dist,
+            lower_bound: lb,
+        });
+    }
+    if let Some(count) = ex1_refined_count {
+        *count += refined;
+    }
 }
 
 #[target_feature(enable = "neon")]
