@@ -582,6 +582,41 @@ pub fn refine_ex1_fastscan_slots(
             return;
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        if cfg!(target_feature = "neon") || std::arch::is_aarch64_feature_detected!("neon") {
+            // Safety: checked `neon` at compile/runtime; buffer lengths validated by caller/tests.
+            unsafe {
+                match params.metric {
+                    DistanceMetric::L2Squared => {
+                        aarch64::refine_ex1_fastscan_slots_neon::<METRIC_L2>(
+                            params,
+                            slot_hits,
+                            out,
+                            ex1_refined_count,
+                        )
+                    }
+                    DistanceMetric::Cosine => {
+                        aarch64::refine_ex1_fastscan_slots_neon::<METRIC_COSINE>(
+                            params,
+                            slot_hits,
+                            out,
+                            ex1_refined_count,
+                        )
+                    }
+                    DistanceMetric::DotProduct => {
+                        aarch64::refine_ex1_fastscan_slots_neon::<METRIC_DOT>(
+                            params,
+                            slot_hits,
+                            out,
+                            ex1_refined_count,
+                        )
+                    }
+                }
+            }
+            return;
+        }
+    }
     match params.metric {
         DistanceMetric::L2Squared => scalar::refine_ex1_fastscan_slots_scalar::<METRIC_L2>(
             params,
