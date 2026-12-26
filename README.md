@@ -1,4 +1,4 @@
-<h1 align="center">🧭 IzzyDB</h1>
+<h1 align="center">🔍 IzzyDB</h1>
 
 <p align="center">
     <a href="https://github.com/hicder/izzydb/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hicder/izzydb/ci.yml?branch=master&label=build&style=flat-square" alt="Build status"></a>
