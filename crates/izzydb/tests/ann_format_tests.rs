@@ -83,7 +83,7 @@ fn f16_vector_storage_online_seal_compaction_search_and_get() {
         col.upsert(id, Some(&v), attrs).unwrap();
         live.insert(id, v);
     }
-    // Mixed open (f32 `cf_vectors`) + sealed (f16 `cf_vector_chunks`) reads and searches.
+    // Mixed open (f32 `cf_slabs` 0x03) + sealed (f16 `cf_slabs` 0x02) reads and searches.
     col.verify_invariants().unwrap();
     for id in [0u64, 31, 32, 127, 128, 139] {
         let doc = col.get(id).unwrap().unwrap();

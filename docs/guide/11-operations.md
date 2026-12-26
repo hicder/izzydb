@@ -4,7 +4,7 @@
 
 A collection is a RocksDB directory (`CURRENT`, `MANIFEST`, `.sst` files, `.log` WALs). Treat it as opaque: back it up while closed or via RocksDB checkpoints.
 
-The current ANN/storage format uses compact Fastscan v5 leaves (`LEAF_FORMAT_VERSION = 5`), 61-byte `AnnMeta` (`rabitq_bits` and `vector_dtype`), and 8-slot `cf_vector_chunks` (`f32` or `f16`). Opening a database written with legacy v3/v4 leaves, 51/60-byte `AnnMeta`, or old vector-chunk formats fails with `TreeError::CorruptedData`; rebuild or re-import it.
+The current ANN/storage format uses compact Fastscan v5 leaves (`LEAF_FORMAT_VERSION = 5`), 61-byte `AnnMeta` (`rabitq_bits` and `vector_dtype`), and 8-slot `cf_slabs` `0x02` vector chunks (`f32` or `f16`). Opening a database written with legacy v3/v4 leaves, 51/60-byte `AnnMeta`, or old vector-chunk formats fails with `TreeError::CorruptedData`; rebuild or re-import it.
 
 ## Opening, closing, and concurrency
 
@@ -103,7 +103,7 @@ let stats = col.verify_invariants()?;
 println!("{} docs across {} segments", stats.num_docs, stats.num_segments);
 ```
 
-`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_row_doc_ids` bijection, ANN and vector storage parity (one to `max_replicas` effective leaf entries per live vector, unique within a leaf; compact v5 leaf encoding with matching `AnnMeta.rabitq_bits`/`vector_dtype`; `AnnMeta.num_leaf_entries` and `stale_rows` consistency; or emptiness for vectorless collections), inverted postings / counts / zone maps, `cf_columns` logical values (merge operands folded, plus `ColumnDict` structure and dictionary-code bounds for dictionary-enabled strings, and `ColumnFsstTable` structure with slot-for-slot decode checks for FSST-enabled strings), `cf_bsi` structure when `bit_sliced_index` is enabled, leaf-colocated scalars and node summaries, and FTS parity. Intended for tests, post-import validation, or offline audits.
+`verify_invariants` exhaustively checks manifest counters, `SegmentMeta` / tombstones / dropped segments, `cf_id_map <-> cf_rows <-> cf_slabs 0x01 doc-ID blocks` bijection, ANN and vector storage parity (one to `max_replicas` effective leaf entries per live vector, unique within a leaf; compact v5 leaf encoding with matching `AnnMeta.rabitq_bits`/`vector_dtype`; `AnnMeta.num_leaf_entries` and `stale_rows` consistency; or emptiness including zero `cf_slabs` `0x02`/`0x03` keys for vectorless collections), inverted postings / counts / zone maps, `cf_columns` logical values (merge operands folded, plus `ColumnDict` structure and dictionary-code bounds for dictionary-enabled strings, and `ColumnFsstTable` structure with slot-for-slot decode checks for FSST-enabled strings), `cf_bsi` structure when `bit_sliced_index` is enabled, leaf-colocated scalars and node summaries, and FTS parity. Intended for tests, post-import validation, or offline audits.
 
 ---
 

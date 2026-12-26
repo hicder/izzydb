@@ -30,8 +30,9 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::CollectionConfig;
 
 use crate::codec::{
-    Manifest, SEG_DELETES_TAG, SEG_META_TAG, SegmentMeta, SegmentState, ZONE_TAG,
-    decode_roaring_bitmap,
+    Manifest, NODE_SUMMARY_TAG, SEG_DELETES_TAG, SEG_META_TAG, SLAB_DOC_IDS_TAG,
+    SLAB_OPEN_VECTORS_TAG, SLAB_VECTOR_CHUNKS_TAG, SegmentMeta, SegmentState, ZONE_TAG,
+    decode_roaring_bitmap, slab_seg_range,
 };
 use crate::leaf_attrs::{LeafAttrSpec, NodeSummary};
 use crate::node::{AnnMeta, PackedLeafNode};
@@ -62,35 +63,27 @@ use types::{decode_u32_key, decode_u64_key, map_db_err};
 pub const DEFAULT_CF_NAME: &str = DEFAULT_COLUMN_FAMILY_NAME;
 pub const CF_ID_MAP: &str = "cf_id_map";
 pub const CF_ROWS: &str = "cf_rows";
-pub const CF_ROW_DOC_IDS: &str = "cf_row_doc_ids";
-pub const CF_VECTORS: &str = "cf_vectors";
-pub const CF_VECTOR_CHUNKS: &str = "cf_vector_chunks";
+pub const CF_SLABS: &str = "cf_slabs";
 pub const CF_RABITQ_CODES: &str = "cf_rabitq_codes";
 pub const CF_LEAF_ENTRIES: &str = "cf_leaf_entries";
 pub const CF_ATTR_POSTINGS: &str = "cf_attr_postings";
 pub const CF_COLUMNS: &str = "cf_columns";
+pub const CF_BSI: &str = "cf_bsi";
 pub const CF_FTS_TERMS: &str = "cf_fts_terms";
 pub const CF_FTS_SKIPS: &str = "cf_fts_skips";
-pub const CF_FTS_POSTINGS: &str = "cf_fts_postings";
 pub const CF_FTS_POSITIONS: &str = "cf_fts_positions";
-pub const CF_NODE_SUMMARIES: &str = "cf_node_summaries";
-pub const CF_BSI: &str = "cf_bsi";
 
-pub const ALL_DATA_CF_NAMES: [&str; 15] = [
+pub const ALL_DATA_CF_NAMES: [&str; 11] = [
     CF_ID_MAP,
     CF_ROWS,
-    CF_ROW_DOC_IDS,
-    CF_VECTORS,
-    CF_VECTOR_CHUNKS,
+    CF_SLABS,
     CF_RABITQ_CODES,
     CF_LEAF_ENTRIES,
-    CF_NODE_SUMMARIES,
     CF_ATTR_POSTINGS,
     CF_COLUMNS,
     CF_BSI,
     CF_FTS_TERMS,
     CF_FTS_SKIPS,
-    CF_FTS_POSTINGS,
     CF_FTS_POSITIONS,
 ];
 
@@ -108,7 +101,7 @@ pub const CENTROID_GRAPH_KEY: &[u8] = b"\x01centroid_graph";
 
 const DB_WRITE_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const ATTR_POSTING_PREFIX_LEN: usize = 3;
-/// Default bounded `cf_row_doc_ids` cache: 16,384 blocks × 2,048 B = 32 MiB.
+/// Default bounded `cf_slabs` 0x01 doc-ID block cache: 16,384 blocks × 2,048 B = 32 MiB.
 const DOC_ID_BLOCK_CACHE_CAP: usize = 16_384;
 
 /// Ordered byte range bounds (`(value_bytes, inclusive)`) for prefix-bounded RocksDB scans.
@@ -443,19 +436,18 @@ impl Storage {
     }
 
     fn load_node_summaries(&self) -> Result<()> {
-        let cf = self.cf(CF_NODE_SUMMARIES)?;
         let mut cache = NodeSummaryCache::default();
-        for item in self.db.iterator_cf(cf, IteratorMode::Start) {
-            let (k, v) = item.map_err(map_db_err)?;
+        self.visit_default(&[NODE_SUMMARY_TAG], |k, v| {
             if k.len() != 4 {
                 return Err(TreeError::CorruptedData(format!(
-                    "cf_node_summaries key expected 4 bytes, got {}",
+                    "default 0x03 node summary key expected 4 bytes, got {}",
                     k.len()
                 )));
             }
-            let node_id = NodeId::from_be_bytes(k.as_ref().try_into().unwrap());
-            cache.insert(node_id, NodeSummary::decode(&v)?);
-        }
+            let node_id = NodeId::from_be_bytes([k[0], k[1], k[2], k[3]]);
+            cache.insert(node_id, NodeSummary::decode(v)?);
+            Ok(())
+        })?;
         *self.node_summaries.write().expect("node_summaries poisoned") = cache;
         Ok(())
     }
@@ -782,16 +774,17 @@ impl Storage {
             if let Some(next_seg) = seg.checked_add(1) {
                 let lo = seg.to_be_bytes();
                 let hi = next_seg.to_be_bytes();
-                for cf_name in [
-                    CF_ROWS,
-                    CF_ROW_DOC_IDS,
-                    CF_VECTORS,
-                    CF_VECTOR_CHUNKS,
-                    CF_RABITQ_CODES,
-                    CF_COLUMNS,
-                    CF_BSI,
-                ] {
+                for cf_name in [CF_ROWS, CF_RABITQ_CODES, CF_COLUMNS, CF_BSI] {
                     batch.delete_range_cf(cf_name, &lo, &hi);
+                }
+                for tag in [
+                    SLAB_DOC_IDS_TAG,
+                    SLAB_VECTOR_CHUNKS_TAG,
+                    SLAB_OPEN_VECTORS_TAG,
+                ] {
+                    if let Some((slo, shi)) = slab_seg_range(tag, seg) {
+                        batch.delete_range_cf(CF_SLABS, &slo, &shi);
+                    }
                 }
                 let mut zlo = [0u8; 5];
                 zlo[0] = ZONE_TAG;

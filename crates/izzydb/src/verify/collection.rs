@@ -8,14 +8,15 @@ use izzydb_core::config::{
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{CollectionConfig, CollectionSchema};
 use izzydb_storage::codec::{
-    Manifest, RowView, SEG_DELETES_TAG, SEG_META_TAG, SegmentMeta, SegmentState, ZoneEntry,
-    decode_doc_id_block, decode_doc_id_block_key, decode_rabitq_chunk_key, decode_row_key,
-    decode_vector_chunk_key,
+    Manifest, NODE_SUMMARY_TAG, RowView, SEG_DELETES_TAG, SEG_META_TAG, SLAB_DOC_IDS_TAG,
+    SLAB_OPEN_VECTORS_TAG, SLAB_VECTOR_CHUNKS_TAG, SegmentMeta, SegmentState, ZoneEntry,
+    decode_doc_id_block, decode_doc_id_block_key, decode_open_vector_key, decode_rabitq_chunk_key,
+    decode_row_key, decode_vector_chunk_key,
 };
+use izzydb_storage::leaf_attrs::NodeSummary;
 use izzydb_storage::node::{AnnMeta, PackedInternalNode, decode_f32_slice};
 use izzydb_storage::{
-    CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS, RabitqChunkView,
-    Storage, VectorChunkView,
+    CF_RABITQ_CODES, CF_ROWS, CF_SLABS, RabitqChunkView, Storage, VectorChunkView,
 };
 use crate::tree::verify_tree_invariants;
 use crate::{CollectionStats, TreeStats};
@@ -222,16 +223,20 @@ pub fn verify_collection_invariants(
                     "unexpected \\x01ann_meta on disk for vectorless collection".into(),
                 ));
             }
-            let vec_keys = storage.count_keys_in_cf(Some(CF_VECTORS), |_| true)?;
-            if vec_keys != 0 {
+            let open_vec_keys = storage.count_keys_in_cf(Some(CF_SLABS), |k| {
+                k.first().copied() == Some(SLAB_OPEN_VECTORS_TAG)
+            })?;
+            if open_vec_keys != 0 {
                 return Err(TreeError::InvariantViolation(format!(
-                    "unexpected {vec_keys} keys in cf_vectors for vectorless collection"
+                    "unexpected {open_vec_keys} cf_slabs 0x03 open-vector keys for vectorless collection"
                 )));
             }
-            let chunk_keys = storage.count_keys_in_cf(Some(CF_VECTOR_CHUNKS), |_| true)?;
+            let chunk_keys = storage.count_keys_in_cf(Some(CF_SLABS), |k| {
+                k.first().copied() == Some(SLAB_VECTOR_CHUNKS_TAG)
+            })?;
             if chunk_keys != 0 {
                 return Err(TreeError::InvariantViolation(format!(
-                    "unexpected {chunk_keys} keys in cf_vector_chunks for vectorless collection"
+                    "unexpected {chunk_keys} cf_slabs 0x02 vector-chunk keys for vectorless collection"
                 )));
             }
             let rabitq_keys = storage.count_keys_in_cf(Some(CF_RABITQ_CODES), |_| true)?;
@@ -244,7 +249,33 @@ pub fn verify_collection_invariants(
         }
     };
 
-    // 3. cf_rows <-> cf_row_doc_ids <-> cf_id_map bijection & vector presence.
+    // Every cf_slabs key must use one of the known 9-byte tag layouts; unknown tags or
+    // malformed lengths outside the per-tag prefix scans below must still fail verification.
+    storage.visit_cf_raw(CF_SLABS, |k, _| {
+        let Some(&tag) = k.first() else {
+            return Err(TreeError::InvariantViolation(
+                "cf_slabs empty key".into(),
+            ));
+        };
+        if !matches!(
+            tag,
+            SLAB_DOC_IDS_TAG | SLAB_VECTOR_CHUNKS_TAG | SLAB_OPEN_VECTORS_TAG
+        ) {
+            return Err(TreeError::InvariantViolation(format!(
+                "cf_slabs key {:02x?} has unknown tag {tag:#04x}",
+                k
+            )));
+        }
+        if k.len() != 9 {
+            return Err(TreeError::CorruptedData(format!(
+                "cf_slabs key for tag {tag:#04x} expected 9 bytes, got {}",
+                k.len()
+            )));
+        }
+        Ok(())
+    })?;
+
+    // 3. cf_rows <-> cf_slabs 0x01 doc-ID blocks <-> cf_id_map bijection & vector presence.
     let mut cf_rows_visible: HashMap<RowId, Vec<u8>> = HashMap::new();
     let mut row_counts_per_seg: HashMap<SegmentId, u32> = HashMap::new();
     storage.visit_cf_raw(CF_ROWS, |k, v| {
@@ -282,14 +313,14 @@ pub fn verify_collection_invariants(
     }
 
     let mut row_to_doc_id: HashMap<RowId, DocId> = HashMap::new();
-    storage.visit_cf_raw(CF_ROW_DOC_IDS, |k, v| {
+    storage.visit_cf_prefix_raw(CF_SLABS, &[SLAB_DOC_IDS_TAG], |k, v| {
         let (seg, blk) = decode_doc_id_block_key(k)?;
         let Some(entry) = seg_snap.segments.get(&seg) else {
             if dropped.contains(seg) {
                 return Ok(());
             }
             return Err(TreeError::InvariantViolation(format!(
-                "cf_row_doc_ids block ({seg}, {blk}) belongs to unknown non-dropped segment"
+                "cf_slabs 0x01 doc-ID block ({seg}, {blk}) belongs to unknown non-dropped segment"
             )));
         };
         if !entry.is_visible() {
@@ -317,7 +348,7 @@ pub fn verify_collection_invariants(
             })?;
             let doc_id = *row_to_doc_id.get(&row).ok_or_else(|| {
                 TreeError::InvariantViolation(format!(
-                    "live row {row:?} missing in cf_row_doc_ids"
+                    "live row {row:?} missing in cf_slabs 0x01 doc-ID block"
                 ))
             })?;
             live_rows.insert(row, (doc_id, bytes));
@@ -341,7 +372,7 @@ pub fn verify_collection_invariants(
         };
         if exp_doc_id != *doc_id {
             return Err(TreeError::InvariantViolation(format!(
-                "cf_id_map ({doc_id} -> {row:?}) disagrees with cf_row_doc_ids ({exp_doc_id})"
+                "cf_id_map ({doc_id} -> {row:?}) disagrees with cf_slabs 0x01 doc-ID block ({exp_doc_id})"
             )));
         }
         if !seen_rows_from_id_map.insert(*row) {
@@ -354,15 +385,15 @@ pub fn verify_collection_invariants(
     if let Some(ref vcfg) = config.vector {
         let dim = vcfg.dim;
         let mut open_vectors: HashMap<RowId, Vec<f32>> = HashMap::new();
-        storage.visit_cf_raw(CF_VECTORS, |k, v| {
-            let row = decode_row_key(k)?;
+        storage.visit_cf_prefix_raw(CF_SLABS, &[SLAB_OPEN_VECTORS_TAG], |k, v| {
+            let row = decode_open_vector_key(k)?;
             let seg = row.seg();
             if dropped.contains(seg) {
                 return Ok(());
             }
             let Some(entry) = seg_snap.segments.get(&seg) else {
                 return Err(TreeError::InvariantViolation(format!(
-                    "cf_vectors key {row:?} belongs to unknown non-dropped segment"
+                    "cf_slabs 0x03 open-vector key {row:?} belongs to unknown non-dropped segment"
                 )));
             };
             if matches!(
@@ -370,7 +401,7 @@ pub fn verify_collection_invariants(
                 SegmentState::Sealed | SegmentState::Building
             ) {
                 return Err(TreeError::InvariantViolation(format!(
-                    "sealed/building segment {seg} has per-row key {row:?} in cf_vectors"
+                    "sealed/building segment {seg} has per-row open-vector key {row:?} in cf_slabs 0x03"
                 )));
             }
             if entry.is_visible() {
@@ -380,26 +411,26 @@ pub fn verify_collection_invariants(
         })?;
 
         let mut chunk_vectors: HashMap<RowId, Vec<f32>> = HashMap::new();
-        storage.visit_cf_raw(CF_VECTOR_CHUNKS, |k, v| {
+        storage.visit_cf_prefix_raw(CF_SLABS, &[SLAB_VECTOR_CHUNKS_TAG], |k, v| {
             let (seg, chunk_idx) = decode_vector_chunk_key(k)?;
             if dropped.contains(seg) {
                 return Ok(());
             }
             let Some(entry) = seg_snap.segments.get(&seg) else {
                 return Err(TreeError::InvariantViolation(format!(
-                    "cf_vector_chunks ({seg}, {chunk_idx}) belongs to unknown non-dropped segment"
+                    "cf_slabs 0x02 vector chunk ({seg}, {chunk_idx}) belongs to unknown non-dropped segment"
                 )));
             };
             if entry.meta.state == SegmentState::Open {
                 return Err(TreeError::InvariantViolation(format!(
-                    "open segment {seg} has chunk ({seg}, {chunk_idx}) in cf_vector_chunks"
+                    "open segment {seg} has chunk ({seg}, {chunk_idx}) in cf_slabs 0x02"
                 )));
             }
             if entry.is_visible() {
                 let base_local = chunk_idx.saturating_mul(VECTOR_CHUNK_SIZE as u32);
                 if base_local >= entry.meta.row_count {
                     return Err(TreeError::InvariantViolation(format!(
-                        "cf_vector_chunks ({seg}, {chunk_idx}) starts past row_count {}",
+                        "cf_slabs 0x02 vector chunk ({seg}, {chunk_idx}) starts past row_count {}",
                         entry.meta.row_count
                     )));
                 }
@@ -409,7 +440,7 @@ pub fn verify_collection_invariants(
                     VectorChunkView::parse(v, dim, storage.vector_dtype())?;
                 if view.chunk_len() != expected_len {
                     return Err(TreeError::InvariantViolation(format!(
-                        "cf_vector_chunks ({seg}, {chunk_idx}) len {} != expected {expected_len}",
+                        "cf_slabs 0x02 vector chunk ({seg}, {chunk_idx}) len {} != expected {expected_len}",
                         view.chunk_len()
                     )));
                 }
@@ -424,7 +455,7 @@ pub fn verify_collection_invariants(
                         .is_some()
                     {
                         return Err(TreeError::InvariantViolation(format!(
-                            "duplicate vector {row:?} in cf_vector_chunks"
+                            "duplicate vector {row:?} in cf_slabs 0x02 vector chunk"
                         )));
                     }
                 }
@@ -441,19 +472,19 @@ pub fn verify_collection_invariants(
             let in_chunk = chunk_vectors.contains_key(&row);
             if in_open && in_chunk {
                 return Err(TreeError::InvariantViolation(format!(
-                    "live row {row:?} present in both cf_vectors and cf_vector_chunks"
+                    "live row {row:?} present in both cf_slabs 0x03 and 0x02"
                 )));
             }
             match seg_entry.meta.state {
                 SegmentState::Open => {
                     if in_chunk {
                         return Err(TreeError::InvariantViolation(format!(
-                            "open live row {row:?} unexpectedly present in cf_vector_chunks"
+                            "open live row {row:?} unexpectedly present in cf_slabs 0x02"
                         )));
                     }
                     if view.has_vector() != in_open {
                         return Err(TreeError::InvariantViolation(format!(
-                            "open live row {row:?} RowView.has_vector={} != cf_vectors presence",
+                            "open live row {row:?} RowView.has_vector={} != cf_slabs 0x03 presence",
                             view.has_vector()
                         )));
                     }
@@ -461,12 +492,12 @@ pub fn verify_collection_invariants(
                 SegmentState::Sealed => {
                     if in_open {
                         return Err(TreeError::InvariantViolation(format!(
-                            "sealed live row {row:?} unexpectedly present in cf_vectors"
+                            "sealed live row {row:?} unexpectedly present in cf_slabs 0x03"
                         )));
                     }
                     if view.has_vector() != in_chunk {
                         return Err(TreeError::InvariantViolation(format!(
-                            "sealed live row {row:?} RowView.has_vector={} != cf_vector_chunks presence",
+                            "sealed live row {row:?} RowView.has_vector={} != cf_slabs 0x02 presence",
                             view.has_vector()
                         )));
                     }
@@ -543,6 +574,42 @@ pub fn verify_collection_invariants(
                     )));
                 }
                 _ => {}
+            }
+        }
+    }
+
+    // 3a. Node summaries live in `default[0x03 || node_id BE]` and are loaded into the
+    // in-memory `NodeSummaryCache` at open.
+    let mut disk_summaries: HashMap<NodeId, NodeSummary> = HashMap::new();
+    storage.visit_default(&[NODE_SUMMARY_TAG], |suffix, val| {
+        if suffix.len() != 4 {
+            return Err(TreeError::InvariantViolation(format!(
+                "0x03 NodeSummary key suffix expected 4 bytes, got {}",
+                suffix.len()
+            )));
+        }
+        let node_id = NodeId::from_be_bytes([suffix[0], suffix[1], suffix[2], suffix[3]]);
+        disk_summaries.insert(node_id, NodeSummary::decode(val)?);
+        Ok(())
+    })?;
+    if config.vector.is_none() && !disk_summaries.is_empty() {
+        return Err(TreeError::InvariantViolation(format!(
+            "unexpected {} default 0x03 node-summary keys for vectorless collection",
+            disk_summaries.len()
+        )));
+    }
+    for (node_id, summary) in &disk_summaries {
+        match storage.get_node_summary(*node_id) {
+            Some(cached) if cached.as_ref() == summary => {}
+            Some(cached) => {
+                return Err(TreeError::InvariantViolation(format!(
+                    "default 0x03 summary for node {node_id} differs from in-memory cache: disk={summary:?} cached={cached:?}"
+                )));
+            }
+            None => {
+                return Err(TreeError::InvariantViolation(format!(
+                    "default 0x03 summary for node {node_id} missing from in-memory cache"
+                )));
             }
         }
     }

@@ -586,7 +586,7 @@ pub(crate) fn insert_replicas_in_tx(
     Ok(())
 }
 
-/// Insert a prepared vector for `row` (already persisted in `cf_vectors` via `tx`) into the ANN tree.
+/// Insert a prepared vector for `row` (already persisted in `cf_slabs` via `tx`) into the ANN tree.
 /// Vacuums stale slots from an overflowing target leaf before splitting.
 pub(crate) fn insert_in_tx(
     tx: &mut TxContext<'_>,

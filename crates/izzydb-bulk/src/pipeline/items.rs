@@ -151,11 +151,11 @@ pub struct FtsTermAppendDelta {
 pub(super) struct WorkerSegAccum {
     /// `cf_rows` SST parts.
     pub(super) rows_ssts: Vec<SstFileInfo>,
-    /// `cf_vector_chunks` SST parts.
+    /// `cf_slabs` 0x02 vector-chunk SST parts.
     pub(super) vec_chunks_ssts: Vec<SstFileInfo>,
     /// `cf_rabitq_codes` SST parts.
     pub(super) rabitq_chunks_ssts: Vec<SstFileInfo>,
-    /// `cf_row_doc_ids` SST parts.
+    /// `cf_slabs` 0x01 doc-ID SST parts.
     pub(super) doc_ids_ssts: Vec<SstFileInfo>,
     /// `cf_columns` SST parts.
     pub(super) cols_ssts: Vec<SstFileInfo>,

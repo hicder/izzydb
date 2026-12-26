@@ -186,7 +186,7 @@ pub fn verify_tree_invariants(
                     Some(resolved) if !dropped.contains(resolved.seg()) => {
                         let vec = disk_vectors.get(&resolved).ok_or_else(|| {
                             TreeError::InvariantViolation(format!(
-                                "missing vector for live {resolved:?} in cf_vectors"
+                                "missing vector for live {resolved:?} in cf_slabs"
                             ))
                         })?;
                         if vec.len() != config.dim || vec.iter().any(|x| !x.is_finite()) {

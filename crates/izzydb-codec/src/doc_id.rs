@@ -5,7 +5,7 @@ use izzydb_core::config::{
 use izzydb_core::error::{Result, TreeError};
 use super::*;
 
-// DocIdBlock (`cf_row_doc_ids`)
+// DocIdBlock (`cf_slabs` 0x01)
 // ---------------------------------------------------------------------------
 
 pub fn encode_doc_id_block(ids: &[DocId; ROW_BLOCK_SIZE]) -> Vec<u8> {

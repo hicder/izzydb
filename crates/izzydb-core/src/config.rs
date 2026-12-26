@@ -30,7 +30,7 @@ pub const FTS_BLOCK_SIZE: usize = ROW_BLOCK_SIZE;
 /// Number of 256-row blocks per FTS skip summary chunk.
 pub const FTS_SKIP_CHUNK_SIZE: usize = 256;
 
-/// Number of contiguous rows packed into one sealed-segment vector chunk (`cf_vector_chunks`).
+/// Number of contiguous rows packed into one sealed-segment vector chunk (`cf_slabs` 0x02).
 ///
 /// 8-slot chunks (`8 × dim × elem_bytes + 1 B` presence mask) fit a handful of
 /// scattered rerank reads into a single 4 KiB SSD page while cutting read
@@ -341,7 +341,7 @@ impl DistanceMetric {
     }
 }
 
-/// Persisted element encoding of exact vectors in `cf_vectors` / `cf_vector_chunks`.
+/// Persisted element encoding of exact vectors in `cf_slabs` 0x03 (open) / 0x02 (sealed chunks).
 ///
 /// Chosen per collection via [`TreeConfig::vector_storage_dtype`] and persisted in
 /// [`AnnMeta`](izzydb_storage::node::AnnMeta); `F32` is the exact default and
@@ -414,7 +414,7 @@ pub struct TreeConfig {
     pub dim: usize,
     /// Similarity/distance metric.
     pub metric: DistanceMetric,
-    /// On-disk vector element dtype for `cf_vector_chunks` (`F32` default, opt-in `F16`).
+    /// On-disk vector element dtype for `cf_slabs` 0x02 chunks (`F32` default, opt-in `F16`).
     pub vector_storage_dtype: VectorStorageDtype,
     /// RaBitQ code precision persisted in leaves (`1` default, `2` opt-in extended code).
     pub rabitq_bits: u8,

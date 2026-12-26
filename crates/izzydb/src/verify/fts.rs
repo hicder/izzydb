@@ -18,7 +18,7 @@ use izzydb_storage::codec::{
 };
 use izzydb_storage::{
     CF_FTS_POSITIONS,
-    CF_FTS_POSTINGS, CF_FTS_SKIPS, Storage,
+    CF_FTS_SKIPS, Storage,
 };
 
 
@@ -172,19 +172,6 @@ pub(super) fn verify_fts_invariants(
                 .entry(tid)
                 .or_default()
                 .insert(SkipChunk::new(seg, chunk), v.to_vec());
-        }
-        Ok(())
-    })?;
-
-    storage.visit_cf_raw(CF_FTS_POSTINGS, |k, _| {
-        if k.len() != 12 {
-            return Err(TreeError::InvariantViolation("12B posting key expected".into()));
-        }
-        let seg = SegmentId::from_be_bytes(k[4..8].try_into().unwrap());
-        if !dropped.contains(seg) && seg_snap.segments.get(&seg).is_some_and(|e| e.is_visible()) {
-            return Err(TreeError::InvariantViolation(
-                "unexpected visible key in deprecated cf_fts_postings".into(),
-            ));
         }
         Ok(())
     })?;

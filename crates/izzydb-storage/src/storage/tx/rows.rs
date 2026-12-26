@@ -178,8 +178,8 @@ impl <'a> TxContext<'a> {
         self.storage.get_vector(row)
     }
 
-    /// Pack all live vectors in newly sealed `seg` into `cf_vector_chunks` blobs inside this
-    /// transaction and drop per-row `cf_vectors` entries for `seg`.
+    /// Pack all live vectors in newly sealed `seg` into `cf_slabs` 0x02 blobs inside this
+    /// transaction and drop per-row 0x03 open-vector entries for `seg`.
     pub fn build_segment_vector_chunks(&mut self, seg: SegmentId) -> Result<usize> {
         let meta = self.get_seg_meta(seg).ok_or_else(|| {
             TreeError::CorruptedData(format!(

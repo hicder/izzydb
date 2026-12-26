@@ -2080,3 +2080,90 @@ fn test_f16_two_bit_bulk_import_and_append() {
         .unwrap();
     assert!(!hits.is_empty());
 }
+
+#[test]
+fn test_slab_storage_bulk_import_verify_and_compact() {
+    let dir = TempDir::new().unwrap();
+
+    // Vectored import: `cf_slabs` 0x01 doc-ID blocks and 0x02 sealed chunks are populated.
+    let dim = 8;
+    let rows = gen_test_rows(180, dim, 0x51AB);
+    let pq = dir.path().join("vec.parquet");
+    write_full_parquet(&pq, &rows, dim, 70, false, None);
+    let cfg = full_collection_config(dim, DistanceMetric::L2Squared).with_seal_rows(64);
+    let target = dir.path().join("vec_db");
+    bulk_import(
+        &target,
+        &[pq],
+        BulkImportConfig::new(cfg.clone(), "id", "vector", dir.path().join("w_vec"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    let col = Collection::open(&target, cfg.clone()).unwrap();
+    col.verify_invariants().unwrap();
+    col.storage().compact_range_all().unwrap();
+    col.verify_invariants().unwrap();
+    drop(col);
+    let col = Collection::open(&target, cfg).unwrap();
+    col.verify_invariants().unwrap();
+    assert!(col.get(rows[0].id).unwrap().is_some());
+    drop(col);
+
+    // Vectorless import: zero 0x02/0x03 slab keys; 0x01 doc-ID blocks and rows survive compaction.
+    let vcfg = CollectionConfig::without_vectors()
+        .with_seal_rows(64)
+        .with_attribute("category", AttributeType::String, true)
+        .with_attribute("rank", AttributeType::Int, true);
+    let v_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("category", DataType::Utf8, true),
+        Field::new("rank", DataType::Int64, true),
+    ]));
+    let vpq = dir.path().join("vl.parquet");
+    {
+        let mut id_b = UInt64Builder::new();
+        let mut cat_b = StringBuilder::new();
+        let mut rank_b = Int64Builder::new();
+        for i in 0..130u64 {
+            id_b.append_value(i * 2 + 1);
+            cat_b.append_value(if i % 2 == 0 { "even" } else { "odd" });
+            rank_b.append_value(i as i64);
+        }
+        let batch = RecordBatch::try_new(
+            v_schema.clone(),
+            vec![
+                Arc::new(id_b.finish()),
+                Arc::new(cat_b.finish()),
+                Arc::new(rank_b.finish()),
+            ],
+        )
+        .unwrap();
+        let mut w = ArrowWriter::try_new(File::create(&vpq).unwrap(), v_schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    }
+    let vtarget = dir.path().join("vl_db");
+    bulk_import(
+        &vtarget,
+        &[vpq],
+        BulkImportConfig::new_vectorless(vcfg.clone(), "id", dir.path().join("w_vl"))
+            .with_verify_after(true),
+        None,
+    )
+    .unwrap();
+    let col = Collection::open(&vtarget, vcfg.clone()).unwrap();
+    col.verify_invariants().unwrap();
+    col.storage().compact_range_all().unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(col.len(), 130);
+    drop(col);
+    let col = Collection::open(&vtarget, vcfg).unwrap();
+    col.verify_invariants().unwrap();
+    assert_eq!(col.len(), 130);
+    assert_eq!(
+        col.resolve_filter_doc_ids(&Filter::Eq("category".into(), "even".into()))
+            .unwrap(),
+        (0..65u64).map(|k| k * 4 + 1).collect::<Vec<_>>()
+    );
+}

@@ -48,7 +48,7 @@ pub struct AnnMeta {
     pub num_leaf_entries: u64,
     /// Persisted build/collection replication cap (`1` = single assignment).
     pub max_replicas: u8,
-    /// Persisted element encoding of vectors in `cf_vector_chunks` (`F32` or `F16`).
+    /// Persisted element encoding of vectors in `cf_slabs` 0x02 (`F32` or `F16`).
     pub vector_dtype: VectorStorageDtype,
 }
 

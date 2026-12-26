@@ -398,7 +398,8 @@ fn test_crash_safety_smoke_drop_between_batches() {
 
 #[test]
 fn test_vector_chunks_single_source_of_truth_mixed_open_sealed_and_vectorless() {
-    use izzydb_storage::{CF_VECTOR_CHUNKS, CF_VECTORS};
+    use izzydb_storage::codec::{SLAB_OPEN_VECTORS_TAG, SLAB_VECTOR_CHUNKS_TAG};
+    use izzydb_storage::CF_SLABS;
 
     let dir = TempDir::new().unwrap();
     // seal_rows = 70 (> VECTOR_CHUNK_SIZE = 8) to exercise full (8) and partial (6) chunks
@@ -426,37 +427,24 @@ fn test_vector_chunks_single_source_of_truth_mixed_open_sealed_and_vectorless() 
     col.upsert_batch(&docs).unwrap();
     col.verify_invariants().unwrap();
 
-    // Sealed segments (0, 1) must live solely in cf_vector_chunks; open segment (2) solely in cf_vectors.
-    for sealed_seg in [0u32, 1u32] {
-        assert_eq!(
-            col.storage()
-                .count_keys_in_cf(Some(CF_VECTORS), |k| k.len() >= 4
-                    && u32::from_be_bytes(k[0..4].try_into().unwrap()) == sealed_seg)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            col.storage()
-                .count_keys_in_cf(Some(CF_VECTOR_CHUNKS), |k| k.len() >= 4
-                    && u32::from_be_bytes(k[0..4].try_into().unwrap()) == sealed_seg)
-                .unwrap(),
-            9
-        );
-    }
-    assert_eq!(
+    let count_slab = |tag: u8, seg: u32| {
         col.storage()
-            .count_keys_in_cf(Some(CF_VECTOR_CHUNKS), |k| k.len() >= 4
-                && u32::from_be_bytes(k[0..4].try_into().unwrap()) == 2)
-            .unwrap(),
-        0
-    );
-    assert!(
-        col.storage()
-            .count_keys_in_cf(Some(CF_VECTORS), |k| k.len() >= 4
-                && u32::from_be_bytes(k[0..4].try_into().unwrap()) == 2)
+            .count_keys_in_cf(Some(CF_SLABS), |k| {
+                k.len() >= 5
+                    && k[0] == tag
+                    && u32::from_be_bytes(k[1..5].try_into().unwrap()) == seg
+            })
             .unwrap()
-            > 0
-    );
+    };
+
+    // Sealed segments (0, 1) must live solely in cf_slabs 0x02 chunks; open segment (2)
+    // solely in cf_slabs 0x03 open vectors.
+    for sealed_seg in [0u32, 1u32] {
+        assert_eq!(count_slab(SLAB_OPEN_VECTORS_TAG, sealed_seg), 0);
+        assert_eq!(count_slab(SLAB_VECTOR_CHUNKS_TAG, sealed_seg), 9);
+    }
+    assert_eq!(count_slab(SLAB_VECTOR_CHUNKS_TAG, 2), 0);
+    assert!(count_slab(SLAB_OPEN_VECTORS_TAG, 2) > 0);
 
     // Point reads and batch reads across sealed + open + vectorless rows.
     let fetched = col.get_batch(&[0, 1, 70, 71, 140, 145]).unwrap();

@@ -151,6 +151,57 @@ fn test_merge_operators_patch_rows_columns_and_postings() {
 }
 
 #[test]
+fn test_tagged_leading_seg_filter_covers_all_slab_tags() {
+    use std::sync::Arc;
+
+    use rocksdb::compaction_filter::{CompactionFilter, Decision};
+    use roaring::RoaringBitmap;
+
+    use super::compaction_filter::{OrphanCompactionFilter, OrphanFilterKind};
+    use crate::codec::{
+        SLAB_DOC_IDS_TAG, SLAB_OPEN_VECTORS_TAG, SLAB_VECTOR_CHUNKS_TAG, doc_id_block_key,
+        open_vector_key, slab_seg_range, vector_chunk_key,
+    };
+
+    let mut dropped = RoaringBitmap::new();
+    dropped.insert(4);
+    let mut filter = OrphanCompactionFilter {
+        kind: OrphanFilterKind::TaggedLeadingSeg,
+        dropped: Arc::new(dropped),
+    };
+
+    let keys = [
+        (SLAB_DOC_IDS_TAG, doc_id_block_key(4, 0)),
+        (SLAB_VECTOR_CHUNKS_TAG, vector_chunk_key(4, 0)),
+        (SLAB_OPEN_VECTORS_TAG, open_vector_key(RowId::new(4, 7))),
+    ];
+    for (tag, key) in keys {
+        assert!(matches!(filter.filter(0, &key, &[]), Decision::Remove));
+        let (lo, hi) = slab_seg_range(tag, 4).unwrap();
+        assert!(lo.as_slice() <= key.as_slice() && key.as_slice() < hi.as_slice());
+    }
+
+    // Non-dropped segments and malformed/short keys are kept.
+    assert!(matches!(
+        filter.filter(0, &doc_id_block_key(3, 0), &[]),
+        Decision::Keep
+    ));
+    assert!(matches!(
+        filter.filter(0, &vector_chunk_key(5, 9), &[]),
+        Decision::Keep
+    ));
+    assert!(matches!(
+        filter.filter(0, &open_vector_key(RowId::new(5, 0)), &[]),
+        Decision::Keep
+    ));
+    assert!(matches!(
+        filter.filter(0, &[SLAB_DOC_IDS_TAG], &[]),
+        Decision::Keep
+    ));
+    assert!(matches!(filter.filter(0, &[], &[]), Decision::Keep));
+}
+
+#[test]
 fn test_vectorless_collection_open_and_mismatch() {
     let dir = TempDir::new().unwrap();
     let cfg_no_vec = CollectionConfig::without_vectors().with_seal_rows(128);

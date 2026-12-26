@@ -66,26 +66,6 @@ impl <'a> TxContext<'a> {
         self.dirty_fts_skips.insert((term_id, chunk), None);
     }
 
-    pub fn get_fts_posting_bytes(
-        &self,
-        term_id: TermId,
-        block: RowBlock,
-    ) -> Result<Option<Vec<u8>>> {
-        if let Some(opt) = self.dirty_fts_postings.get(&(term_id, block)) {
-            return Ok(opt.clone());
-        }
-        self.storage
-            .get_fts_posting_bytes(&crate::codec::fts_block_key_coord(term_id, block))
-    }
-
-    pub fn put_fts_posting_bytes(&mut self, term_id: TermId, block: RowBlock, val: Vec<u8>) {
-        self.dirty_fts_postings.insert((term_id, block), Some(val));
-    }
-
-    pub fn delete_fts_posting(&mut self, term_id: TermId, block: RowBlock) {
-        self.dirty_fts_postings.insert((term_id, block), None);
-    }
-
     pub fn get_fts_position_bytes(
         &self,
         term_id: TermId,

@@ -6,17 +6,16 @@ use izzydb_core::schema::CollectionSchema;
 use crate::codec::{
     ATTR_COUNT_TAG, FTS_DOC_LEN_TAG, INTERNAL_NODE_TAG, Manifest, SEG_DELETES_TAG, SEG_META_TAG,
     SegmentMeta, ZONE_TAG, ZoneEntry, doc_id_block_key, doc_len_key_coord, encode_doc_id_block,
-    fts_block_key_coord, fts_chunk_key_coord, row_key, seg_deletes_key, seg_meta_key,
-    vector_chunk_key, rabitq_chunk_key, zone_key,
+    fts_block_key_coord, fts_chunk_key_coord, node_summary_key, open_vector_key, rabitq_chunk_key,
+    row_key, seg_deletes_key, seg_meta_key, vector_chunk_key, zone_key,
 };
 use crate::node::{AnnMeta, PackedInternalNode, PackedLeafNode, encode_f32_slice};
 
 use super::{
     ANN_META_KEY, CENTROID_GRAPH_KEY, CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_FTS_POSITIONS,
-    CF_FTS_POSTINGS, CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_LEAF_ENTRIES, CF_NODE_SUMMARIES,
-    CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS, DROPPED_SEGMENTS_KEY,
-    FTS_META_KEY, MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY, Storage, doc_key, node_key,
-    tagged_key,
+    CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_LEAF_ENTRIES, CF_RABITQ_CODES, CF_ROWS, CF_SLABS,
+    DROPPED_SEGMENTS_KEY, FTS_META_KEY, MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY, Storage,
+    doc_key, node_key, tagged_key,
 };
 
 /// Typed wrapper around `rocksdb::WriteBatch` for atomic v3 storage mutations.
@@ -125,11 +124,11 @@ impl<'a> StorageBatch<'a> {
     }
 
     pub fn put_node_summary(&mut self, node_id: NodeId, summary: &crate::leaf_attrs::NodeSummary) {
-        self.put_cf(CF_NODE_SUMMARIES, &node_key(node_id), &summary.encode());
+        self.batch.put(node_summary_key(node_id), summary.encode());
     }
 
     pub fn delete_node_summary(&mut self, node_id: NodeId) {
-        self.delete_cf(CF_NODE_SUMMARIES, &node_key(node_id));
+        self.batch.delete(node_summary_key(node_id));
     }
 
     pub fn put_bsi_plane(
@@ -165,26 +164,26 @@ impl<'a> StorageBatch<'a> {
 
     pub fn put_doc_id_block(&mut self, seg: SegmentId, block: u32, ids: &[DocId; ROW_BLOCK_SIZE]) {
         self.put_cf(
-            CF_ROW_DOC_IDS,
+            CF_SLABS,
             &doc_id_block_key(seg, block),
             &encode_doc_id_block(ids),
         );
     }
 
     pub fn put_vector(&mut self, row: RowId, vec: &[f32]) {
-        self.put_cf(CF_VECTORS, &row_key(row), &encode_f32_slice(vec));
+        self.put_cf(CF_SLABS, &open_vector_key(row), &encode_f32_slice(vec));
     }
 
     pub fn put_vector_bytes(&mut self, row: RowId, bytes: &[u8]) {
-        self.put_cf(CF_VECTORS, &row_key(row), bytes);
+        self.put_cf(CF_SLABS, &open_vector_key(row), bytes);
     }
 
     pub fn delete_vector(&mut self, row: RowId) {
-        self.delete_cf(CF_VECTORS, &row_key(row));
+        self.delete_cf(CF_SLABS, &open_vector_key(row));
     }
 
     pub fn put_vector_chunk(&mut self, seg: SegmentId, chunk: u32, bytes: &[u8]) {
-        self.put_cf(CF_VECTOR_CHUNKS, &vector_chunk_key(seg, chunk), bytes);
+        self.put_cf(CF_SLABS, &vector_chunk_key(seg, chunk), bytes);
     }
 
     pub fn put_rabitq_chunk(&mut self, seg: SegmentId, chunk: u32, bytes: &[u8]) {
@@ -306,14 +305,6 @@ impl<'a> StorageBatch<'a> {
 
     pub fn delete_fts_skip(&mut self, term_id: TermId, chunk: SkipChunk) {
         self.delete_cf(CF_FTS_SKIPS, &fts_chunk_key_coord(term_id, chunk));
-    }
-
-    pub fn put_fts_posting(&mut self, term_id: TermId, block: RowBlock, bytes: &[u8]) {
-        self.put_cf(CF_FTS_POSTINGS, &fts_block_key_coord(term_id, block), bytes);
-    }
-
-    pub fn delete_fts_posting(&mut self, term_id: TermId, block: RowBlock) {
-        self.delete_cf(CF_FTS_POSTINGS, &fts_block_key_coord(term_id, block));
     }
 
     pub fn put_fts_position(&mut self, term_id: TermId, block: RowBlock, bytes: &[u8]) {

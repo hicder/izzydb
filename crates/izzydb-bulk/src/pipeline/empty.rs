@@ -5,7 +5,8 @@ use std::path::Path;
 
 
 use izzydb::codec::{
-    ATTR_COUNT_TAG, FTS_DOC_LEN_TAG, INTERNAL_NODE_TAG, Manifest, doc_len_key_coord, seg_meta_key, zone_key,
+    ATTR_COUNT_TAG, FTS_DOC_LEN_TAG, INTERNAL_NODE_TAG, Manifest, doc_len_key_coord,
+    node_summary_key, seg_meta_key, zone_key,
 };
 use izzydb::config::{
     NodeId, SegmentConfig, TreeConfig, VectorStorageDtype,
@@ -16,9 +17,9 @@ use izzydb::node::{PackedInternalNode, PackedLeafNode, encode_f32_slice};
 use izzydb::rabitq::RabitqQuantizer;
 use izzydb::schema::CollectionSchema;
 use izzydb::storage::{
-    ANN_META_KEY, ATTR_COUNTS_VERSION_KEY, CF_LEAF_ENTRIES, CF_NODE_SUMMARIES, DEFAULT_CF_NAME,
-    FTS_META_KEY, MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY, cf_options_for,
-    default_sst_block_cache, node_key, tagged_vec,
+    ANN_META_KEY, ATTR_COUNTS_VERSION_KEY, CF_LEAF_ENTRIES, DEFAULT_CF_NAME, FTS_META_KEY,
+    MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY, cf_options_for, default_sst_block_cache,
+    node_key, tagged_vec,
 };
 
 use crate::common::parquet_reader::{MappedFile, StagedData};
@@ -122,6 +123,7 @@ pub fn emit_empty_import_ssts(
     }
 
     // Emit CF_LEAF_ENTRIES in parallel if vectors are enabled.
+    let mut node_summaries: Vec<(NodeId, Vec<u8>)> = Vec::new();
     if let (Some(tree), Some(vcfg), Some(q)) = (built_tree.as_deref_mut(), vec_cfg, quantizer) {
         let out = emit_ann_leaf_ssts(
             bundle_dir,
@@ -142,9 +144,7 @@ pub fn emit_empty_import_ssts(
         if !out.leaf_ssts.is_empty() {
             cf_files.insert(CF_LEAF_ENTRIES.to_owned(), out.leaf_ssts);
         }
-        if !out.summary_ssts.is_empty() {
-            cf_files.insert(CF_NODE_SUMMARIES.to_owned(), out.summary_ssts);
-        }
+        node_summaries = out.summaries;
     }
 
     let num_segs = n_docs.div_ceil(seal_rows) as u32;
@@ -239,6 +239,11 @@ pub fn emit_empty_import_ssts(
             let key = tagged_vec(INTERNAL_NODE_TAG, &node_key(nid));
             def_sink.put(&key, &node.encode(vcfg.dim, rabitq_words))?;
         }
+    }
+
+    // 0x03 Node summaries sorted by node_id ascending.
+    for (nid, bytes) in &node_summaries {
+        def_sink.put(&node_summary_key(*nid), bytes)?;
     }
 
     // 0x05 FTS doc length blocks sorted by (attr_id, seg, blk).

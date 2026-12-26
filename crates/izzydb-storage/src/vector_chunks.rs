@@ -1,4 +1,4 @@
-//! Contiguous sealed-segment vector chunk codec for `cf_vector_chunks`.
+//! Contiguous sealed-segment vector chunk codec for `cf_slabs` 0x02.
 //!
 //! Each chunk packs up to `VECTOR_CHUNK_SIZE` (8) contiguous stored-dtype vectors
 //! (`F32` or `F16`, little-endian) followed by a 1-byte presence bitmask.
@@ -12,7 +12,7 @@ use crate::node::{decode_f16_slice, decode_f32_slice};
 
 /// Borrowed bytes of one stored vector paired with the encoding needed to interpret them.
 ///
-/// Open-segment `cf_vectors` rows are always `F32`; sealed `cf_vector_chunks` rows use
+/// Open-segment `cf_slabs` 0x03 rows are always `F32`; sealed 0x02 chunk rows use
 /// the collection's persisted [`VectorStorageDtype`] (which may be `F16`). Callers use
 /// this wrapper so mixed open/sealed results are decoded or scored in the right dtype.
 ///
@@ -97,7 +97,7 @@ impl<'a> VectorBytes<'a> {
     }
 }
 
-/// Incremental encoder for one `cf_vector_chunks` value holding up to `VECTOR_CHUNK_SIZE` vectors.
+/// Incremental encoder for one `cf_slabs` 0x02 value holding up to `VECTOR_CHUNK_SIZE` vectors.
 ///
 /// Used at segment seal, compaction, and bulk import to pack sealed segment vectors into
 /// contiguous blobs so rerank reads one small chunk per cluster neighborhood instead of one key per row.
@@ -243,7 +243,7 @@ impl VectorChunkBuilder {
     }
 }
 
-/// Zero-copy reader over a `cf_vector_chunks` value blob.
+/// Zero-copy reader over a `cf_slabs` 0x02 value blob.
 ///
 /// Validates the trailing 1-byte presence mask and chunk byte length once, then slices
 /// individual slot vectors directly out of a RocksDB pinned slice without copying.
@@ -267,7 +267,7 @@ pub struct VectorChunkView<'a> {
 }
 
 impl<'a> VectorChunkView<'a> {
-    /// Parse and validate a `cf_vector_chunks` value blob for dimensionality `dim` and `dtype`.
+    /// Parse and validate a `cf_slabs` 0x02 value blob for dimensionality `dim` and `dtype`.
     #[inline]
     pub fn parse(bytes: &'a [u8], dim: usize, dtype: VectorStorageDtype) -> Result<Self> {
         let stride = dim.checked_mul(dtype.elem_bytes()).unwrap_or(0);

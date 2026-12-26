@@ -536,7 +536,7 @@ fn vectors_bitwise_equal(
         (true, Some(nv)) => {
             let old_vec = tx.get_vector(old_row)?.ok_or_else(|| {
                 TreeError::InvariantViolation(format!(
-                    "row {old_row:?} has_vector=1 missing in cf_vectors"
+                    "row {old_row:?} has_vector=1 missing in cf_slabs vector storage"
                 ))
             })?;
             Ok(old_vec.len() == nv.len()
@@ -703,7 +703,7 @@ fn apply_patch_in_tx(
         Some(nv) => Some(nv.to_vec()),
         None if old_view.has_vector() => Some(tx.get_vector(old_row)?.ok_or_else(|| {
             TreeError::InvariantViolation(format!(
-                "row {old_row:?} has_vector=1 missing in cf_vectors"
+                "row {old_row:?} has_vector=1 missing in cf_slabs vector storage"
             ))
         })?),
         None => None,

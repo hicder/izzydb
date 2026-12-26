@@ -88,7 +88,7 @@ impl SegmentStore {
         Ok(RowId::new(open_seg, local))
     }
 
-    /// Persist a newly allocated row's bytes, optional vector, `cf_id_map`, and `cf_row_doc_ids`.
+    /// Persist a newly allocated row's bytes, optional vector, `cf_id_map`, and `cf_slabs` 0x01 doc-ID block.
     pub(crate) fn write_row(
         &self,
         tx: &mut TxContext<'_>,
@@ -115,7 +115,7 @@ impl SegmentStore {
         Ok(())
     }
 
-    /// Tombstone an existing live row (keeping `cf_rows` / `cf_vectors` until compaction).
+    /// Tombstone an existing live row (keeping `cf_rows` / `cf_slabs` vectors until compaction).
     pub(crate) fn tombstone(&self, tx: &mut TxContext<'_>, row: RowId) -> Result<()> {
         tx.tombstone_row(row)?;
         tx.manifest_mut().live_rows -= 1;
@@ -196,7 +196,7 @@ impl RowResolver {
         for (&row, opt) in rows.iter().zip(opts) {
             let doc_id = opt.ok_or_else(|| {
                 TreeError::InvariantViolation(format!(
-                    "missing cf_row_doc_ids entry for {row:?}"
+                    "missing cf_slabs 0x01 doc-ID entry for {row:?}"
                 ))
             })?;
             out.push(doc_id);
