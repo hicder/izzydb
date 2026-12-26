@@ -18,8 +18,7 @@ use izzydb_storage::codec::{
     FTS_DOC_LEN_TAG, SegmentMeta, SegmentState, ZONE_TAG, split_posting_key,
 };
 use izzydb_storage::{
-    CF_ATTR_POSTINGS, CF_COLUMNS, CF_FTS_POSITIONS,
-    CF_FTS_POSTINGS, CF_FTS_SKIPS, CF_ROW_DOC_IDS, CF_ROWS, CF_VECTOR_CHUNKS, CF_VECTORS,
+    CF_ATTR_POSTINGS, CF_COLUMNS, CF_FTS_POSITIONS, CF_FTS_SKIPS, CF_ROWS, CF_SLABS,
     SegmentEntry, SegmentTableSnapshot,
 };
 use rand::rngs::SmallRng;
@@ -309,22 +308,8 @@ fn compaction_churn_forwarding_queries_and_physical_orphan_removal() {
         );
         assert_eq!(
             col.storage()
-                .count_keys_in_cf(Some(CF_ROW_DOC_IDS), |k| k.len() >= 4
-                    && u32::from_be_bytes(k[0..4].try_into().unwrap()) == fseg)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            col.storage()
-                .count_keys_in_cf(Some(CF_VECTORS), |k| k.len() >= 4
-                    && u32::from_be_bytes(k[0..4].try_into().unwrap()) == fseg)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            col.storage()
-                .count_keys_in_cf(Some(CF_VECTOR_CHUNKS), |k| k.len() >= 4
-                    && u32::from_be_bytes(k[0..4].try_into().unwrap()) == fseg)
+                .count_keys_in_cf(Some(CF_SLABS), |k| k.len() >= 5
+                    && u32::from_be_bytes(k[1..5].try_into().unwrap()) == fseg)
                 .unwrap(),
             0
         );
@@ -343,7 +328,7 @@ fn compaction_churn_forwarding_queries_and_physical_orphan_removal() {
                 .unwrap(),
             0
         );
-        for fts_cf in [CF_FTS_SKIPS, CF_FTS_POSTINGS, CF_FTS_POSITIONS] {
+        for fts_cf in [CF_FTS_SKIPS, CF_FTS_POSITIONS] {
             assert_eq!(
                 col.storage()
                     .count_keys_in_cf(Some(fts_cf), |k| k.len() >= 8

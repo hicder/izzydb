@@ -30,7 +30,7 @@ impl Collection {
         let view = RowView::parse(&row_bytes)?;
         let embedding = if view.has_vector() {
             Some(self.storage.get_vector(row)?.ok_or_else(|| {
-                TreeError::InvariantViolation(format!("row {row:?} has_vector=1 missing in cf_vectors"))
+                TreeError::InvariantViolation(format!("row {row:?} has_vector=1 missing in cf_slabs vector storage"))
             })?)
         } else {
             None

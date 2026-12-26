@@ -50,8 +50,8 @@ pub fn cf_options_for(cf_name: &str, block_cache: &Cache) -> Result<Options> {
 /// single 4 KiB partition instead of a multi-megabyte index/filter blob.
 ///
 /// ```text
-/// // cf_vectors: no Bloom, two-level index, 16 KiB blocks, uncompressed
-/// CfTuning { bloom: false, two_level_index: true, block_size: 16384, .. }
+/// // cf_slabs: no Bloom, two-level index, 4 KiB blocks, uncompressed
+/// CfTuning { bloom: false, two_level_index: true, block_size: 4096, uncompressed: true, .. }
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CfTuning {
@@ -84,22 +84,16 @@ impl CfTuning {
 
 /// Return the table tuning for `cf_name`.
 ///
-/// Search hot paths read `cf_vectors`, `cf_leaf_entries`, `cf_rows`, and `cf_row_doc_ids` by
+/// Search hot paths read `cf_slabs`, `cf_leaf_entries`, `cf_rows`, and `cf_rabitq_codes` by
 /// `RowId`/`NodeId` that are known to exist, so Bloom filters there only cost cache capacity
 /// and hash cycles. Attributes, id maps, and FTS terms keep their Bloom filters because
 /// negative lookups are common on those paths.
 pub(super) fn cf_tuning(cf_name: &str) -> CfTuning {
     let mut tuning = CfTuning::new();
     match cf_name {
-        CF_VECTORS => {
-            tuning.bloom = false;
-            tuning.two_level_index = true;
-            tuning.block_size = LARGE_CF_BLOCK_SIZE;
-            tuning.uncompressed = true;
-            tuning.data_block_hash = true;
-        }
-        CF_VECTOR_CHUNKS => {
-            // 8-slot chunks (~1.5-3 KiB for 96-d F16/F32) fit one uncompressed 4 KiB block.
+        CF_SLABS => {
+            // 8-slot chunks (~1.5-3 KiB for 96-d F16/F32), doc-ID blocks, and open vectors
+            // share one uncompressed 4 KiB block profile.
             tuning.bloom = false;
             tuning.two_level_index = true;
             tuning.block_size = DEFAULT_CF_BLOCK_SIZE;
@@ -117,22 +111,11 @@ pub(super) fn cf_tuning(cf_name: &str) -> CfTuning {
             tuning.block_size = LEAF_CF_BLOCK_SIZE;
             tuning.uncompressed = true;
         }
-        CF_NODE_SUMMARIES => {
-            tuning.bloom = false;
-            tuning.two_level_index = true;
-            tuning.block_size = LARGE_CF_BLOCK_SIZE;
-            tuning.uncompressed = true;
-        }
         CF_BSI => {
             tuning.bloom = false;
             tuning.two_level_index = true;
             tuning.block_size = LARGE_CF_BLOCK_SIZE;
             tuning.data_block_hash = true;
-        }
-        CF_ROW_DOC_IDS => {
-            tuning.bloom = false;
-            tuning.two_level_index = true;
-            tuning.uncompressed = true;
         }
         CF_ROWS => {
             tuning.bloom = false;
@@ -163,16 +146,13 @@ pub(super) fn cf_options_with_filters(
         | CF_ID_MAP
         | CF_ROWS
         | CF_COLUMNS
-        | CF_ROW_DOC_IDS
-        | CF_VECTORS
-        | CF_VECTOR_CHUNKS
+        | CF_SLABS
         | CF_RABITQ_CODES
         | CF_LEAF_ENTRIES
-        | CF_NODE_SUMMARIES
         | CF_BSI => point_lookup_cf_opts(block_cache, cf_tuning(cf_name)),
         CF_ATTR_POSTINGS => prefix_cf_opts(block_cache, ATTR_POSTING_PREFIX_LEN, true),
         CF_FTS_TERMS => prefix_cf_opts(block_cache, 2, false),
-        CF_FTS_SKIPS | CF_FTS_POSTINGS => prefix_cf_opts_no_filter(block_cache, 4, true),
+        CF_FTS_SKIPS => prefix_cf_opts_no_filter(block_cache, 4, true),
         CF_FTS_POSITIONS => prefix_cf_opts(block_cache, 4, false),
         other => {
             return Err(TreeError::InvalidConfig(format!(
@@ -204,15 +184,12 @@ pub(super) fn cf_options_with_filters(
     if let Some(dropped) = filters {
         let kind = match cf_name {
             DEFAULT_COLUMN_FAMILY_NAME => Some(OrphanFilterKind::DefaultCf),
-            CF_ROWS
-            | CF_ROW_DOC_IDS
-            | CF_VECTORS
-            | CF_VECTOR_CHUNKS
-            | CF_RABITQ_CODES
-            | CF_COLUMNS => Some(OrphanFilterKind::LeadingSeg),
+            CF_ROWS | CF_RABITQ_CODES | CF_COLUMNS | CF_BSI => {
+                Some(OrphanFilterKind::LeadingSeg)
+            }
+            CF_SLABS => Some(OrphanFilterKind::TaggedLeadingSeg),
             CF_ATTR_POSTINGS => Some(OrphanFilterKind::AttrPostings),
-            CF_BSI => Some(OrphanFilterKind::LeadingSeg),
-            CF_FTS_SKIPS | CF_FTS_POSTINGS | CF_FTS_POSITIONS => Some(OrphanFilterKind::FtsTermSeg),
+            CF_FTS_SKIPS | CF_FTS_POSITIONS => Some(OrphanFilterKind::FtsTermSeg),
             _ => None,
         };
         if let Some(kind) = kind {

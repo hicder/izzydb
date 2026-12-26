@@ -530,7 +530,7 @@ pub(crate) fn score_exact_vectors(
     Ok(exact)
 }
 
-/// Parallel exact rerank for scattered shortlist `sorted_rows` spanning many cold `cf_vector_chunks`.
+/// Parallel exact rerank for scattered shortlist `sorted_rows` spanning many cold `cf_slabs` 0x02 chunks.
 pub(crate) fn score_exact_vectors_scattered(
     storage: &Storage,
     q: &[f32],

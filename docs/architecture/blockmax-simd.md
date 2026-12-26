@@ -8,7 +8,7 @@ Implementation sources:
 - BM25 scoring parameters, upper-bound formula, and SIMD dispatch wrappers: [`crates/izzydb-fts/src/bm25.rs`](../../crates/izzydb-fts/src/bm25.rs)
 - Runtime-dispatched SIMD kernels (`Avx512`, `Avx2`, `Neon`, `Scalar`): [`crates/izzydb-fts/src/simd/mod.rs`](../../crates/izzydb-fts/src/simd/mod.rs)
 - MAXSCORE execution loop, `CompiledPlan`, `DlNormCache`, `BlockMaskProvider`, `FtsSkipCursor`, and `Clause` evaluation: [`crates/izzydb-fts/src/maxscore/mod.rs`](../../crates/izzydb-fts/src/maxscore/mod.rs)
-- RocksDB column families, `cf_row_doc_ids`, `RocksSkipCursor`, and cached `RocksDocLenCursor`: [`crates/izzydb-storage/src/storage/`](../../crates/izzydb-storage/src/storage/), [`crates/izzydb-codec/src/lib.rs`](../../crates/izzydb-codec/src/lib.rs)
+- RocksDB column families, `cf_slabs` doc-ID blocks, `RocksSkipCursor`, and cached `RocksDocLenCursor`: [`crates/izzydb-storage/src/storage/`](../../crates/izzydb-storage/src/storage/), [`crates/izzydb-codec/src/lib.rs`](../../crates/izzydb-codec/src/lib.rs)
 
 ---
 
@@ -27,7 +27,7 @@ A fixed 256-slot block geometry aligns storage, caching, and SIMD execution arou
 1. **Compact 256-bit masks (`[u64; 4]`, 32 bytes):** Presence bitmaps, filter masks, touched-slot sets, and candidate hit masks all share the same four `u64` words. Bitwise set operations (`&`, `|`), popcount checks, and SIMD predicate comparisons map 1-to-1 onto 256 slots.
 2. **L1-resident working buffers (`[f32; 256]`, 1 KiB each):** Both the per-block score accumulator (`scores`) and precomputed document-length normalization array (`dl_norm`) fit in 1 KiB on the stack—16 AVX-512 vectors, 32 AVX2 vectors, or 64 NEON vectors.
 3. **Out-of-line document lengths in `default`:** Document lengths (`dl`) depend only on `(attr_id, block_id)`, not on individual query terms. Storing them once per block eliminates `dl` duplication from every term's posting block and lets all query terms on the same attribute share one SIMD-computed `dl_norm` array.
-4. **Unified skip + posting chunks (`cf_fts_skips` `FtsChunk` v4) + inline rare terms:** Block-Max upper bounds `(max_tf, min_dl_over_tf)` and compact `TfEncoding` posting payloads for up to 256 posting blocks are packed together into a single `FtsChunk` KV in `cf_fts_skips`. `RocksSkipCursor` evaluates skip bounds directly from the chunk header and decodes surviving blocks from the same in-memory chunk buffer with zero `cf_fts_postings` lookups. Single-block rare terms (`doc_freq <= 8`) inline their standalone v3 posting block directly inside `cf_fts_terms` (`TermRecord`).
+4. **Unified skip + posting chunks (`cf_fts_skips` `FtsChunk` v4) + inline rare terms:** Block-Max upper bounds `(max_tf, min_dl_over_tf)` and compact `TfEncoding` posting payloads for up to 256 posting blocks are packed together into a single `FtsChunk` KV in `cf_fts_skips`. `RocksSkipCursor` evaluates skip bounds directly from the chunk header and decodes surviving blocks from the same in-memory chunk buffer with zero out-of-line posting lookups. Single-block rare terms (`doc_freq <= 8`) inline their standalone v3 posting block directly inside `cf_fts_terms` (`TermRecord`).
 
 ---
 
@@ -35,15 +35,14 @@ A fixed 256-slot block geometry aligns storage, caching, and SIMD execution arou
 
 ### 2.1 RocksDB Column Families & Keys
 
-Block-Max MAXSCORE reads from `cf_fts_terms`, `cf_fts_skips`, FTS document lengths in `default` (`default[0x05]`), `default[b"\x01fts_meta"]` for `doc_count`/`total_tokens`, `SegmentTableSnapshot` for liveness masking, and `cf_row_doc_ids` to resolve `RowId -> DocId`:
+Block-Max MAXSCORE reads from `cf_fts_terms`, `cf_fts_skips`, FTS document lengths in `default` (`default[0x05]`), `default[b"\x01fts_meta"]` for `doc_count`/`total_tokens`, `SegmentTableSnapshot` for liveness masking, and `cf_slabs` `0x01` doc-ID blocks to resolve `RowId -> DocId`:
 
 | Column Family | Key Format | Value Format | Access & Caching Pattern |
 |---|---|---|---|
 | `cf_fts_terms` | `attr_id` (`u16` BE) \|\| `token_utf8` | `TermRecord` v4 (`term_id`, `TermStats`, optional inline v3 block with `(seg, block)`) | Sorted `batched_multi_get_cf` (or 2-byte prefix scan for `last_as_prefix`) |
 | `cf_fts_skips` | `term_id` BE \|\| `seg` BE \|\| `chunk` BE (12 B) | `FtsChunk` v4 (chunked skip bounds + compact posting payloads for up to 256 blocks) | Uncompressed CF, 4 B prefix extractor (`term_id`), no Bloom filter; `RocksSkipCursor` |
-| `cf_fts_postings` | `term_id` BE \|\| `seg` BE \|\| `block` BE (12 B) | *(deprecated — empty in v4)* | Retained only as an empty CF handle (`verify_invariants` asserts 0 visible keys) |
 | FTS document lengths in `default` | `0x05` \|\| `attr_id` BE \|\| `seg` BE \|\| `block` BE (11 B) | `DocLenBlock` (260 / 516 / 1,028 B) | Lazily loaded per `attr_id` into `Storage::fts_doc_lens_cache` |
-| `cf_row_doc_ids` | `seg` BE \|\| `block` BE (8 B) | `[u64; 256]` LE `DocId`s (2,048 B) | FIFO cached in `Storage::doc_id_block_cache` (16,384 blocks / 32 MiB) |
+| `cf_slabs` `0x01` | `0x01` \|\| `seg` BE \|\| `block` BE (9 B) | `[u64; 256]` LE `DocId`s (2,048 B) | FIFO cached in `Storage::doc_id_block_cache` (16,384 blocks / 32 MiB) |
 
 ### 2.2 Integer Widths (`IntWidth`) & Compact TF Encoding (`TfEncoding`)
 
@@ -252,7 +251,7 @@ All 256-slot kernels live in [`crates/izzydb-fts/src/simd/mod.rs`](../../crates/
   Top-k Candidate Extraction, Shared Theta & Dynamic Partitioning
     • hit_mask = filter_ge_256(scores, active_mask, cand_thresh)
     • Extract (score, RowId::new(seg, (block << 8) | slot)) via trailing_zeros
-    • Update min-heap & theta (resolving DocIds via cf_row_doc_ids for ties at theta / lazy filter),
+    • Update min-heap & theta (resolving DocIds via cf_slabs 0x01 doc-ID blocks for ties at theta / lazy filter),
       and publish theta to AtomicU32 shared_theta across parallel segment shards
     • Advance essential_start while prefix_max_sum[essential_start] < prune_theta
         │

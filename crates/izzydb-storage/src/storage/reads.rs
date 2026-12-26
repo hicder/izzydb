@@ -17,7 +17,7 @@ use izzydb_core::schema::CollectionSchema;
 use crate::codec::{
     INTERNAL_NODE_TAG, Manifest, SEG_DELETES_TAG, SEG_META_TAG,
     SegmentMeta, column_key, decode_doc_id_block, decode_rabitq_chunk_key, decode_roaring_bitmap,
-    doc_id_block_key, rabitq_chunk_key, row_key, vector_chunk_key,
+    doc_id_block_key, open_vector_key, rabitq_chunk_key, row_key, vector_chunk_key,
 };
 use crate::leaf_attrs::{LeafAttrSpec, NodeSummary};
 use crate::node::{AnnMeta, PackedInternalNode, PackedLeafNode, decode_f32_slice};
@@ -270,8 +270,8 @@ impl Storage {
                 SegmentState::Sealed | SegmentState::Building | SegmentState::Forwarding
             )
         });
+        let cf = self.cf(CF_SLABS)?;
         if is_chunked {
-            let cf = self.cf(CF_VECTOR_CHUNKS)?;
             let key = vector_chunk_key(row.seg(), row.vector_chunk_idx());
             let Some(slice) = self.db.get_pinned_cf(cf, key).map_err(map_db_err)? else {
                 return Ok(None);
@@ -282,10 +282,9 @@ impl Storage {
             };
             return Ok(Some(vb.decode_f32(self.dim)?));
         }
-        let cf = self.cf(CF_VECTORS)?;
         match self
             .db
-            .get_pinned_cf(cf, row_key(row))
+            .get_pinned_cf(cf, open_vector_key(row))
             .map_err(map_db_err)?
         {
             Some(slice) => Ok(Some(decode_f32_slice(&slice, self.dim)?)),
@@ -293,12 +292,12 @@ impl Storage {
         }
     }
 
-    /// Raw point-lookup multi-get against `cf_vectors` (used for open-segment rows).
+    /// Raw point-lookup multi-get against `cf_slabs` 0x03 open-segment vectors.
     pub fn multi_get_vectors_pinned(
         &self,
         sorted_rows: &[RowId],
     ) -> Result<Vec<Option<DBPinnableSlice<'_>>>> {
-        self.batched_multi_get_row_pinned(CF_VECTORS, sorted_rows, true)
+        self.batched_multi_get_open_vectors_pinned(sorted_rows, true)
     }
 
     /// Fetch raw `cf_rabitq_codes` blobs for `(seg, chunk_idx)` coordinates.
@@ -409,7 +408,7 @@ impl Storage {
     }
 
     /// Fetch vectors for `sorted_rows` (ascending [`RowId`] order) from either
-    /// `cf_vector_chunks` (for sealed/forwarding segments) or `cf_vectors` (for open segments),
+    /// `cf_slabs` 0x02 chunks (for sealed/forwarding segments) or 0x03 open vectors,
     /// invoking `visit(idx, opt_bytes)` in `sorted_rows` order without copying vector payloads.
     pub fn visit_vectors_pinned(
         &self,
@@ -435,7 +434,7 @@ impl Storage {
     }
 
     /// [`visit_vectors_pinned_with_snapshot`] that also accumulates the number of distinct
-    /// `cf_vector_chunks` keys fetched into `vector_chunks_read` when a counter is supplied.
+    /// `cf_slabs` 0x02 chunk keys fetched into `vector_chunks_read` when a counter is supplied.
     pub fn visit_vectors_pinned_with_snapshot_counted(
         &self,
         seg_snap: &SegmentTableSnapshot,
@@ -455,7 +454,7 @@ impl Storage {
 
         let mut last_seg: Option<(SegmentId, bool)> = None;
         let mut last_chunk: Option<(SegmentId, u32)> = None;
-        let mut raw_chunk_keys: Vec<[u8; 8]> = Vec::new();
+        let mut raw_chunk_keys: Vec<[u8; 9]> = Vec::new();
         let mut open_rows: Vec<RowId> = Vec::new();
         let mut refs: Vec<RowVecRef> = Vec::with_capacity(sorted_rows.len());
 
@@ -497,7 +496,7 @@ impl Storage {
         let mut chunk_slices: Vec<Option<DBPinnableSlice<'_>>> =
             Vec::with_capacity(raw_chunk_keys.len());
         if !raw_chunk_keys.is_empty() {
-            let cf = self.cf(CF_VECTOR_CHUNKS)?;
+            let cf = self.cf(CF_SLABS)?;
             let mut ro = self.async_read_options();
             // Exact-vector rerank reads are point-in-time and scattered across the whole
             // 358 GiB vector set. Filling the shared block cache with these one-shot chunks
@@ -523,7 +522,7 @@ impl Storage {
         let open_slices = if open_rows.is_empty() {
             Vec::new()
         } else {
-            self.batched_multi_get_row_pinned(CF_VECTORS, &open_rows, true)?
+            self.batched_multi_get_open_vectors_pinned(&open_rows, true)?
         };
 
         for (idx, row_ref) in refs.into_iter().enumerate() {
@@ -562,6 +561,24 @@ impl Storage {
         Ok(out)
     }
 
+    fn batched_multi_get_open_vectors_pinned(
+        &self,
+        rows: &[RowId],
+        sorted_input: bool,
+    ) -> Result<Vec<Option<DBPinnableSlice<'_>>>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cf = self.cf(CF_SLABS)?;
+        let keys: Vec<[u8; 9]> = rows.iter().map(|&r| open_vector_key(r)).collect();
+        let results = self.db.batched_multi_get_cf(cf, keys.iter(), sorted_input);
+        let mut out = Vec::with_capacity(rows.len());
+        for res in results {
+            out.push(res.map_err(map_db_err)?);
+        }
+        Ok(out)
+    }
+
     pub fn get_doc_id_block(
         &self,
         seg: SegmentId,
@@ -575,7 +592,7 @@ impl Storage {
         {
             return Ok(Some(cached));
         }
-        let cf = self.cf(CF_ROW_DOC_IDS)?;
+        let cf = self.cf(CF_SLABS)?;
         let Some(bytes) = self
             .db
             .get_pinned_cf(cf, doc_id_block_key(seg, block))

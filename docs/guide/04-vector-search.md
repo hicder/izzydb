@@ -29,7 +29,7 @@ Wider probes look at more clusters (higher recall, more latency). Reranking fixe
 | `.with_rerank(n)` | `rerank_candidates` | `None` (no rerank) | Take the best `n` candidates by quantized score and re-score them exactly. Reported distances are then computed from the stored vectors (`f32` default or opt-in `f16`). |
 | `.with_exact_scan_threshold(t)` | `exact_scan_threshold` | 4,096 | If an exact materialized filter produces ≤ `t` matching vector rows, skip ANN traversal and compute exact distances directly. |
 | `.with_max_expanded_leaves(m)` | `max_expanded_leaves` | `ceil(beam_width / selectivity × 1.5)`, clamped to `[beam_width, leaf count]` | Upper bound on leaves probed when a **filter** forces the search to keep expanding to find enough matches. |
-| `.with_summary_pruning(b)` | `summary_pruning` | `false` | Use the in-memory `cf_node_summaries` rollups to prune whole subtrees before centroid distance math or leaf I/O. Helps correlated attributes (tenant/category/time); can cost more on uncorrelated ones. |
+| `.with_summary_pruning(b)` | `summary_pruning` | `false` | Use the in-memory `default[0x03]` node summary rollups to prune whole subtrees before centroid distance math or leaf I/O. Helps correlated attributes (tenant/category/time); can cost more on uncorrelated ones. |
 | `.with_descent_gap_scale(s)` | `descent_gap_scale` | `0.5` | Filtered traversal only. Internal-node centroids look closer than the leaves beneath them, so their distance is raised by `s ×` the gap observed during the query before comparing with leaves. `0.0` expands the most tree nodes (slowest); `1.0` expands the fewest (fastest, slightly lower recall on broad filters). |
 | `.with_routing_probe_expand(e)` | `routing_probe_expand` | `2.0` | Fallback internal-node routing rescoring factor (children re-scored with exact `f32` centroids after 1-bit RaBitQ filtering; values `< 1.0` clamp to `1.0`). The `f16` flat-arena path instead uses a bounded per-level heap plus exact winner rescoring. |
 | `.with_nprobe(n)` | `nprobe` | `None` (= `beam_width`) | Explicit leaf probe budget, decoupled from the intermediate routing beam. |
@@ -80,7 +80,7 @@ The `f16` storage and 2-bit builders above are optional (defaults are `F32` and 
 
 ### Profiling unfiltered ANN searches
 
-`Collection::search_with_ann_profile` runs the same unfiltered path as `search` and fills an `AnnSearchProfile` with per-stage timings (routing, leaf I/O, leaf scan, dedup, rerank, `DocId` resolve), counters (leaves routed/probed, candidates before/after dedup, stored vectors read, 2-bit-refined survivors, distinct `cf_vector_chunks` keys fetched), and centroid-graph use/fallback flags. `search` itself collects nothing; filtered queries delegate to the filtered path and leave the ANN stage fields unset.
+`Collection::search_with_ann_profile` runs the same unfiltered path as `search` and fills an `AnnSearchProfile` with per-stage timings (routing, leaf I/O, leaf scan, dedup, rerank, `DocId` resolve), counters (leaves routed/probed, candidates before/after dedup, stored vectors read, 2-bit-refined survivors, distinct `cf_slabs` `0x02` chunk keys fetched), and centroid-graph use/fallback flags. `search` itself collects nothing; filtered queries delegate to the filtered path and leave the ANN stage fields unset.
 
 ```rust
 use izzydb::AnnSearchProfile;

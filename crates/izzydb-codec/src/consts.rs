@@ -10,11 +10,17 @@ pub const TAG_STRING: u8 = 0x05;
 
 // `default` CF keyspace tags.
 pub const INTERNAL_NODE_TAG: u8 = 0x02;
+pub const NODE_SUMMARY_TAG: u8 = 0x03;
 pub const FTS_DOC_LEN_TAG: u8 = 0x05;
 pub const ATTR_COUNT_TAG: u8 = 0x06;
 pub const SEG_DELETES_TAG: u8 = 0x10;
 pub const SEG_META_TAG: u8 = 0x11;
 pub const ZONE_TAG: u8 = 0x12;
+
+// `cf_slabs` CF keyspace tags (leading byte of 9-byte keys).
+pub const SLAB_DOC_IDS_TAG: u8 = 0x01;
+pub const SLAB_VECTOR_CHUNKS_TAG: u8 = 0x02;
+pub const SLAB_OPEN_VECTORS_TAG: u8 = 0x03;
 
 pub(super) const ROW_FORMAT_V3: u8 = 0x03;
 pub(super) const ROW_FLAG_HAS_VECTOR: u8 = 0x01;

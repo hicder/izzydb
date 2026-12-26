@@ -39,7 +39,7 @@ Search results always report a `distance` where **smaller is better**, whatever 
 | `boundary_epsilon` | `0.0` | SPANN-style relative distance threshold for replica leaves (`0.35` recommended at scale; `0.0` disables). |
 | `soar_lambda` | `0.0` | SOAR orthogonality penalty weight for choosing secondary replica leaves (`1.0` recommended; `0.0` disables). |
 | `enable_rng_pruning` | `false` | SPANN RNG rule when selecting a third or later replica. |
-| `vector_storage_dtype` | `VectorStorageDtype::F32` | Stored encoding for sealed vectors in `cf_vector_chunks`: `F32` (4 B per component, exact) or `F16` (2 B per component, half precision; decodes to `f32` transparently). Open segments stay `f32` until seal. |
+| `vector_storage_dtype` | `VectorStorageDtype::F32` | Stored encoding for sealed vectors in `cf_slabs` `0x02` chunks: `F32` (4 B per component, exact) or `F16` (2 B per component, half precision; decodes to `f32` transparently). Open segments stay `f32` in `cf_slabs` `0x03` until seal. |
 | `rabitq_bits` | `1` | RaBitQ precision stored inline in leaves: `1` (1-bit Fastscan) or `2` (adds inline 1-bit extension codes that refine 1-bit survivors in memory before reranking). |
 
 For billion-scale collections use the large preset instead of hand-tuning bounds — posting-list leaves (`min/max_leaf_size` 256/1024), wider fanout (64/256, shallower tree), wider insert beam and LIRE neighborhood (`insert_beam_width = 8`, `lire_neighbor_count = 16`), and boundary/SOAR replication (`max_replicas = 3`, `boundary_epsilon = 0.35`, `soar_lambda = 1.0`, RNG pruning on). Optionally combine it with compact `f16` vector storage and 2-bit RaBitQ leaves:
@@ -52,7 +52,7 @@ let tree = TreeConfig::large_scale(96, DistanceMetric::L2Squared)
     .with_rabitq_bits(2);
 ```
 
-The defaults are `F32` vector storage and 1-bit leaves; both new options are persisted in `AnnMeta` and must be supplied again on reopen. Replicated vectors still store their stored-dtype vector once (`f32` or `f16`, in `cf_vector_chunks`); only compact quantized codes are replicated per leaf, and search deduplicates by row. Lower-level knobs are also available as builders: `with_leaf_bounds(min, max)`, `with_internal_fanout(min, max)`, `with_replication(max_replicas, boundary_epsilon, soar_lambda, enable_rng_pruning)`, `with_vector_storage_dtype(dtype)`, and `with_rabitq_bits(1 | 2)`.
+The defaults are `F32` vector storage and 1-bit leaves; both new options are persisted in `AnnMeta` and must be supplied again on reopen. Replicated vectors still store their stored-dtype vector once (`f32` or `f16`, in `cf_slabs` `0x02`); only compact quantized codes are replicated per leaf, and search deduplicates by row. Lower-level knobs are also available as builders: `with_leaf_bounds(min, max)`, `with_internal_fanout(min, max)`, `with_replication(max_replicas, boundary_epsilon, soar_lambda, enable_rng_pruning)`, `with_vector_storage_dtype(dtype)`, and `with_rabitq_bits(1 | 2)`.
 
 These are public fields; set them directly:
 

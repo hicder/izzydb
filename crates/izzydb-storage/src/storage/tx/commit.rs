@@ -6,8 +6,9 @@ use izzydb_core::config::{AttrId, NodeId, SegmentId};
 use izzydb_core::error::{Result, TreeError};
 
 use crate::codec::{
-    ATTR_COUNT_TAG, FTS_DOC_LEN_TAG, Manifest, RowView, SegPosting, SegmentState, ZONE_TAG,
-    ZoneEntry, encode_roaring_bitmap,
+    ATTR_COUNT_TAG, FTS_DOC_LEN_TAG, Manifest, RowView, SLAB_DOC_IDS_TAG, SLAB_OPEN_VECTORS_TAG,
+    SLAB_VECTOR_CHUNKS_TAG, SegPosting, SegmentState, ZONE_TAG, ZoneEntry, encode_roaring_bitmap,
+    slab_seg_range,
 };
 use crate::leaf_attrs::{LeafAttrBlockBuilder, LeafAttrView, NodeSummary};
 use crate::node::AnnMeta;
@@ -16,8 +17,7 @@ use crate::storage::batch::StorageBatch;
 use crate::storage::segments::SegmentEntry;
 use crate::storage::types::map_db_err;
 use crate::storage::{
-    CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS,
-    CF_VECTOR_CHUNKS, CF_VECTORS,
+    CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_RABITQ_CODES, CF_ROWS, CF_SLABS,
 };
 
 use super::*;
@@ -378,8 +378,8 @@ impl<'a> TxContext<'a> {
             }
         }
         for &seg in &self.sealed_vector_chunk_segs {
-            if let Some(next_seg) = seg.checked_add(1) {
-                batch.delete_range_cf(CF_VECTORS, &seg.to_be_bytes(), &next_seg.to_be_bytes());
+            if let Some((lo, hi)) = slab_seg_range(SLAB_OPEN_VECTORS_TAG, seg) {
+                batch.delete_range_cf(CF_SLABS, &lo, &hi);
             }
         }
         for (&(seg, chunk), bytes) in &self.dirty_vector_chunks {
@@ -481,12 +481,6 @@ impl<'a> TxContext<'a> {
                 None => batch.delete_fts_skip(term_id, chunk),
             }
         }
-        for (&(term_id, block), opt) in &self.dirty_fts_postings {
-            match opt {
-                Some(bytes) => batch.put_fts_posting(term_id, block, bytes),
-                None => batch.delete_fts_posting(term_id, block),
-            }
-        }
         for (&(term_id, block), opt) in &self.dirty_fts_positions {
             match opt {
                 Some(bytes) => batch.put_fts_position(term_id, block, bytes),
@@ -583,16 +577,17 @@ impl<'a> TxContext<'a> {
             if let Some(next_seg) = seg.checked_add(1) {
                 let lo = seg.to_be_bytes();
                 let hi = next_seg.to_be_bytes();
-                for cf_name in [
-                    CF_ROWS,
-                    CF_ROW_DOC_IDS,
-                    CF_VECTORS,
-                    CF_VECTOR_CHUNKS,
-                    CF_RABITQ_CODES,
-                    CF_COLUMNS,
-                    CF_BSI,
-                ] {
+                for cf_name in [CF_ROWS, CF_RABITQ_CODES, CF_COLUMNS, CF_BSI] {
                     batch.delete_range_cf(cf_name, &lo, &hi);
+                }
+                for tag in [
+                    SLAB_DOC_IDS_TAG,
+                    SLAB_VECTOR_CHUNKS_TAG,
+                    SLAB_OPEN_VECTORS_TAG,
+                ] {
+                    if let Some((slo, shi)) = slab_seg_range(tag, seg) {
+                        batch.delete_range_cf(CF_SLABS, &slo, &shi);
+                    }
                 }
                 let mut zlo = [0u8; 5];
                 zlo[0] = ZONE_TAG;

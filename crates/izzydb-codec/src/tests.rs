@@ -43,6 +43,44 @@ fn key_ordering_and_splitting() {
 }
 
 #[test]
+fn slab_and_node_summary_keys() {
+    let doc = doc_id_block_key(2, 5);
+    assert_eq!(doc.len(), 9);
+    assert_eq!(doc[0], SLAB_DOC_IDS_TAG);
+    assert_eq!(decode_doc_id_block_key(&doc).unwrap(), (2, 5));
+    assert!(doc < doc_id_block_key(2, 6));
+
+    let chunk = vector_chunk_key(2, 5);
+    assert_eq!(chunk[0], SLAB_VECTOR_CHUNKS_TAG);
+    assert_eq!(decode_vector_chunk_key(&chunk).unwrap(), (2, 5));
+
+    let row = RowId::new(7, 42);
+    let open = open_vector_key(row);
+    assert_eq!(open[0], SLAB_OPEN_VECTORS_TAG);
+    assert_eq!(decode_open_vector_key(&open).unwrap(), row);
+
+    // Leading tags keep all three keyspaces strictly ordered and non-overlapping.
+    assert!(doc_id_block_key(u32::MAX, u32::MAX) < vector_chunk_key(0, 0));
+    assert!(vector_chunk_key(u32::MAX, u32::MAX) < open_vector_key(RowId::new(0, 0)));
+
+    // Wrong tag/length rejected.
+    assert!(decode_doc_id_block_key(&chunk).is_err());
+    assert!(decode_vector_chunk_key(&open).is_err());
+    assert!(decode_open_vector_key(&doc).is_err());
+    assert!(decode_doc_id_block_key(&doc[..8]).is_err());
+
+    let (lo, hi) = slab_seg_range(SLAB_VECTOR_CHUNKS_TAG, 9).unwrap();
+    assert_eq!(lo, [SLAB_VECTOR_CHUNKS_TAG, 0, 0, 0, 9]);
+    assert_eq!(hi, [SLAB_VECTOR_CHUNKS_TAG, 0, 0, 0, 10]);
+    assert!(lo.as_slice() <= vector_chunk_key(9, 0).as_slice());
+    assert!(vector_chunk_key(9, u32::MAX).as_slice() < hi.as_slice());
+    assert!(slab_seg_range(SLAB_DOC_IDS_TAG, u32::MAX).is_none());
+
+    let node = node_summary_key(0x0102_0304);
+    assert_eq!(node, [NODE_SUMMARY_TAG, 1, 2, 3, 4]);
+}
+
+#[test]
 fn fixed_codecs_roundtrip_and_corruption() {
     let m = Manifest {
         open_segment: Some(3),

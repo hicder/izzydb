@@ -121,7 +121,7 @@ pub struct AnnSearchProfile {
     pub exact_vectors_read: usize,
     /// Number of 1-bit Fastscan survivors entering 2-bit `refine_ex1_candidate`.
     pub ex1_candidates_refined: usize,
-    /// Distinct `cf_vector_chunks` keys fetched while reranking (8-slot chunk coalescing).
+    /// Distinct `cf_slabs` 0x02 chunk keys fetched while reranking (8-slot chunk coalescing).
     pub vector_chunks_read: usize,
     /// Whether leaf routing used the centroid graph initially.
     pub used_centroid_graph: bool,

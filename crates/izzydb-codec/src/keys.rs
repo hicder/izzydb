@@ -1,6 +1,6 @@
 
 use izzydb_core::config::{
-    AttrId, RowBlock, RowId, SegmentId, SkipChunk,
+    AttrId, NodeId, RowBlock, RowId, SegmentId, SkipChunk,
     TermId,
 };
 use izzydb_core::error::{Result, TreeError};
@@ -27,51 +27,97 @@ pub fn decode_row_key(bytes: &[u8]) -> Result<RowId> {
 }
 
 #[inline]
-pub fn doc_id_block_key(seg: SegmentId, block: u32) -> [u8; 8] {
+fn slab_key(tag: u8, seg: SegmentId, sub_id: u32) -> [u8; 9] {
     let s = seg.to_be_bytes();
-    let b = block.to_be_bytes();
-    [s[0], s[1], s[2], s[3], b[0], b[1], b[2], b[3]]
+    let b = sub_id.to_be_bytes();
+    [tag, s[0], s[1], s[2], s[3], b[0], b[1], b[2], b[3]]
 }
 
+#[inline]
+fn decode_slab_key(bytes: &[u8], expected_tag: u8, name: &str) -> Result<(SegmentId, u32)> {
+    if bytes.len() != 9 {
+        return Err(TreeError::CorruptedData(format!(
+            "cf_slabs {name} expected 9 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    if bytes[0] != expected_tag {
+        return Err(TreeError::CorruptedData(format!(
+            "cf_slabs {name} expected tag {expected_tag:#04x}, got {:#04x}",
+            bytes[0]
+        )));
+    }
+    Ok((
+        SegmentId::from_be_bytes(bytes[1..5].try_into().unwrap()),
+        u32::from_be_bytes(bytes[5..9].try_into().unwrap()),
+    ))
+}
+
+/// Build a 9-byte `cf_slabs` doc-ID block key:
+/// `SLAB_DOC_IDS_TAG || seg (u32 BE) || block (u32 BE)`.
+#[inline]
+pub fn doc_id_block_key(seg: SegmentId, block: u32) -> [u8; 9] {
+    slab_key(SLAB_DOC_IDS_TAG, seg, block)
+}
+
+/// Decode a `cf_slabs` doc-ID block key into `(SegmentId, block)`.
 #[inline]
 pub fn decode_doc_id_block_key(bytes: &[u8]) -> Result<(SegmentId, u32)> {
-    if bytes.len() != 8 {
-        return Err(TreeError::CorruptedData(format!(
-            "doc_id_block_key expected 8 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    Ok((
-        u32::from_be_bytes(bytes[0..4].try_into().unwrap()),
-        u32::from_be_bytes(bytes[4..8].try_into().unwrap()),
-    ))
+    decode_slab_key(bytes, SLAB_DOC_IDS_TAG, "doc_id_block_key")
 }
 
-/// Build a `cf_vector_chunks` key: `seg (u32 BE) || chunk_idx (u32 BE)`.
+/// Build a 9-byte `cf_slabs` sealed vector-chunk key:
+/// `SLAB_VECTOR_CHUNKS_TAG || seg (u32 BE) || chunk_idx (u32 BE)`.
 #[inline]
-pub fn vector_chunk_key(seg: SegmentId, chunk: u32) -> [u8; 8] {
-    doc_id_block_key(seg, chunk)
+pub fn vector_chunk_key(seg: SegmentId, chunk: u32) -> [u8; 9] {
+    slab_key(SLAB_VECTOR_CHUNKS_TAG, seg, chunk)
 }
 
-/// Decode a `cf_vector_chunks` key into `(SegmentId, chunk_idx)`.
+/// Decode a `cf_slabs` sealed vector-chunk key into `(SegmentId, chunk_idx)`.
 #[inline]
 pub fn decode_vector_chunk_key(bytes: &[u8]) -> Result<(SegmentId, u32)> {
-    if bytes.len() != 8 {
-        return Err(TreeError::CorruptedData(format!(
-            "vector_chunk_key expected 8 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    Ok((
-        u32::from_be_bytes(bytes[0..4].try_into().unwrap()),
-        u32::from_be_bytes(bytes[4..8].try_into().unwrap()),
-    ))
+    decode_slab_key(bytes, SLAB_VECTOR_CHUNKS_TAG, "vector_chunk_key")
+}
+
+/// Build a 9-byte `cf_slabs` open-segment vector key:
+/// `SLAB_OPEN_VECTORS_TAG || row.seg (u32 BE) || row.local (u32 BE)`.
+#[inline]
+pub fn open_vector_key(row: RowId) -> [u8; 9] {
+    slab_key(SLAB_OPEN_VECTORS_TAG, row.seg(), row.local())
+}
+
+/// Decode a `cf_slabs` open-segment vector key into its [`RowId`].
+#[inline]
+pub fn decode_open_vector_key(bytes: &[u8]) -> Result<RowId> {
+    let (seg, local) = decode_slab_key(bytes, SLAB_OPEN_VECTORS_TAG, "open_vector_key")?;
+    Ok(RowId::new(seg, local))
+}
+
+/// Build the inclusive-exclusive segment range for one `cf_slabs` tag:
+/// `([tag || seg], [tag || seg + 1])`, or `None` when `seg == u32::MAX`.
+#[inline]
+pub fn slab_seg_range(tag: u8, seg: SegmentId) -> Option<([u8; 5], [u8; 5])> {
+    let next = seg.checked_add(1)?;
+    let mut lo = [tag; 5];
+    lo[1..].copy_from_slice(&seg.to_be_bytes());
+    let mut hi = [tag; 5];
+    hi[1..].copy_from_slice(&next.to_be_bytes());
+    Some((lo, hi))
+}
+
+/// Build a 5-byte `default` CF node-summary key: `NODE_SUMMARY_TAG || node_id (u32 BE)`.
+#[inline]
+pub fn node_summary_key(node_id: NodeId) -> [u8; 5] {
+    let id = node_id.to_be_bytes();
+    [NODE_SUMMARY_TAG, id[0], id[1], id[2], id[3]]
 }
 
 /// Build a `cf_rabitq_codes` key: `seg (u32 BE) || chunk_idx (u32 BE)`.
 #[inline]
 pub fn rabitq_chunk_key(seg: SegmentId, chunk: u32) -> [u8; 8] {
-    doc_id_block_key(seg, chunk)
+    let s = seg.to_be_bytes();
+    let c = chunk.to_be_bytes();
+    [s[0], s[1], s[2], s[3], c[0], c[1], c[2], c[3]]
 }
 
 /// Decode a `cf_rabitq_codes` key into `(SegmentId, chunk_idx)`.
@@ -161,7 +207,7 @@ pub fn split_posting_key_parts(key: &[u8]) -> Result<(AttrId, u8, &[u8], Segment
 }
 
 
-/// Build a 12-byte `cf_fts_postings` / `cf_fts_positions` key: `term_id BE || seg BE || block BE`.
+/// Build a 12-byte `cf_fts_positions` key: `term_id BE || seg BE || block BE`.
 #[inline]
 pub fn fts_block_key(term: TermId, seg: SegmentId, block: u32) -> [u8; 12] {
     let t = term.to_be_bytes();

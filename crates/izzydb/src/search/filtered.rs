@@ -433,7 +433,7 @@ fn push_bounded_rabitq_hit(
 }
 
 /// Brute-force score all matching rows in `rowset` using resident per-segment flat 4-bit
-/// `cf_rabitq_codes` slabs (with exact `cf_vectors` fallback for open segments), then
+/// `cf_rabitq_codes` slabs (with exact `cf_slabs` open-vector fallback), then
 /// exact-rerank top candidates.
 #[allow(clippy::too_many_arguments)]
 fn search_rabitq_rowset(

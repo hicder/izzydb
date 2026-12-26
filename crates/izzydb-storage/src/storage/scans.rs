@@ -10,7 +10,10 @@ use izzydb_core::config::{
 };
 use izzydb_core::error::{Result, TreeError};
 
-use crate::codec::{INTERNAL_NODE_TAG, decode_vector_chunk_key};
+use crate::codec::{
+    INTERNAL_NODE_TAG, SLAB_OPEN_VECTORS_TAG, SLAB_VECTOR_CHUNKS_TAG, decode_open_vector_key,
+    decode_vector_chunk_key,
+};
 use crate::node::{PackedInternalNode, PackedLeafNode, decode_f32_slice};
 use crate::vector_chunks::VectorChunkView;
 
@@ -64,24 +67,14 @@ impl Storage {
     }
 
     pub fn all_vectors(&self) -> Result<Vec<(RowId, Vec<f32>)>> {
-        let mut out = self.scan_cf(
-            CF_VECTORS,
-            |k| {
-                let arr: [u8; 8] = k.try_into().map_err(|_| {
-                    TreeError::CorruptedData(format!(
-                        "cf_vectors key expected 8 bytes, got {}",
-                        k.len()
-                    ))
-                })?;
-                Ok(RowId::from_be_bytes(arr))
-            },
-            |v| decode_f32_slice(v, self.dim),
-        )?;
-        let chunk_cf = self.cf(CF_VECTOR_CHUNKS)?;
-        for item in self.db.iterator_cf(chunk_cf, IteratorMode::Start) {
-            let (k, v) = item.map_err(map_db_err)?;
-            let (seg, chunk_idx) = decode_vector_chunk_key(&k)?;
-            let view = VectorChunkView::parse(&v, self.dim, self.vector_dtype)?;
+        let mut out = Vec::new();
+        self.visit_cf_prefix_raw(CF_SLABS, &[SLAB_OPEN_VECTORS_TAG], |k, v| {
+            out.push((decode_open_vector_key(k)?, decode_f32_slice(v, self.dim)?));
+            Ok(())
+        })?;
+        self.visit_cf_prefix_raw(CF_SLABS, &[SLAB_VECTOR_CHUNKS_TAG], |k, v| {
+            let (seg, chunk_idx) = decode_vector_chunk_key(k)?;
+            let view = VectorChunkView::parse(v, self.dim, self.vector_dtype)?;
             let base_local = chunk_idx * (VECTOR_CHUNK_SIZE as u32);
             let mut mask = view.mask();
             while mask != 0 {
@@ -93,7 +86,8 @@ impl Storage {
                     vb.decode_f32(self.dim)?,
                 ));
             }
-        }
+            Ok(())
+        })?;
         Ok(out)
     }
 
@@ -114,6 +108,27 @@ impl Storage {
         let cf = self.cf(cf_name)?;
         for item in self.db.iterator_cf(cf, IteratorMode::Start) {
             let (k, v) = item.map_err(map_db_err)?;
+            visit(&k, &v)?;
+        }
+        Ok(())
+    }
+
+    /// Prefix-bounded raw visitor over `cf_name` (passes full keys, including `prefix`).
+    pub fn visit_cf_prefix_raw(
+        &self,
+        cf_name: &str,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let cf = self.cf(cf_name)?;
+        let iter = self
+            .db
+            .iterator_cf(cf, IteratorMode::From(prefix, rocksdb::Direction::Forward));
+        for item in iter {
+            let (k, v) = item.map_err(map_db_err)?;
+            if !k.starts_with(prefix) {
+                break;
+            }
             visit(&k, &v)?;
         }
         Ok(())

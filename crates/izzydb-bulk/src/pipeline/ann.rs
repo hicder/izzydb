@@ -12,7 +12,7 @@ use izzydb::rabitq::RabitqQuantizer;
 use izzydb::schema::CollectionSchema;
 use izzydb::leaf_attrs::{LeafAttrBlockBuilder, LeafAttrSpec, LeafAttrView, NodeSummary};
 use izzydb::storage::{
-    CF_LEAF_ENTRIES, CF_NODE_SUMMARIES, cf_options_for, default_sst_block_cache, node_key,
+    CF_LEAF_ENTRIES, cf_options_for, default_sst_block_cache, node_key,
 };
 
 use crate::common::parquet_reader::{MappedFile, decode_staged_doc};
@@ -97,16 +97,16 @@ fn flush_leaf_pack_batch<'v, R: Fn(&VecEntry) -> &'v [f32] + Sync>(
     Ok(())
 }
 
-/// SST files emitted for leaves and node summaries.
+/// SST files emitted for leaves plus encoded node summaries for the `default` CF.
 ///
 /// ```text
-/// LeafEmitOutput { leaf_ssts, summary_ssts }
+/// LeafEmitOutput { leaf_ssts, summaries: [(node_id, NodeSummary::encode()), ..] }
 /// ```
 pub(super) struct LeafEmitOutput {
     /// `cf_leaf_entries` SST parts.
     pub leaf_ssts: Vec<SstFileInfo>,
-    /// `cf_node_summaries` SST parts.
-    pub summary_ssts: Vec<SstFileInfo>,
+    /// Sorted `(NodeId, encoded NodeSummary)` pairs to emit into `default[0x03]`.
+    pub summaries: Vec<(izzydb::config::NodeId, Vec<u8>)>,
 }
 
 fn leaf_attr_specs(schema: &CollectionSchema) -> Vec<LeafAttrSpec> {
@@ -410,7 +410,7 @@ pub(super) fn emit_ann_leaf_ssts(
         leaf_ssts.extend(collected);
     }
 
-    let mut summary_ssts = Vec::new();
+    let mut encoded_summaries = Vec::new();
     if !summaries.is_empty() {
         let mut internals: Vec<&(izzydb::config::NodeId, izzydb::node::PackedInternalNode)> =
             tree.internal_nodes.iter().collect();
@@ -430,24 +430,16 @@ pub(super) fn emit_ann_leaf_ssts(
             summaries.insert(*nid, summary);
         }
 
-        let summary_opts = cf_options_for(CF_NODE_SUMMARIES, &block_cache)?;
-        let mut summary_sink = SstSink::new(
-            bundle_dir.to_path_buf(),
-            CF_NODE_SUMMARIES,
-            &summary_opts,
-            target_sst_bytes,
-            format!("{CF_NODE_SUMMARIES}/part-00"),
-        );
         let mut ids: Vec<izzydb::config::NodeId> = summaries.keys().copied().collect();
         ids.sort_unstable();
+        encoded_summaries.reserve(ids.len());
         for id in ids {
-            summary_sink.put(&node_key(id), &summaries[&id].encode())?;
+            encoded_summaries.push((id, summaries[&id].encode()));
         }
-        summary_ssts = summary_sink.finish()?;
     }
 
     Ok(LeafEmitOutput {
         leaf_ssts,
-        summary_ssts,
+        summaries: encoded_summaries,
     })
 }

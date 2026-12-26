@@ -17,13 +17,28 @@ pub(super) type FilterHandles<'a> = &'a Arc<RwLock<Arc<RoaringBitmap>>>;
 pub(super) enum OrphanFilterKind {
     DefaultCf,
     LeadingSeg,
+    TaggedLeadingSeg,
     AttrPostings,
     FtsTermSeg,
 }
 
+/// Compaction filter that drops keys belonging to retired segments.
+///
+/// Used by segment-scoped column families (and segment-keyed tags in the `default` CF) so
+/// RocksDB compaction reclaims orphaned keys left behind after segments are dropped, without
+/// relying on explicit range deletes for every keyspace.
+///
+/// ```text
+/// cf_slabs key [0x02 || seg=7 (4 B BE) || chunk=0 (4 B BE)], dropped={7}, kind=TaggedLeadingSeg
+///   => Decision::Remove
+/// cf_rows key [seg=7 (4 B BE) || local=0 (4 B BE)], dropped={7}, kind=LeadingSeg
+///   => Decision::Remove
+/// ```
 pub(super) struct OrphanCompactionFilter {
-    kind: OrphanFilterKind,
-    dropped: Arc<RoaringBitmap>,
+    /// Selects the key layout used to locate the segment ID in each key.
+    pub(super) kind: OrphanFilterKind,
+    /// Retired segment IDs whose remaining keys should be removed during compaction.
+    pub(super) dropped: Arc<RoaringBitmap>,
 }
 
 impl CompactionFilter for OrphanCompactionFilter {
@@ -34,6 +49,12 @@ impl CompactionFilter for OrphanCompactionFilter {
                     && self
                         .dropped
                         .contains(SegmentId::from_be_bytes([key[0], key[1], key[2], key[3]]))
+            }
+            OrphanFilterKind::TaggedLeadingSeg => {
+                key.len() >= 5
+                    && self
+                        .dropped
+                        .contains(SegmentId::from_be_bytes([key[1], key[2], key[3], key[4]]))
             }
             OrphanFilterKind::AttrPostings => split_posting_key(key)
                 .map(|(_, seg)| self.dropped.contains(seg))

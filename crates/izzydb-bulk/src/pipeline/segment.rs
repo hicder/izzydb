@@ -25,8 +25,8 @@ use izzydb::rabitq::{EncodeScratch, RabitqQuantizer};
 use izzydb::schema::{AttributeType, AttributeValue, CollectionSchema, FullTextSearchConfig};
 use izzydb::storage::{
     CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_FTS_POSITIONS,
-    CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_RABITQ_CODES, CF_ROW_DOC_IDS, CF_ROWS,
-    CF_VECTOR_CHUNKS, cf_options_for, default_sst_block_cache, doc_key,
+    CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_RABITQ_CODES, CF_ROWS, CF_SLABS,
+    cf_options_for, default_sst_block_cache, doc_key,
 };
 use izzydb_storage::{RabitqChunkBuilder, VectorChunkBuilder};
 use izzydb_storage::column::{ColumnBlockBuilder, StringChunkColumnBuilder};
@@ -204,9 +204,8 @@ pub fn emit_segment_range_ssts(
         None
     };
     let rows_opts = cf_options_for(CF_ROWS, &block_cache)?;
-    let vec_chunks_opts = cf_options_for(CF_VECTOR_CHUNKS, &block_cache)?;
+    let slabs_opts = cf_options_for(CF_SLABS, &block_cache)?;
     let rabitq_chunks_opts = cf_options_for(CF_RABITQ_CODES, &block_cache)?;
-    let doc_ids_opts = cf_options_for(CF_ROW_DOC_IDS, &block_cache)?;
     let cols_opts = cf_options_for(CF_COLUMNS, &block_cache)?;
     let bsi_opts = cf_options_for(CF_BSI, &block_cache)?;
 
@@ -232,10 +231,10 @@ pub fn emit_segment_range_ssts(
                 let mut vec_chunks_sink = if has_vectors {
                     Some(SstSink::new(
                         bundle_dir.to_path_buf(),
-                        CF_VECTOR_CHUNKS,
-                        &vec_chunks_opts,
+                        CF_SLABS,
+                        &slabs_opts,
                         target_sst_bytes,
-                        format!("{CF_VECTOR_CHUNKS}/part-{w_idx:02}"),
+                        format!("{CF_SLABS}/vec-chunks-part-{w_idx:02}"),
                     ))
                 } else {
                     None
@@ -253,10 +252,10 @@ pub fn emit_segment_range_ssts(
                 };
                 let mut doc_ids_sink = SstSink::new(
                     bundle_dir.to_path_buf(),
-                    CF_ROW_DOC_IDS,
-                    &doc_ids_opts,
+                    CF_SLABS,
+                    &slabs_opts,
                     target_sst_bytes,
-                    format!("{CF_ROW_DOC_IDS}/part-{w_idx:02}"),
+                    format!("{CF_SLABS}/doc-ids-part-{w_idx:02}"),
                 );
                 let mut cols_sink = if !col_attrs.is_empty() {
                     Some(SstSink::new(
@@ -740,6 +739,8 @@ pub fn emit_segment_range_ssts(
     let mut zones = Vec::new();
     let mut doc_len_blocks = Vec::new();
     let mut merged_fts_stats: BTreeMap<AttrId, AttrFtsStats> = BTreeMap::new();
+    let mut slabs_doc_ids_ssts: Vec<SstFileInfo> = Vec::new();
+    let mut slabs_vec_chunks_ssts: Vec<SstFileInfo> = Vec::new();
 
     for w in worker_results {
         if !w.rows_ssts.is_empty() {
@@ -748,23 +749,13 @@ pub fn emit_segment_range_ssts(
                 .or_default()
                 .extend(w.rows_ssts);
         }
-        if !w.vec_chunks_ssts.is_empty() {
-            cf_files
-                .entry(CF_VECTOR_CHUNKS.to_owned())
-                .or_default()
-                .extend(w.vec_chunks_ssts);
-        }
+        slabs_doc_ids_ssts.extend(w.doc_ids_ssts);
+        slabs_vec_chunks_ssts.extend(w.vec_chunks_ssts);
         if !w.rabitq_chunks_ssts.is_empty() {
             cf_files
                 .entry(CF_RABITQ_CODES.to_owned())
                 .or_default()
                 .extend(w.rabitq_chunks_ssts);
-        }
-        if !w.doc_ids_ssts.is_empty() {
-            cf_files
-                .entry(CF_ROW_DOC_IDS.to_owned())
-                .or_default()
-                .extend(w.doc_ids_ssts);
         }
         if !w.cols_ssts.is_empty() {
             cf_files
@@ -786,6 +777,12 @@ pub fn emit_segment_range_ssts(
             entry.doc_count += st.doc_count;
             entry.total_tokens += st.total_tokens;
         }
+    }
+    // Keep `cf_slabs` SSTs ordered by tag: all 0x01 doc-ID parts before all 0x02
+    // vector-chunk parts, each group ascending by segment.
+    slabs_doc_ids_ssts.extend(slabs_vec_chunks_ssts);
+    if !slabs_doc_ids_ssts.is_empty() {
+        cf_files.insert(CF_SLABS.to_owned(), slabs_doc_ids_ssts);
     }
 
     if let Some(sorter) = id_map_sorter {

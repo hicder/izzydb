@@ -36,7 +36,7 @@ struct OutOfLineState<'a> {
 /// or inline posting block, iterating in global [`RowBlock`] order across all (or a range of) segments.
 ///
 /// Serves both skip bounds and compact posting payloads directly from the active chunk buffer
-/// without separate `cf_fts_postings` iterator lookups.
+/// without separate out-of-line posting lookups.
 ///
 /// ```text
 /// let mut cur = RocksSkipCursor::open_out_of_line_range(&db, term_id, 0, 16)?;

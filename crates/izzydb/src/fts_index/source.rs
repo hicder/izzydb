@@ -277,10 +277,13 @@ impl FtsPostingSource for StorageFtsSource<'_> {
 
     fn get_posting_block<'a>(
         &'a self,
-        term_id: TermId,
-        block_id: RowBlock,
+        _term_id: TermId,
+        _block_id: RowBlock,
     ) -> Result<Option<Self::PostingGuard<'a>>> {
-        self.storage.get_fts_posting_pinned(term_id, block_id)
+        // FTS v4 carries postings inline in `cf_fts_skips` chunks and rare-term
+        // `TermRecord`s, so `RocksSkipCursor::current_posting_encoded` always serves
+        // payloads and there is no out-of-line posting block family.
+        Ok(None)
     }
 
     fn open_doc_len_cursor<'a>(&'a self, attr_id: AttrId) -> Result<Self::DocLenCursor<'a>> {
