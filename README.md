@@ -1,4 +1,11 @@
-# 🧭 IzzyDB
+<h1 align="center">🧭 IzzyDB</h1>
+
+<p align="center">
+    <a href="https://github.com/hicder/izzydb/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hicder/izzydb/ci.yml?branch=master&label=build&style=flat-square" alt="Build status"></a>
+    <a href="docs/guide/README.md"><img src="https://img.shields.io/badge/Docs-User%20Guide-success?style=flat-square" alt="User Guide"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/hicder/izzydb?style=flat-square" alt="Apache 2.0 License"></a>
+    <a href="docs/plans/"><img src="https://img.shields.io/badge/Roadmap-2026-bc1439?style=flat-square" alt="Roadmap 2026"></a>
+</p>
 
 > 🗂️ An embedded, RocksDB-backed **hybrid search engine in Rust**. Keep vectors, full-text indexes, and typed attributes in one persistent library — no server required — and query them together. ✨
 
