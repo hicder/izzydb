@@ -60,7 +60,7 @@ Docs: `docs/guide/` (numbered user guide, index in `docs/guide/README.md`), `doc
 ## Build, test, lint
 
 ```text
-cargo build --workspace --all-targets --locked   # what CI runs (Linux + macOS)
+cargo build --workspace --all-targets --locked   # what CI runs (Linux)
 cargo test --workspace --locked                  # what CI runs
 cargo test -p izzydb --test group_by_tests       # one integration test file
 cargo clippy --workspace --all-targets           # must be clean (see Clippy above)
