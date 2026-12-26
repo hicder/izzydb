@@ -4,7 +4,7 @@
 
 A collection is a RocksDB directory (`CURRENT`, `MANIFEST`, `.sst` files, `.log` WALs). Treat it as opaque: back it up while closed or via RocksDB checkpoints.
 
-The current ANN/storage format uses compact Fastscan v5 leaves (`LEAF_FORMAT_VERSION = 5`), 61-byte `AnnMeta` (`rabitq_bits` and `vector_dtype`), and 8-slot `cf_vector_chunks` (`f32` or `f16`). Opening a database written with legacy v3/v4 leaves, 51/60-byte `AnnMeta`, or old vector-chunk formats fails with `TreeError::CorruptedData`; rebuild or re-import it (see [Breaking Changes](../../README.md#breaking-changes-v3-segmented-storage)).
+The current ANN/storage format uses compact Fastscan v5 leaves (`LEAF_FORMAT_VERSION = 5`), 61-byte `AnnMeta` (`rabitq_bits` and `vector_dtype`), and 8-slot `cf_vector_chunks` (`f32` or `f16`). Opening a database written with legacy v3/v4 leaves, 51/60-byte `AnnMeta`, or old vector-chunk formats fails with `TreeError::CorruptedData`; rebuild or re-import it.
 
 ## Opening, closing, and concurrency
 

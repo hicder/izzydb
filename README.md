@@ -314,15 +314,6 @@ You can also split SST generation and ingestion across machines with `build_ssts
 - 🚀 [ANN Latency Optimization](docs/perf/2026-11-20-latency-optimization.md) — packed node blobs, internal node cache, single-FWHT query path, and SIMD RaBitQ scoring.
 - 🪄 [SIMD Block-Max MAXSCORE](docs/perf/2026-11-21-simd-maxscore.md) — out-of-line `DocLenBlock`, v2 TF-only Sparse/Dense posting blocks, `min_dl_over_tf` bounds, and runtime-dispatched FTS SIMD kernels.
 
-## 🚨 Breaking Changes (v3 Segmented Storage)
-
-- ⚠️ **On-disk format incompatible with v2:** databases must be recreated or re-imported.
-- 🌿 **ANN leaf v5 (compact Fastscan) & `AnnMeta` v3:** new writes use `LEAF_FORMAT_VERSION = 5` with segment-run/raw `row_ids`, `f16` (with `f32` fallback) factors/centroids, no stored popcounts, and optional inline 2-bit `ex_codes`; `AnnMeta` is 61 bytes (`vector_dtype`, `rabitq_bits` `1|2`). `VECTOR_CHUNK_SIZE = 8` with `f32`/`f16` storage and 4 KiB `cf_vector_chunks` blocks. Legacy v3/v4 leaves, 51/60-byte metadata, and old vector-chunk formats are rejected (rebuild collections).
-- 🧊 **Optional embeddings & vectorless collections:** `Collection::upsert` and `Document.embedding` take/return `Option` embeddings (`Some(&vec)` / `Option<Vec<f32>>`); use `CollectionConfig::without_vectors()` and `BulkImportConfig::new_vectorless` when vectors are omitted.
-- 🎛️ **Search tuning knob:** `SearchOptions::with_exhaustive_cluster_threshold` is replaced by `SearchOptions::with_exact_scan_threshold` (default `4_096` vector rows).
-- 🖥️ **Bulk CLI subcommands:** `izzydb-import` now takes a subcommand: `izzydb-import import`, `izzydb-import append`, or `izzydb-import columns`.
-- 🧩 **`ClusteringTree` standalone role:** collection APIs live on `Collection` and ANN indexing is coordinated internally as a secondary index over `RowId`s; `ClusteringTree` remains available as a standalone low-level ANN wrapper.
-
 ## 🧪 Tests & Benchmarks
 
 ```bash
