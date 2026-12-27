@@ -6,9 +6,10 @@ use izzydb_core::config::{AttrId, NodeId, SegmentId};
 use izzydb_core::error::{Result, TreeError};
 
 use crate::codec::{
-    ATTR_COUNT_TAG, FTS_DOC_LEN_TAG, Manifest, RowView, SLAB_DOC_IDS_TAG, SLAB_OPEN_VECTORS_TAG,
-    SLAB_VECTOR_CHUNKS_TAG, SegPosting, SegmentState, ZONE_TAG, ZoneEntry, encode_roaring_bitmap,
-    slab_seg_range,
+    ATTR_COUNT_TAG, FTS_DOC_LEN_TAG, Manifest, REC_BSI_TAG, REC_ROW_TAG, RowView,
+    SLAB_DOC_IDS_TAG, SLAB_OPEN_VECTORS_TAG, SLAB_RABITQ_CODES_TAG, SLAB_VECTOR_CHUNKS_TAG,
+    SegPosting, SegmentState, ZONE_TAG, ZoneEntry, encode_roaring_bitmap, slab_seg_range,
+    tagged_seg_range,
 };
 use crate::leaf_attrs::{LeafAttrBlockBuilder, LeafAttrView, NodeSummary};
 use crate::node::AnnMeta;
@@ -16,9 +17,7 @@ use crate::node::AnnMeta;
 use crate::storage::batch::StorageBatch;
 use crate::storage::segments::SegmentEntry;
 use crate::storage::types::map_db_err;
-use crate::storage::{
-    CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_RABITQ_CODES, CF_ROWS, CF_SLABS,
-};
+use crate::storage::{CF_COLUMNS, CF_RECORDS, CF_SLABS};
 
 use super::*;
 
@@ -394,8 +393,6 @@ impl<'a> TxContext<'a> {
         if !self.dirty_postings.is_empty() {
             let keys: Vec<Vec<u8>> = self.dirty_postings.keys().cloned().collect();
             let existing = self.storage.multi_get_attr_posting_slices(&keys)?;
-            let cf = self.storage.cf(CF_ATTR_POSTINGS)?;
-            let _ = cf;
             for ((key, delta_bm), opt_slice) in self.dirty_postings.iter().zip(existing) {
                 let mut merged = match opt_slice {
                     Some(slice) => SegPosting::decode(&slice)?,
@@ -577,13 +574,17 @@ impl<'a> TxContext<'a> {
             if let Some(next_seg) = seg.checked_add(1) {
                 let lo = seg.to_be_bytes();
                 let hi = next_seg.to_be_bytes();
-                for cf_name in [CF_ROWS, CF_RABITQ_CODES, CF_COLUMNS, CF_BSI] {
-                    batch.delete_range_cf(cf_name, &lo, &hi);
+                batch.delete_range_cf(CF_COLUMNS, &lo, &hi);
+                for tag in [REC_ROW_TAG, REC_BSI_TAG] {
+                    if let Some((rlo, rhi)) = tagged_seg_range(tag, seg) {
+                        batch.delete_range_cf(CF_RECORDS, &rlo, &rhi);
+                    }
                 }
                 for tag in [
                     SLAB_DOC_IDS_TAG,
                     SLAB_VECTOR_CHUNKS_TAG,
                     SLAB_OPEN_VECTORS_TAG,
+                    SLAB_RABITQ_CODES_TAG,
                 ] {
                     if let Some((slo, shi)) = slab_seg_range(tag, seg) {
                         batch.delete_range_cf(CF_SLABS, &slo, &shi);

@@ -17,7 +17,7 @@ pub struct Bm25Result {
     pub score: f32,
 }
 
-/// Cursor over a single term's Block-Max skip summary (`cf_fts_skips` or inline `TermRecord`)
+/// Cursor over a single term's Block-Max skip summary (`cf_postings 0x02` or inline `TermRecord`)
 /// sorted by ascending `RowBlock`.
 pub trait FtsSkipCursor {
     fn current_block_id(&self) -> Option<RowBlock>;

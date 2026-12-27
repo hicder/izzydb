@@ -65,7 +65,7 @@ impl SkipBlockLayout {
     }
 }
 
-/// Zero-copy view over an encoded [`SkipBlock`] in `cf_fts_skips`.
+/// Zero-copy view over an encoded [`SkipBlock`] in `cf_postings 0x02`.
 #[derive(Debug, Clone, Copy)]
 pub struct SkipBlockView<'a> {
     pub width: IntWidth,
@@ -109,7 +109,7 @@ impl<'a> SkipBlockView<'a> {
     }
 }
 
-/// Mutable 256-block Block-Max skip summary chunk for `cf_fts_skips`.
+/// Mutable 256-block Block-Max skip summary chunk for `cf_postings 0x02`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SkipBlock {
     pub rel_block_ids: Vec<u8>,

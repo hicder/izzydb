@@ -27,7 +27,7 @@ A fixed 256-slot block geometry aligns storage, caching, and SIMD execution arou
 1. **Compact 256-bit masks (`[u64; 4]`, 32 bytes):** Presence bitmaps, filter masks, touched-slot sets, and candidate hit masks all share the same four `u64` words. Bitwise set operations (`&`, `|`), popcount checks, and SIMD predicate comparisons map 1-to-1 onto 256 slots.
 2. **L1-resident working buffers (`[f32; 256]`, 1 KiB each):** Both the per-block score accumulator (`scores`) and precomputed document-length normalization array (`dl_norm`) fit in 1 KiB on the stack—16 AVX-512 vectors, 32 AVX2 vectors, or 64 NEON vectors.
 3. **Out-of-line document lengths in `default`:** Document lengths (`dl`) depend only on `(attr_id, block_id)`, not on individual query terms. Storing them once per block eliminates `dl` duplication from every term's posting block and lets all query terms on the same attribute share one SIMD-computed `dl_norm` array.
-4. **Unified skip + posting chunks (`cf_fts_skips` `FtsChunk` v4) + inline rare terms:** Block-Max upper bounds `(max_tf, min_dl_over_tf)` and compact `TfEncoding` posting payloads for up to 256 posting blocks are packed together into a single `FtsChunk` KV in `cf_fts_skips`. `RocksSkipCursor` evaluates skip bounds directly from the chunk header and decodes surviving blocks from the same in-memory chunk buffer with zero out-of-line posting lookups. Single-block rare terms (`doc_freq <= 8`) inline their standalone v3 posting block directly inside `cf_fts_terms` (`TermRecord`).
+4. **Unified skip + posting chunks (`cf_postings` `0x02` `FtsChunk` v4) + inline rare terms:** Block-Max upper bounds `(max_tf, min_dl_over_tf)` and compact `TfEncoding` posting payloads for up to 256 posting blocks are packed together into a single `FtsChunk` KV in `cf_postings` `0x02`. `RocksSkipCursor` evaluates skip bounds directly from the chunk header and decodes surviving blocks from the same in-memory chunk buffer with zero out-of-line posting lookups. Single-block rare terms (`doc_freq <= 8`) inline their standalone v3 posting block directly inside `default` `0x21` (`TermRecord`).
 
 ---
 
@@ -35,12 +35,12 @@ A fixed 256-slot block geometry aligns storage, caching, and SIMD execution arou
 
 ### 2.1 RocksDB Column Families & Keys
 
-Block-Max MAXSCORE reads from `cf_fts_terms`, `cf_fts_skips`, FTS document lengths in `default` (`default[0x05]`), `default[b"\x01fts_meta"]` for `doc_count`/`total_tokens`, `SegmentTableSnapshot` for liveness masking, and `cf_slabs` `0x01` doc-ID blocks to resolve `RowId -> DocId`:
+Block-Max MAXSCORE reads from `default` `0x21` FTS terms, `cf_postings` `0x02` FTS skip chunks, FTS document lengths in `default` (`default[0x05]`), `default[b"\x01fts_meta"]` for `doc_count`/`total_tokens`, `SegmentTableSnapshot` for liveness masking, and `cf_slabs` `0x01` doc-ID blocks to resolve `RowId -> DocId`:
 
-| Column Family | Key Format | Value Format | Access & Caching Pattern |
+| Column Family / Tag | Key Format | Value Format | Access & Caching Pattern |
 |---|---|---|---|
-| `cf_fts_terms` | `attr_id` (`u16` BE) \|\| `token_utf8` | `TermRecord` v4 (`term_id`, `TermStats`, optional inline v3 block with `(seg, block)`) | Sorted `batched_multi_get_cf` (or 2-byte prefix scan for `last_as_prefix`) |
-| `cf_fts_skips` | `term_id` BE \|\| `seg` BE \|\| `chunk` BE (12 B) | `FtsChunk` v4 (chunked skip bounds + compact posting payloads for up to 256 blocks) | Uncompressed CF, 4 B prefix extractor (`term_id`), no Bloom filter; `RocksSkipCursor` |
+| `default` `0x21` | `FTS_TERM_TAG` \|\| `attr_id` (`u16` BE) \|\| `token_utf8` | `TermRecord` v4 (`term_id`, `TermStats`, optional inline v3 block with `(seg, block)`) | Sorted `batched_multi_get` (or tagged prefix scan with explicit upper bound for `last_as_prefix`) |
+| `cf_postings` `0x02` | `POSTING_FTS_SKIP_TAG` \|\| `term_id` BE \|\| `seg` BE \|\| `chunk` BE (13 B) | `FtsChunk` v4 (chunked skip bounds + compact posting payloads for up to 256 blocks) | Uncompressed CF, Bloom 10 bpk (whole-key), two-level partitioned index/filter, no prefix extractor; `RocksSkipCursor` uses explicit upper bounds |
 | FTS document lengths in `default` | `0x05` \|\| `attr_id` BE \|\| `seg` BE \|\| `block` BE (11 B) | `DocLenBlock` (260 / 516 / 1,028 B) | Lazily loaded per `attr_id` into `Storage::fts_doc_lens_cache` |
 | `cf_slabs` `0x01` | `0x01` \|\| `seg` BE \|\| `block` BE (9 B) | `[u64; 256]` LE `DocId`s (2,048 B) | FIFO cached in `Storage::doc_id_block_cache` (16,384 blocks / 32 MiB) |
 
@@ -67,19 +67,19 @@ Compact v4 chunk-embedded posting payloads additionally support sub-byte TF enco
 
 All multi-byte integers inside packed blocks are **little-endian**, matching `x86_64` and `aarch64` host endianness so SIMD kernels can load raw byte slices directly into vector registers without byte-swapping.
 
-### 2.3 `TermRecord` (`cf_fts_terms`)
+### 2.3 `TermRecord` (`default` `0x21`)
 
 21-byte fixed header (`TERM_RECORD_HEADER_LEN = 21`) with optional inline standalone v3 posting block for single-`(seg, block)` rare terms (`doc_freq <= INLINE_TERM_MAX_DF = 8`):
 
 | Offset | Size | Field | Type | Meaning |
 |---:|---:|---|---|---|
-| `0` | 4 | `term_id` | `u32` LE | Monotonic numeric `TermId` indexing `cf_fts_skips`/`cf_fts_positions` |
+| `0` | 4 | `term_id` | `u32` LE | Monotonic numeric `TermId` indexing `cf_postings` `0x02` / `cf_records` `0x03` |
 | `4` | 8 | `stats.doc_freq` | `u64` LE | Live documents containing this term |
 | `12` | 4 | `stats.max_tf` | `u32` LE | Maximum term frequency across all postings of this term |
 | `16` | 4 | `stats.min_dl_over_tf` | `f32` LE | Sound lower bound on `dl / tf` across all postings (`>= 0.0`, non-NaN; `f32::INFINITY` when empty) |
-| `20` | 1 | `flags` | `u8` | `0x00`: out-of-line in `cf_fts_skips` (`FtsChunk` v4); `0x01`: inline `seg: u32 LE \|\| block: u32 LE \|\| v3 PackedPostingBlock` follows byte `20` |
+| `20` | 1 | `flags` | `u8` | `0x00`: out-of-line in `cf_postings` `0x02` (`FtsChunk` v4); `0x01`: inline `seg: u32 LE \|\| block: u32 LE \|\| v3 PackedPostingBlock` follows byte `20` |
 
-### 2.4 `FtsChunk` v4 (`cf_fts_skips`)
+### 2.4 `FtsChunk` v4 (`cf_postings` `0x02`)
 
 Unified per-chunk skip + compact posting container covering up to `FTS_SKIP_CHUNK_SIZE = 256` active posting blocks per KV (`chunk_id = block_id >> 8`):
 
@@ -218,8 +218,8 @@ All 256-slot kernels live in [`crates/izzydb-fts/src/simd/mod.rs`](../../crates/
 
 ```text
   Compile RankBy -> CompiledPlan (clauses sorted ascending by global term_max)
-    • multi_get_term_records (cf_fts_terms) + shard over segment_ranges when eligible
-    • open_skip_cursors[_in_range] (cf_fts_skips FtsChunk v4 / inline TermRecord)
+    • multi_get_term_records (default 0x21) + shard over segment_ranges when eligible
+    • open_skip_cursors[_in_range] (cf_postings 0x02 FtsChunk v4 / inline TermRecord)
         │
         ▼
   Next RowBlock = (seg, block) = min(essential cursors [essential_start..])

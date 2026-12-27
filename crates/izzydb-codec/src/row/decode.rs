@@ -11,20 +11,20 @@ pub(super) fn decode_payload_value(kind: u8, payload: &[u8]) -> Result<Attribute
     match kind {
         ROW_VAL_NULL => {
             if !payload.is_empty() {
-                return Err(TreeError::CorruptedData("cf_rows null non-empty".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 null non-empty".into()));
             }
             Ok(AttributeValue::Null)
         }
         ROW_VAL_BOOL => {
             if payload.len() != 1 {
-                return Err(TreeError::CorruptedData("cf_rows bool truncated".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 bool truncated".into()));
             }
             let b = match payload[0] {
                 0 => false,
                 1 => true,
                 other => {
                     return Err(TreeError::CorruptedData(format!(
-                        "invalid bool byte in cf_rows: {other}"
+                        "invalid bool byte in cf_records 0x01: {other}"
                     )));
                 }
             };
@@ -32,7 +32,7 @@ pub(super) fn decode_payload_value(kind: u8, payload: &[u8]) -> Result<Attribute
         }
         ROW_VAL_INT => {
             if payload.len() != 8 {
-                return Err(TreeError::CorruptedData("cf_rows i64 truncated".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 i64 truncated".into()));
             }
             Ok(AttributeValue::Int(i64::from_le_bytes(
                 payload.try_into().unwrap(),
@@ -40,7 +40,7 @@ pub(super) fn decode_payload_value(kind: u8, payload: &[u8]) -> Result<Attribute
         }
         ROW_VAL_UINT => {
             if payload.len() != 8 {
-                return Err(TreeError::CorruptedData("cf_rows u64 truncated".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 u64 truncated".into()));
             }
             Ok(AttributeValue::Uint(u64::from_le_bytes(
                 payload.try_into().unwrap(),
@@ -48,7 +48,7 @@ pub(super) fn decode_payload_value(kind: u8, payload: &[u8]) -> Result<Attribute
         }
         ROW_VAL_FLOAT => {
             if payload.len() != 8 {
-                return Err(TreeError::CorruptedData("cf_rows f64 truncated".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 f64 truncated".into()));
             }
             Ok(AttributeValue::Float(f64::from_le_bytes(
                 payload.try_into().unwrap(),
@@ -56,25 +56,25 @@ pub(super) fn decode_payload_value(kind: u8, payload: &[u8]) -> Result<Attribute
         }
         ROW_VAL_STRING => {
             let s = std::str::from_utf8(payload)
-                .map_err(|e| TreeError::CorruptedData(format!("invalid utf8 in cf_rows: {e}")))?
+                .map_err(|e| TreeError::CorruptedData(format!("invalid utf8 in cf_records 0x01: {e}")))?
                 .to_owned();
             Ok(AttributeValue::String(s))
         }
         ROW_VAL_STRING_ARRAY => {
             let mut r = ByteReader::new(payload);
-            let len = r.read_u32_le("cf_rows string array len")? as usize;
+            let len = r.read_u32_le("cf_records 0x01 string array len")? as usize;
             let mut arr = Vec::with_capacity(len);
             for _ in 0..len {
-                arr.push(r.read_len_prefixed_str("cf_rows string elem")?);
+                arr.push(r.read_len_prefixed_str("cf_records 0x01 string elem")?);
             }
-            r.expect_eof("cf_rows string array")?;
+            r.expect_eof("cf_records 0x01 string array")?;
             Ok(AttributeValue::StringArray(arr))
         }
         ROW_VAL_INT_ARRAY => {
             let mut r = ByteReader::new(payload);
-            let len = r.read_u32_le("cf_rows int array len")? as usize;
-            let body = r.read_bytes(len * 8, "cf_rows int array")?;
-            r.expect_eof("cf_rows int array")?;
+            let len = r.read_u32_le("cf_records 0x01 int array len")? as usize;
+            let body = r.read_bytes(len * 8, "cf_records 0x01 int array")?;
+            r.expect_eof("cf_records 0x01 int array")?;
             let arr = body
                 .as_chunks::<8>()
                 .0
@@ -85,9 +85,9 @@ pub(super) fn decode_payload_value(kind: u8, payload: &[u8]) -> Result<Attribute
         }
         ROW_VAL_UINT_ARRAY => {
             let mut r = ByteReader::new(payload);
-            let len = r.read_u32_le("cf_rows uint array len")? as usize;
-            let body = r.read_bytes(len * 8, "cf_rows uint array")?;
-            r.expect_eof("cf_rows uint array")?;
+            let len = r.read_u32_le("cf_records 0x01 uint array len")? as usize;
+            let body = r.read_bytes(len * 8, "cf_records 0x01 uint array")?;
+            r.expect_eof("cf_records 0x01 uint array")?;
             let arr = body
                 .as_chunks::<8>()
                 .0
@@ -97,7 +97,7 @@ pub(super) fn decode_payload_value(kind: u8, payload: &[u8]) -> Result<Attribute
             Ok(AttributeValue::UintArray(arr))
         }
         other => Err(TreeError::CorruptedData(format!(
-            "unknown cf_rows value kind: {other}"
+            "unknown cf_records 0x01 value kind: {other}"
         ))),
     }
 }
@@ -109,7 +109,7 @@ pub fn decode_row_entries(bytes: &[u8]) -> Result<Vec<(AttrId, AttributeValue)>>
         let (attr_id, kind, start, end) = view.dir_entry(idx);
         if end < start || end > bytes.len() {
             return Err(TreeError::CorruptedData(
-                "cf_rows directory offset out of bounds".into(),
+                "cf_records 0x01 directory offset out of bounds".into(),
             ));
         }
         let val = decode_payload_value(kind, &bytes[start..end])?;
@@ -123,7 +123,7 @@ pub fn decode_row_attributes(schema: &CollectionSchema, bytes: &[u8]) -> Result<
     let mut map = Attributes::new();
     for (attr_id, val) in entries {
         let entry = schema.get_by_id(attr_id).ok_or_else(|| {
-            TreeError::CorruptedData(format!("cf_rows references unknown attr_id {attr_id}"))
+            TreeError::CorruptedData(format!("cf_records 0x01 references unknown attr_id {attr_id}"))
         })?;
         map.insert(entry.name.clone(), val);
     }

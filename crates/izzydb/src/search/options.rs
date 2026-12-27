@@ -73,11 +73,11 @@ pub struct SearchOptions {
     /// built for this collection; falls back to tree traversal otherwise.
     pub use_centroid_graph: bool,
     /// Maximum materialized filter cardinality for which Phase 4 brute-force scans global-mean
-    /// sealed `cf_rabitq_codes` (together with [`SearchOptions::rabitq_scan_max_selectivity`])
+    /// sealed `cf_slabs 0x04` (together with [`SearchOptions::rabitq_scan_max_selectivity`])
     /// before falling back to ANN traversal. Defaults to `200_000`.
     pub rabitq_scan_threshold: usize,
     /// Maximum fraction of collection vectors (`0.0..=1.0`) eligible for Phase 4 brute-force
-    /// `cf_rabitq_codes` scanning. Defaults to `0.015`.
+    /// `cf_slabs 0x04` scanning. Defaults to `0.015`.
     pub rabitq_scan_max_selectivity: f64,
 }
 

@@ -15,9 +15,10 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::CollectionSchema;
 
 use crate::codec::{
-    INTERNAL_NODE_TAG, Manifest, SEG_DELETES_TAG, SEG_META_TAG,
-    SegmentMeta, column_key, decode_doc_id_block, decode_rabitq_chunk_key, decode_roaring_bitmap,
-    doc_id_block_key, open_vector_key, rabitq_chunk_key, row_key, vector_chunk_key,
+    ID_MAP_TAG, INTERNAL_NODE_TAG, Manifest, REC_BSI_TAG, SEG_DELETES_TAG, SEG_META_TAG,
+    SLAB_RABITQ_CODES_TAG, SegmentMeta, column_key, decode_doc_id_block, decode_id_map_key,
+    decode_rabitq_chunk_key, decode_roaring_bitmap, doc_id_block_key, open_vector_key,
+    rabitq_chunk_key, row_key, vector_chunk_key,
 };
 use crate::leaf_attrs::{LeafAttrSpec, NodeSummary};
 use crate::node::{AnnMeta, PackedInternalNode, PackedLeafNode, decode_f32_slice};
@@ -44,7 +45,7 @@ impl Storage {
         ro
     }
 
-    /// Take a point-in-time RocksDB snapshot and read `(Manifest, SegmentTableSnapshot, cf_id_map)`
+    /// Take a point-in-time RocksDB snapshot and read `(Manifest, SegmentTableSnapshot, id_map)`
     /// at that exact snapshot.
     #[allow(clippy::type_complexity)]
     pub fn snapshot_id_map_and_state(
@@ -99,17 +100,24 @@ impl Storage {
         }
         let seg_snap = SegmentTableSnapshot::from_entries(entries);
 
-        let cf_id_map = self.cf(CF_ID_MAP)?;
-        let mut ro_id = ReadOptions::default();
-        ro_id.set_snapshot(&snap);
         let mut id_map = Vec::with_capacity(manifest.live_rows as usize);
-        for item in self.db.iterator_cf_opt(cf_id_map, ro_id, IteratorMode::Start) {
-            let (k, v) = item.map_err(map_db_err)?;
-            let doc_id = decode_u64_key(&k)?;
-            let r_arr: [u8; 8] = v.as_ref().try_into().map_err(|_| {
-                TreeError::CorruptedData("cf_id_map value expected 8 bytes".into())
-            })?;
-            id_map.push((doc_id, RowId::from_be_bytes(r_arr)));
+        {
+            let mut ro = ReadOptions::default();
+            ro.set_snapshot(&snap);
+            ro.set_iterate_range(PrefixRange(&[ID_MAP_TAG][..]));
+            let mut it = self.db.raw_iterator_opt(ro);
+            it.seek([ID_MAP_TAG]);
+            while let Some((k, v)) = it.item() {
+                let doc_id = decode_id_map_key(k)?;
+                let r_arr: [u8; 8] = v.as_ref().try_into().map_err(|_| {
+                    TreeError::CorruptedData(
+                        "default 0x20 id_map value expected 8 bytes".into(),
+                    )
+                })?;
+                id_map.push((doc_id, RowId::from_be_bytes(r_arr)));
+                it.next();
+            }
+            it.status().map_err(map_db_err)?;
         }
         Ok((manifest, seg_snap, id_map))
     }
@@ -142,16 +150,11 @@ impl Storage {
     }
 
     pub fn get_id_map(&self, doc_id: DocId) -> Result<Option<RowId>> {
-        let cf = self.cf(CF_ID_MAP)?;
-        match self
-            .db
-            .get_pinned_cf(cf, doc_key(doc_id))
-            .map_err(map_db_err)?
-        {
+        match self.db.get_pinned(doc_key(doc_id)).map_err(map_db_err)? {
             Some(bytes) => {
                 let arr: [u8; 8] = bytes.as_ref().try_into().map_err(|_| {
                     TreeError::CorruptedData(format!(
-                        "cf_id_map expected 8 bytes, got {}",
+                        "default 0x20 id_map value expected 8 bytes, got {}",
                         bytes.len()
                     ))
                 })?;
@@ -165,8 +168,8 @@ impl Storage {
         if doc_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let cf = self.cf(CF_ID_MAP)?;
-        let keys: Vec<[u8; 8]> = doc_ids.iter().map(|&id| doc_key(id)).collect();
+        let cf = self.cf(DEFAULT_CF_NAME)?;
+        let keys: Vec<[u8; 9]> = doc_ids.iter().map(|&id| doc_key(id)).collect();
         let sorted = doc_ids.windows(2).all(|w| w[0] <= w[1]);
         let results = self.db.batched_multi_get_cf(cf, keys.iter(), sorted);
         let mut out = Vec::with_capacity(doc_ids.len());
@@ -175,7 +178,7 @@ impl Storage {
                 Some(slice) => {
                     let arr: [u8; 8] = slice.as_ref().try_into().map_err(|_| {
                         TreeError::CorruptedData(format!(
-                            "cf_id_map expected 8 bytes, got {}",
+                            "default 0x20 id_map value expected 8 bytes, got {}",
                             slice.len()
                         ))
                     })?;
@@ -188,12 +191,12 @@ impl Storage {
     }
 
     pub fn get_row_bytes(&self, row: RowId) -> Result<Option<Vec<u8>>> {
-        let cf = self.cf(CF_ROWS)?;
+        let cf = self.cf(CF_RECORDS)?;
         self.db.get_cf(cf, row_key(row)).map_err(map_db_err)
     }
 
     pub fn get_row_bytes_pinned(&self, row: RowId) -> Result<Option<DBPinnableSlice<'_>>> {
-        let cf = self.cf(CF_ROWS)?;
+        let cf = self.cf(CF_RECORDS)?;
         self.db.get_pinned_cf(cf, row_key(row)).map_err(map_db_err)
     }
 
@@ -201,7 +204,7 @@ impl Storage {
         &self,
         sorted_rows: &[RowId],
     ) -> Result<Vec<Option<DBPinnableSlice<'_>>>> {
-        self.batched_multi_get_row_pinned(CF_ROWS, sorted_rows, true)
+        self.batched_multi_get_row_pinned(CF_RECORDS, sorted_rows, true)
     }
 
     pub fn get_column_block_pinned(
@@ -300,7 +303,7 @@ impl Storage {
         self.batched_multi_get_open_vectors_pinned(sorted_rows, true)
     }
 
-    /// Fetch raw `cf_rabitq_codes` blobs for `(seg, chunk_idx)` coordinates.
+    /// Fetch raw `cf_slabs` 0x04 RaBitQ blobs for `(seg, chunk_idx)` coordinates.
     pub fn multi_get_rabitq_chunks_pinned(
         &self,
         keys: &[(SegmentId, u32)],
@@ -309,8 +312,8 @@ impl Storage {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let cf = self.cf(CF_RABITQ_CODES)?;
-        let raw_keys: Vec<[u8; 8]> = keys
+        let cf = self.cf(CF_SLABS)?;
+        let raw_keys: Vec<[u8; 9]> = keys
             .iter()
             .map(|&(seg, chunk)| rabitq_chunk_key(seg, chunk))
             .collect();
@@ -324,7 +327,7 @@ impl Storage {
         Ok(out)
     }
 
-    /// Borrow the resident `cf_rabitq_codes` cache for read-only scoring.
+    /// Borrow the resident `cf_slabs` 0x04 RaBitQ cache for read-only scoring.
     #[inline]
     pub fn rabitq_code_cache(
         &self,
@@ -356,7 +359,7 @@ impl Storage {
             return Ok(overflow);
         }
 
-        let cf = self.cf(CF_RABITQ_CODES)?;
+        let cf = self.cf(CF_SLABS)?;
         let stride = rabitq_slot_stride(self.rabitq_words);
         let chunk_rows = izzydb_core::config::RABITQ_CHUNK_SIZE;
         let nan_bytes = f32::NAN.to_le_bytes();
@@ -372,13 +375,19 @@ impl Storage {
             for slot in 0..row_count {
                 slab[slot * stride..slot * stride + 4].copy_from_slice(&nan_bytes);
             }
-            let prefix = seg.to_be_bytes();
+            let seg_bytes = seg.to_be_bytes();
+            let mut start = [0u8; 9];
+            start[0] = SLAB_RABITQ_CODES_TAG;
+            start[1..5].copy_from_slice(&seg_bytes);
             let iter = self
                 .db
-                .iterator_cf(cf, IteratorMode::From(&prefix, rocksdb::Direction::Forward));
+                .iterator_cf(cf, IteratorMode::From(&start, rocksdb::Direction::Forward));
             for item in iter {
                 let (k, v) = item.map_err(map_db_err)?;
-                if k.len() != 8 || k[0..4] != prefix {
+                if k.len() != 9
+                    || k[0] != SLAB_RABITQ_CODES_TAG
+                    || k[1..5] != seg_bytes[..]
+                {
                     break;
                 }
                 let (k_seg, chunk_idx) = decode_rabitq_chunk_key(&k)?;
@@ -552,7 +561,7 @@ impl Storage {
             return Ok(Vec::new());
         }
         let cf = self.cf(cf_name)?;
-        let keys: Vec<[u8; 8]> = rows.iter().map(|&r| row_key(r)).collect();
+        let keys: Vec<[u8; 9]> = rows.iter().map(|&r| row_key(r)).collect();
         let results = self.db.batched_multi_get_cf(cf, keys.iter(), sorted_input);
         let mut out = Vec::with_capacity(rows.len());
         for res in results {
@@ -721,8 +730,8 @@ impl Storage {
             .expect("node_summaries poisoned")
     }
 
-    /// Batch pinned `multi_get` against `cf_bsi` for `seg(4) || attr(2) || chunk(4) || plane(1)`
-    /// keys in ascending order.
+    /// Batch pinned `multi_get` against `cf_records` 0x02 for
+    /// `REC_BSI_TAG || seg(4) || attr(2) || chunk(4) || plane(1)` keys in ascending order.
     pub fn multi_get_bsi_planes_pinned(
         &self,
         keys: &[(SegmentId, AttrId, u32, u8)],
@@ -730,8 +739,8 @@ impl Storage {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let cf = self.cf(CF_BSI)?;
-        let raw_keys: Vec<[u8; 11]> = keys
+        let cf = self.cf(CF_RECORDS)?;
+        let raw_keys: Vec<[u8; 12]> = keys
             .iter()
             .map(|&(seg, attr_id, chunk, plane)| crate::bsi::bsi_key(seg, attr_id, chunk, plane))
             .collect();
@@ -743,7 +752,7 @@ impl Storage {
         Ok(out)
     }
 
-    /// Read one BSI plane.
+    /// Read one BSI plane from `cf_records` 0x02.
     pub fn get_bsi_plane(
         &self,
         seg: SegmentId,
@@ -751,24 +760,21 @@ impl Storage {
         chunk: u32,
         plane: u8,
     ) -> Result<Option<Vec<u8>>> {
-        let cf = self.cf(CF_BSI)?;
+        let cf = self.cf(CF_RECORDS)?;
         self.db
             .get_cf(cf, crate::bsi::bsi_key(seg, attr_id, chunk, plane))
             .map_err(map_db_err)
     }
 
-    /// Visit every `cf_bsi` plane in key order.
+    /// Visit every `cf_records` 0x02 BSI plane in key order.
     pub fn visit_bsi_planes(
         &self,
         mut visit: impl FnMut(SegmentId, AttrId, u32, u8, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let cf = self.cf(CF_BSI)?;
-        for item in self.db.iterator_cf(cf, IteratorMode::Start) {
-            let (key, value) = item.map_err(map_db_err)?;
-            let (seg, attr_id, chunk, plane) = crate::bsi::decode_bsi_key(&key)
-                .ok_or_else(|| TreeError::CorruptedData("invalid cf_bsi key".into()))?;
-            visit(seg, attr_id, chunk, plane, &value)?;
-        }
-        Ok(())
+        self.visit_cf_prefix_raw(CF_RECORDS, &[REC_BSI_TAG], |key, value| {
+            let (seg, attr_id, chunk, plane) = crate::bsi::decode_bsi_key(key)
+                .ok_or_else(|| TreeError::CorruptedData("invalid cf_records 0x02 BSI key".into()))?;
+            visit(seg, attr_id, chunk, plane, value)
+        })
     }
 }

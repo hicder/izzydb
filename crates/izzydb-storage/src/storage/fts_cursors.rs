@@ -6,10 +6,12 @@ use izzydb_fts::{
     EncodedPosting, FtsChunkLayout, PostingBlockHeader, PostingBlockView,
 };
 
-use crate::codec::{encode_fts_term_id_prefix, fts_chunk_key, fts_chunk_key_coord};
+use crate::codec::{
+    fts_chunk_key, fts_chunk_key_coord, fts_chunk_term_prefix, fts_chunk_term_upper_bound,
+};
 
 use super::types::{DocLenBlockTable, map_db_err};
-use super::CF_FTS_SKIPS;
+use super::CF_POSTINGS;
 
 const SEQUENTIAL_CHUNK_STEP_LIMIT: usize = 4;
 
@@ -32,8 +34,9 @@ struct OutOfLineState<'a> {
     seg_end: SegmentId,
 }
 
-/// Cursor over a term's unified Block-Max chunks (`cf_fts_skips`, keyed `term_id || seg || chunk`)
-/// or inline posting block, iterating in global [`RowBlock`] order across all (or a range of) segments.
+/// Cursor over a term's unified Block-Max chunks (`cf_postings` 0x02, keyed
+/// `0x02 || term_id || seg || chunk`) or inline posting block, iterating in global
+/// [`RowBlock`] order across all (or a range of) segments.
 ///
 /// Serves both skip bounds and compact posting payloads directly from the active chunk buffer
 /// without separate out-of-line posting lookups.
@@ -50,7 +53,7 @@ pub struct RocksSkipCursor<'a> {
     db: &'a DB,
     /// Numeric term identifier.
     term_id: TermId,
-    /// Inline posting buffer or out-of-line `cf_fts_skips` chunk iterator.
+    /// Inline posting buffer or out-of-line `cf_postings` 0x02 chunk iterator.
     source: CursorSource<'a>,
     /// Current `RowBlock` coordinate (`None` when exhausted).
     current_block: Option<RowBlock>,
@@ -302,11 +305,10 @@ impl<'a> RocksSkipCursor<'a> {
 
     fn init_read_options(term_id: TermId, seg_end: SegmentId) -> ReadOptions {
         let mut ro = ReadOptions::default();
-        ro.set_prefix_same_as_start(true);
         if seg_end < SegmentId::MAX {
             ro.set_iterate_upper_bound(fts_chunk_key(term_id, seg_end, 0));
-        } else if let Some(next_t) = term_id.checked_add(1) {
-            ro.set_iterate_upper_bound(next_t.to_be_bytes());
+        } else {
+            ro.set_iterate_upper_bound(fts_chunk_term_upper_bound(term_id));
         }
         ro
     }
@@ -319,8 +321,8 @@ impl<'a> RocksSkipCursor<'a> {
         };
         state.chunk_layout = None;
         let start_key = fts_chunk_key(term_id, state.seg_start, 0);
-        let cf = db.cf_handle(CF_FTS_SKIPS).ok_or_else(|| {
-            TreeError::CorruptedData(format!("missing column family {CF_FTS_SKIPS}"))
+        let cf = db.cf_handle(CF_POSTINGS).ok_or_else(|| {
+            TreeError::CorruptedData(format!("missing column family {CF_POSTINGS}"))
         })?;
         let ro = Self::init_read_options(term_id, state.seg_end);
         let mut it = db.raw_iterator_cf_opt(cf, ro);
@@ -338,7 +340,7 @@ impl<'a> RocksSkipCursor<'a> {
             self.current_block = None;
             return Ok(());
         };
-        let prefix = encode_fts_term_id_prefix(term_id);
+        let prefix = fts_chunk_term_prefix(term_id);
         let mut steps = 0usize;
         loop {
             let Some(k) = iter.key() else {
@@ -347,18 +349,18 @@ impl<'a> RocksSkipCursor<'a> {
                 state.chunk_layout = None;
                 return Ok(());
             };
-            if k.len() != 12 || k[0..4] != prefix {
+            if k.len() != 13 || k[0..5] != prefix {
                 self.current_block = None;
                 state.chunk_layout = None;
                 return Ok(());
             }
-            let seg = u32::from_be_bytes(k[4..8].try_into().unwrap());
+            let seg = u32::from_be_bytes(k[5..9].try_into().unwrap());
             if seg >= state.seg_end {
                 self.current_block = None;
                 state.chunk_layout = None;
                 return Ok(());
             }
-            let cid = u32::from_be_bytes(k[8..12].try_into().unwrap());
+            let cid = u32::from_be_bytes(k[9..13].try_into().unwrap());
             let chunk = SkipChunk::new(seg, cid);
             if let Some((target_chunk, _)) = min_pos
                 && chunk < target_chunk

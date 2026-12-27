@@ -8,7 +8,7 @@ use super::super::*;
 
 
 // ---------------------------------------------------------------------------
-// RowView v3 (`cf_rows`)
+// RowView v3 (`cf_records 0x01`)
 // ---------------------------------------------------------------------------
 
 pub(super) struct ByteReader<'a> {
@@ -59,7 +59,7 @@ impl<'a> ByteReader<'a> {
     }
 }
 
-/// Encode inline document attributes into compact v3 binary form (`cf_rows`) with an
+/// Encode inline document attributes into compact v3 binary form (`cf_records 0x01`) with an
 /// `AttrId`-sorted offset directory for O(log F) zero-copy field access.
 ///
 pub fn encode_row(

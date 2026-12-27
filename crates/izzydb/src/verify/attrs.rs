@@ -10,7 +10,7 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_core::rowset::Liveness;
 use izzydb_core::schema::{AttributeType, CollectionSchema};
 use izzydb_storage::codec::{
-    ATTR_COUNT_TAG, COLUMN_DICT_CHUNK_BLOCKS, COLUMN_FSST_CHUNK_BLOCKS,
+    ATTR_COUNT_TAG, COLUMN_DICT_CHUNK_BLOCKS, COLUMN_FSST_CHUNK_BLOCKS, POSTING_ATTR_TAG,
     SEG_FLAG_HAS_COLUMNS, SegPosting, TAG_BOOL,
     TAG_PRESENT, ZoneEntry, decode_column_dict_key, decode_column_fsst_key,
     decode_row_entries,
@@ -22,7 +22,7 @@ use izzydb_storage::leaf_attrs::{
     LeafAttrSpec, LeafAttrValue, LeafAttrView, NodeSummary,
 };
 use izzydb_storage::{
-    CF_ATTR_POSTINGS, CF_COLUMNS, Storage,
+    CF_COLUMNS, CF_POSTINGS, Storage,
 };
 
 
@@ -63,14 +63,14 @@ pub(super) fn verify_inline_attributes_and_columns(
     }
 
     let mut visible_disk_postings: HashMap<Vec<u8>, RoaringBitmap> = HashMap::new();
-    storage.visit_cf_raw(CF_ATTR_POSTINGS, |k, v| {
+    storage.visit_cf_prefix_raw(CF_POSTINGS, &[POSTING_ATTR_TAG], |k, v| {
         let (_, seg) = split_posting_key(k)?;
         if dropped.contains(seg) {
             return Ok(());
         }
         let Some(entry) = seg_snap.segments.get(&seg) else {
             return Err(TreeError::InvariantViolation(format!(
-                "cf_attr_postings references unknown non-dropped segment {seg}"
+                "cf_postings 0x01 references unknown non-dropped segment {seg}"
             )));
         };
         if !entry.is_visible() {
@@ -91,7 +91,7 @@ pub(super) fn verify_inline_attributes_and_columns(
 
     if visible_disk_postings != expected_postings {
         return Err(TreeError::InvariantViolation(format!(
-            "cf_attr_postings (∩ live) mismatch: disk visible non-empty={} vs expected={}",
+            "cf_postings 0x01 (∩ live) mismatch: disk visible non-empty={} vs expected={}",
             visible_disk_postings.len(),
             expected_postings.len()
         )));
@@ -116,7 +116,8 @@ pub(super) fn verify_inline_attributes_and_columns(
         )));
     }
 
-    // Verify cf_columns blocks against live cf_rows values for segments with SEG_FLAG_HAS_COLUMNS.
+    // Verify cf_columns blocks against live cf_records 0x01 row values for segments with
+    // SEG_FLAG_HAS_COLUMNS.
     let col_attrs: Vec<(AttrId, izzydb_core::schema::AttributeType)> = schema
         .entries()
         .iter()
@@ -316,7 +317,7 @@ pub(super) fn verify_inline_attributes_and_columns(
     Ok(visible_disk_postings.len())
 }
 
-/// Verify the structural integrity of every visible `cf_bsi` chunk.
+/// Verify the structural integrity of every visible `cf_records` 0x02 BSI chunk.
 ///
 /// BSI planes are built per sealed segment, so dropped or non-visible segments may still carry
 /// stale keys until RocksDB compaction reclaims them. For visible segments this checks that
@@ -356,7 +357,7 @@ pub(super) fn verify_bsi(
         }
         if !eligible.contains_key(&attr_id) {
             return Err(TreeError::InvariantViolation(format!(
-                "cf_bsi plane for non-BSI attribute {attr_id} in segment {seg}"
+                "cf_records 0x02 BSI plane for non-BSI attribute {attr_id} in segment {seg}"
             )));
         }
         let entry = chunks.entry((seg, attr_id, chunk)).or_default();
@@ -364,7 +365,7 @@ pub(super) fn verify_bsi(
             BSI_BASE_PLANE => {
                 if decode_base(bytes).is_none() {
                     return Err(TreeError::InvariantViolation(format!(
-                        "invalid cf_bsi base record for seg {seg} attr {attr_id} chunk {chunk}"
+                        "invalid cf_records 0x02 BSI base record for seg {seg} attr {attr_id} chunk {chunk}"
                     )));
                 }
                 entry.0 = true;
@@ -372,7 +373,7 @@ pub(super) fn verify_bsi(
             BSI_PRESENT_PLANE => {
                 if decode_plane(bytes).is_none() {
                     return Err(TreeError::InvariantViolation(format!(
-                        "invalid cf_bsi presence plane for seg {seg} attr {attr_id} chunk {chunk}"
+                        "invalid cf_records 0x02 BSI presence plane for seg {seg} attr {attr_id} chunk {chunk}"
                     )));
                 }
                 entry.1 = true;
@@ -380,13 +381,13 @@ pub(super) fn verify_bsi(
             p if p < BSI_MAX_VALUE_PLANES => {
                 if decode_plane(bytes).is_none() {
                     return Err(TreeError::InvariantViolation(format!(
-                        "invalid cf_bsi value plane {p} for seg {seg} attr {attr_id} chunk {chunk}"
+                        "invalid cf_records 0x02 BSI value plane {p} for seg {seg} attr {attr_id} chunk {chunk}"
                     )));
                 }
             }
             other => {
                 return Err(TreeError::InvariantViolation(format!(
-                    "unknown cf_bsi plane {other} for seg {seg} attr {attr_id} chunk {chunk}"
+                    "unknown cf_records 0x02 BSI plane {other} for seg {seg} attr {attr_id} chunk {chunk}"
                 )));
             }
         }
@@ -396,14 +397,14 @@ pub(super) fn verify_bsi(
     for ((seg, attr_id, chunk), (has_base, has_present)) in chunks {
         if !has_base || !has_present {
             return Err(TreeError::InvariantViolation(format!(
-                "cf_bsi chunk seg {seg} attr {attr_id} chunk {chunk} missing base/presence"
+                "cf_records 0x02 BSI chunk seg {seg} attr {attr_id} chunk {chunk} missing base/presence"
             )));
         }
         let row_count = seg_snap.segment_row_count(seg).unwrap_or(0);
         let expected_chunks = row_count.div_ceil(BSI_CHUNK_ROWS).max(1);
         if chunk >= expected_chunks {
             return Err(TreeError::InvariantViolation(format!(
-                "cf_bsi chunk {chunk} out of range for seg {seg} with {row_count} rows"
+                "cf_records 0x02 BSI chunk {chunk} out of range for seg {seg} with {row_count} rows"
             )));
         }
     }
@@ -413,7 +414,8 @@ pub(super) fn verify_bsi(
 /// Verify leaf-colocated scalar columns and the in-memory leaf/internal filter summaries.
 ///
 /// For every leaf slot, the value stored in the trailing leaf scalar block must equal the value
-/// decoded from `cf_rows`, and every cached summary must equal the rollup of its children.
+/// decoded from `cf_records` 0x01 rows, and every cached summary must equal the rollup of its
+/// children.
 pub(super) fn verify_leaf_attrs(storage: &Storage, schema: &CollectionSchema) -> Result<()> {
     let specs: Vec<LeafAttrSpec> = schema
         .entries()

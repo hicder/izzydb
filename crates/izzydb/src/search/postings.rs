@@ -23,7 +23,7 @@ use crate::simd::LeafCandidate;
 /// membership.retain_matches(&storage, &snap, &mut candidates)?;
 /// ```
 pub(crate) struct PostingMembership {
-    /// Encoded `cf_attr_postings` attribute key shared by every segment lookup.
+    /// Encoded `cf_postings 0x01` attribute key shared by every segment lookup.
     key: Vec<u8>,
     /// Whether membership is inverted (matches rows absent from the posting).
     negated: bool,

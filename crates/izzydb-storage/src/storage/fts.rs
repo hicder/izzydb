@@ -15,8 +15,8 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_fts::TermRecord;
 
 use crate::codec::{
-    FTS_DOC_LEN_TAG,
-    decode_fts_chunk_key, encode_fts_term_id_prefix,
+    FTS_DOC_LEN_TAG, FTS_TERM_TAG, decode_fts_chunk_key, fts_chunk_term_prefix,
+    fts_chunk_term_upper_bound, prefix_upper_bound,
 };
 
 
@@ -28,8 +28,7 @@ impl Storage {
     }
 
     pub fn get_fts_term_bytes(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let cf = self.cf(CF_FTS_TERMS)?;
-        self.db.get_cf(cf, key).map_err(map_db_err)
+        self.db.get(key).map_err(map_db_err)
     }
 
     pub fn multi_get_fts_term_bytes_sorted(
@@ -40,7 +39,7 @@ impl Storage {
         if keys.is_empty() {
             return Ok(());
         }
-        let cf = self.cf(CF_FTS_TERMS)?;
+        let cf = self.cf(DEFAULT_CF_NAME)?;
         let sorted = keys.windows(2).all(|w| w[0] <= w[1]);
         let results = self.db.batched_multi_get_cf(cf, keys.iter(), sorted);
         for res in results {
@@ -57,9 +56,11 @@ impl Storage {
         prefix: &[u8],
         scan_limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let cf = self.cf(CF_FTS_TERMS)?;
+        let cf = self.cf(DEFAULT_CF_NAME)?;
         let mut ro = ReadOptions::default();
-        ro.set_prefix_same_as_start(true);
+        if let Some(bound) = prefix_upper_bound(prefix) {
+            ro.set_iterate_upper_bound(bound);
+        }
         let iter =
             self.db
                 .iterator_cf_opt(cf, ro, IteratorMode::From(prefix, Direction::Forward));
@@ -77,13 +78,18 @@ impl Storage {
         Ok(out)
     }
 
-    pub fn get_fts_skip_bytes(&self, key: &[u8; 12]) -> Result<Option<Vec<u8>>> {
-        let cf = self.cf(CF_FTS_SKIPS)?;
+    pub fn get_fts_skip_bytes(&self, key: &[u8; 13]) -> Result<Option<Vec<u8>>> {
+        let cf = self.cf(CF_POSTINGS)?;
         self.db.get_cf(cf, key).map_err(map_db_err)
     }
 
     pub fn all_fts_terms(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.scan_cf(CF_FTS_TERMS, |k| Ok(k.to_vec()), |v| Ok(v.to_vec()))
+        let mut out = Vec::new();
+        self.visit_cf_prefix_raw(DEFAULT_CF_NAME, &[FTS_TERM_TAG], |k, v| {
+            out.push((k.to_vec(), v.to_vec()));
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     pub fn visit_fts_chunks_for_term(
@@ -91,19 +97,16 @@ impl Storage {
         term_id: TermId,
         mut visit: impl FnMut(SkipChunk, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let cf = self.cf(CF_FTS_SKIPS)?;
-        let prefix = encode_fts_term_id_prefix(term_id);
+        let cf = self.cf(CF_POSTINGS)?;
+        let prefix = fts_chunk_term_prefix(term_id);
         let mut ro = ReadOptions::default();
-        ro.set_prefix_same_as_start(true);
-        if let Some(next_t) = term_id.checked_add(1) {
-            ro.set_iterate_upper_bound(next_t.to_be_bytes());
-        }
+        ro.set_iterate_upper_bound(fts_chunk_term_upper_bound(term_id));
         let iter = self
             .db
             .iterator_cf_opt(cf, ro, IteratorMode::From(&prefix, Direction::Forward));
         for item in iter {
             let (k, v) = item.map_err(map_db_err)?;
-            if k.len() != 12 || k[0..4] != prefix {
+            if k.len() != 13 || k[0..5] != prefix {
                 break;
             }
             let (tid, chunk) = decode_fts_chunk_key(&k)?;
@@ -115,19 +118,19 @@ impl Storage {
         Ok(())
     }
 
-    pub fn get_fts_position_bytes(&self, key: &[u8; 12]) -> Result<Option<Vec<u8>>> {
-        let cf = self.cf(CF_FTS_POSITIONS)?;
+    pub fn get_fts_position_bytes(&self, key: &[u8; 13]) -> Result<Option<Vec<u8>>> {
+        let cf = self.cf(CF_RECORDS)?;
         self.db.get_cf(cf, key).map_err(map_db_err)
     }
 
     pub fn multi_get_fts_positions_pinned(
         &self,
-        keys: &[[u8; 12]],
+        keys: &[[u8; 13]],
     ) -> Result<Vec<Option<DBPinnableSlice<'_>>>> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let cf = self.cf(CF_FTS_POSITIONS)?;
+        let cf = self.cf(CF_RECORDS)?;
         let sorted = keys.windows(2).all(|w| w[0] <= w[1]);
         let results = self.db.batched_multi_get_cf(cf, keys.iter(), sorted);
         let mut out = Vec::with_capacity(keys.len());

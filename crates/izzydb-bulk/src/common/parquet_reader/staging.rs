@@ -16,7 +16,7 @@ pub(super) struct DocShardWriter {
     pub(super) writer: BufWriter<File>,
 }
 
-/// Encode staged document bytes: the exact `cf_rows` payload (`encode_row` with every
+/// Encode staged document bytes: the exact `cf_records 0x01` payload (`encode_row` with every
 /// attribute included).
 pub(crate) fn encode_staged_doc(
     schema: &CollectionSchema,
@@ -26,7 +26,7 @@ pub(crate) fn encode_staged_doc(
     encode_row(schema, attrs, has_vector)
 }
 
-/// Staged document bytes are exactly the `cf_rows` payload.
+/// Staged document bytes are exactly the `cf_records 0x01` payload.
 #[inline]
 pub fn decode_staged_doc(bytes: &[u8]) -> &[u8] {
     bytes

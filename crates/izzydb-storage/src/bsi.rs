@@ -6,7 +6,7 @@
 //! `[u64; 1024]` planes instead of unioning thousands of tiny value-major postings.
 //!
 //! ```text
-//! key   = seg(4) || attr(2) || chunk(4) || plane(1)
+//! key   = REC_BSI_TAG(1) || seg(4) || attr(2) || chunk(4) || plane(1)
 //! plane = 0..63 value bit, 0xFE base+width, 0xFF presence
 //! value = 1024 little-endian u64 words (8 KiB), or 9 bytes for the base record
 //! ```
@@ -36,28 +36,30 @@ pub const BSI_PRESENT_PLANE: u8 = 0xFF;
 /// Maximum number of value bit-planes.
 pub const BSI_MAX_VALUE_PLANES: u8 = 64;
 
-/// Key for one BSI plane: `seg(4) || attr(2) || chunk(4) || plane(1)`.
+/// Key for one BSI plane in `cf_records`:
+/// `REC_BSI_TAG || seg(4) || attr(2) || chunk(4) || plane(1)` (12 bytes).
 #[inline]
-pub fn bsi_key(seg: SegmentId, attr_id: AttrId, chunk: u32, plane: u8) -> [u8; 11] {
-    let mut key = [0u8; 11];
-    key[0..4].copy_from_slice(&seg.to_be_bytes());
-    key[4..6].copy_from_slice(&attr_id.to_be_bytes());
-    key[6..10].copy_from_slice(&chunk.to_be_bytes());
-    key[10] = plane;
+pub fn bsi_key(seg: SegmentId, attr_id: AttrId, chunk: u32, plane: u8) -> [u8; 12] {
+    let mut key = [0u8; 12];
+    key[0] = crate::codec::REC_BSI_TAG;
+    key[1..5].copy_from_slice(&seg.to_be_bytes());
+    key[5..7].copy_from_slice(&attr_id.to_be_bytes());
+    key[7..11].copy_from_slice(&chunk.to_be_bytes());
+    key[11] = plane;
     key
 }
 
-/// Decode a BSI plane key.
+/// Decode a `cf_records` 0x02 BSI plane key.
 #[inline]
 pub fn decode_bsi_key(key: &[u8]) -> Option<(SegmentId, AttrId, u32, u8)> {
-    if key.len() != 11 {
+    if key.len() != 12 || key[0] != crate::codec::REC_BSI_TAG {
         return None;
     }
     Some((
-        SegmentId::from_be_bytes(key[0..4].try_into().ok()?),
-        AttrId::from_be_bytes(key[4..6].try_into().ok()?),
-        u32::from_be_bytes(key[6..10].try_into().ok()?),
-        key[10],
+        SegmentId::from_be_bytes(key[1..5].try_into().ok()?),
+        AttrId::from_be_bytes(key[5..7].try_into().ok()?),
+        u32::from_be_bytes(key[7..11].try_into().ok()?),
+        key[11],
     ))
 }
 
@@ -410,6 +412,22 @@ impl BsiChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bsi_key_is_tagged_and_roundtrips() {
+        let key = bsi_key(7, 3, 65_536, BSI_PRESENT_PLANE);
+        assert_eq!(key.len(), 12);
+        assert_eq!(key[0], crate::codec::REC_BSI_TAG);
+        assert_eq!(
+            decode_bsi_key(&key),
+            Some((7, 3, 65_536, BSI_PRESENT_PLANE))
+        );
+        assert_eq!(decode_bsi_key(&key[..11]), None);
+        let mut bad = key;
+        bad[0] = crate::codec::REC_FTS_POS_TAG;
+        assert_eq!(decode_bsi_key(&bad), None);
+        assert!(bsi_key(1, 0, 0, 0) < bsi_key(2, 0, 0, 0));
+    }
 
     fn build(values: &[(u32, u64)]) -> BsiChunk {
         let mut builder = BsiChunkBuilder::new();

@@ -1154,7 +1154,7 @@ fn test_bulk_append_crash_recovery_preserves_original() {
 
     for (idx, fail_stage) in [
         BulkAppendHookStage::AfterBuildingMeta,
-        BulkAppendHookStage::AfterIngestCf("cf_rows"),
+        BulkAppendHookStage::AfterIngestCf("cf_records"),
         BulkAppendHookStage::BeforeFinalCommit,
     ]
     .into_iter()

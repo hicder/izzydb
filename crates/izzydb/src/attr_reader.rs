@@ -1,5 +1,5 @@
-//! Batched, `RowId`-ordered attribute readers: [`RowStoreReader`] (`cf_rows`) and
-//! [`ColumnReader`] (`cf_columns` for sealed segments with automatic `cf_rows` fallback).
+//! Batched, `RowId`-ordered attribute readers: [`RowStoreReader`] (`cf_records 0x01`) and
+//! [`ColumnReader`] (`cf_columns` for sealed segments with automatic `cf_records 0x01` fallback).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -42,7 +42,7 @@ pub(crate) trait AttrReader {
     ) -> Result<()>;
 }
 
-/// Phase 6 `AttrReader` backed directly by `cf_rows` via pinned RocksDB `multi_get`.
+/// Phase 6 `AttrReader` backed directly by `cf_records 0x01` via pinned RocksDB `multi_get`.
 pub(crate) struct RowStoreReader<'a> {
     storage: &'a Storage,
 }
@@ -93,7 +93,7 @@ impl AttrReader for RowStoreReader<'_> {
             let slices = self.storage.multi_get_row_bytes_pinned(chunk)?;
             for (&row, opt_slice) in chunk.iter().zip(slices.iter()) {
                 let slice = opt_slice.as_ref().ok_or_else(|| {
-                    TreeError::InvariantViolation(format!("row {row:?} missing in cf_rows"))
+                    TreeError::InvariantViolation(format!("row {row:?} missing in cf_records 0x01"))
                 })?;
                 let view = RowView::parse(slice)?;
                 visit(row, view)?;
@@ -104,7 +104,7 @@ impl AttrReader for RowStoreReader<'_> {
 }
 
 /// Phase 7 `AttrReader`: reads sealed segments with `SEG_FLAG_HAS_COLUMNS` from `cf_columns`,
-/// automatically falling back to `cf_rows` for open or un-columnarized segments. It reads
+/// automatically falling back to `cf_records 0x01` for open or un-columnarized segments. It reads
 /// through the query's [`PlanContext`] snapshot. RocksDB merge operands are folded
 /// transparently by point reads.
 ///

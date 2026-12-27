@@ -1,4 +1,4 @@
-//! Seal-time and maintenance transposition of inline `cf_rows` into 256-row `cf_columns` blocks.
+//! Seal-time and maintenance transposition of inline `cf_records 0x01` into 256-row `cf_columns` blocks.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,7 +11,7 @@ use izzydb_storage::column::{ColumnBlockBuilder, StringChunkColumnBuilder};
 
 static FORCE_ROW_FALLBACK: AtomicBool = AtomicBool::new(false);
 
-/// Test and benchmark switch to force inline column readers to fall back to `cf_rows`.
+/// Test and benchmark switch to force inline column readers to fall back to `cf_records 0x01`.
 #[doc(hidden)]
 pub fn set_force_column_row_fallback(force: bool) {
     FORCE_ROW_FALLBACK.store(force, Ordering::Relaxed);

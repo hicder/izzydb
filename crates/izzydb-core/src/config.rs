@@ -30,14 +30,14 @@ pub const FTS_BLOCK_SIZE: usize = ROW_BLOCK_SIZE;
 /// Number of 256-row blocks per FTS skip summary chunk.
 pub const FTS_SKIP_CHUNK_SIZE: usize = 256;
 
-/// Number of contiguous rows packed into one sealed-segment vector chunk (`cf_slabs` 0x02).
+/// Number of contiguous rows packed into one sealed-segment vector chunk (`cf_slabs` `0x02`).
 ///
 /// 8-slot chunks (`8 × dim × elem_bytes + 1 B` presence mask) fit a handful of
 /// scattered rerank reads into a single 4 KiB SSD page while cutting read
 /// amplification 8× versus the former 64-slot slabs.
 pub const VECTOR_CHUNK_SIZE: usize = 8;
 
-/// Number of contiguous rows packed into one sealed-segment RaBitQ code chunk (`cf_rabitq_codes`).
+/// Number of contiguous rows packed into one sealed-segment RaBitQ code chunk (`cf_slabs` `0x04`).
 pub const RABITQ_CHUNK_SIZE: usize = 256;
 
 /// Hard cap on rows per segment (`2^20 = 1,048,576`, at most 4,096 blocks).

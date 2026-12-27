@@ -163,7 +163,7 @@ fn select_merge_groups(
 }
 
 /// Run bounded segment compaction across sealed candidates, forwarding source segments, updating
-/// `cf_id_map`, vacuuming ANN leaves (`vacuum_epoch`), and retiring dead forwarding segments.
+/// `default 0x20 id_map`, vacuuming ANN leaves (`vacuum_epoch`), and retiring dead forwarding segments.
 pub(crate) fn run_compact<F>(
     coll: &mut Collection,
     opts: CompactionOptions,
@@ -710,7 +710,7 @@ where
 
     hook(CompactionHookStage::AfterStepABuild(target_seg))?;
 
-    // Step B — short atomic commit flipping T -> Sealed, S -> Forwarding, cf_id_map, zones, FTS terms.
+    // Step B — short atomic commit flipping T -> Sealed, S -> Forwarding, default 0x20 id_map, zones, FTS terms.
     let vacuum_epoch = coll.ann_meta.as_ref().map_or(0, |m| m.vacuum_epoch);
     let fts_keys: Vec<Vec<u8>> = fts_term_postings.keys().cloned().collect();
     let existing_term_bytes: Vec<Option<Vec<u8>>> = if fts_keys.is_empty() {
@@ -802,7 +802,7 @@ where
                     tx.put_fts_term_bytes(tk.clone(), rec.encode());
                 }
             } else {
-                // Inline block lives in a non-compacted segment: materialize it to cf_fts_skips FtsChunk.
+                // Inline block lives in a non-compacted segment: materialize it to cf_postings 0x02 FtsChunk.
                 let pblk = PackedPostingBlock::decode(ib_bytes)?;
                 let chunk = ib_id.chunk();
                 let existing = tx.get_fts_skip_bytes(tid, chunk)?;

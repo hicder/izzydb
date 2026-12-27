@@ -15,11 +15,11 @@ use izzydb::{
     SearchOptions, SortDirection, TokenQuery, TreeConfig, TreeError, VacuumBudget,
 };
 use izzydb_storage::codec::{
-    FTS_DOC_LEN_TAG, SegmentMeta, SegmentState, ZONE_TAG, split_posting_key,
+    FTS_DOC_LEN_TAG, POSTING_ATTR_TAG, POSTING_FTS_SKIP_TAG, REC_BSI_TAG, REC_FTS_POS_TAG,
+    REC_ROW_TAG, SegmentMeta, SegmentState, ZONE_TAG, split_posting_key,
 };
 use izzydb_storage::{
-    CF_ATTR_POSTINGS, CF_COLUMNS, CF_FTS_POSITIONS, CF_FTS_SKIPS, CF_ROWS, CF_SLABS,
-    SegmentEntry, SegmentTableSnapshot,
+    CF_COLUMNS, CF_POSTINGS, CF_RECORDS, CF_SLABS, SegmentEntry, SegmentTableSnapshot,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -301,8 +301,15 @@ fn compaction_churn_forwarding_queries_and_physical_orphan_removal() {
     for &fseg in &old_forwarding {
         assert_eq!(
             col.storage()
-                .count_keys_in_cf(Some(CF_ROWS), |k| k.len() >= 4
-                    && u32::from_be_bytes(k[0..4].try_into().unwrap()) == fseg)
+                .count_keys_in_cf(Some(CF_RECORDS), |k| {
+                    match k.first().copied() {
+                        Some(REC_ROW_TAG) | Some(REC_BSI_TAG) => {
+                            k.len() >= 5
+                                && u32::from_be_bytes(k[1..5].try_into().unwrap()) == fseg
+                        }
+                        _ => false,
+                    }
+                })
                 .unwrap(),
             0
         );
@@ -322,21 +329,31 @@ fn compaction_churn_forwarding_queries_and_physical_orphan_removal() {
         );
         assert_eq!(
             col.storage()
-                .count_keys_in_cf(Some(CF_ATTR_POSTINGS), |k| {
-                    split_posting_key(k).is_ok_and(|(_, s)| s == fseg)
+                .count_keys_in_cf(Some(CF_POSTINGS), |k| {
+                    match k.first().copied() {
+                        Some(POSTING_ATTR_TAG) => {
+                            split_posting_key(k).is_ok_and(|(_, s)| s == fseg)
+                        }
+                        Some(POSTING_FTS_SKIP_TAG) => {
+                            k.len() >= 9
+                                && u32::from_be_bytes(k[5..9].try_into().unwrap()) == fseg
+                        }
+                        _ => false,
+                    }
                 })
                 .unwrap(),
             0
         );
-        for fts_cf in [CF_FTS_SKIPS, CF_FTS_POSITIONS] {
-            assert_eq!(
-                col.storage()
-                    .count_keys_in_cf(Some(fts_cf), |k| k.len() >= 8
-                        && u32::from_be_bytes(k[4..8].try_into().unwrap()) == fseg)
-                    .unwrap(),
-                0
-            );
-        }
+        assert_eq!(
+            col.storage()
+                .count_keys_in_cf(Some(CF_RECORDS), |k| {
+                    k.first() == Some(&REC_FTS_POS_TAG)
+                        && k.len() >= 9
+                        && u32::from_be_bytes(k[5..9].try_into().unwrap()) == fseg
+                })
+                .unwrap(),
+            0
+        );
         assert_eq!(
             col.storage()
                 .count_keys_in_cf(None, |k| match k.first().copied() {

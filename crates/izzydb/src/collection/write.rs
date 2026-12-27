@@ -259,7 +259,7 @@ impl Collection {
             return Ok(false);
         };
         let old_bytes = tx.get_row_bytes(old_row)?.ok_or_else(|| {
-            TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_rows"))
+            TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_records 0x01"))
         })?;
         let old_view = RowView::parse(&old_bytes)?;
         self.segments.tombstone(&mut tx, old_row)?;
@@ -307,7 +307,7 @@ impl Collection {
         targets.sort_unstable_by_key(|&(_, r)| r);
         for &(doc_id, old_row) in &targets {
             let old_bytes = tx.get_row_bytes(old_row)?.ok_or_else(|| {
-                TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_rows"))
+                TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_records 0x01"))
             })?;
             let old_view = RowView::parse(&old_bytes)?;
             self.segments.tombstone(&mut tx, old_row)?;
@@ -441,7 +441,7 @@ pub struct BulkTxHelper<'a> {
 impl<'a> BulkTxHelper<'a> {
     pub fn delete_row_for_replace(&self, tx: &mut TxContext<'_>, old_row: RowId) -> Result<()> {
         let old_bytes = tx.get_row_bytes(old_row)?.ok_or_else(|| {
-            TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_rows"))
+            TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_records 0x01"))
         })?;
         let old_view = RowView::parse(&old_bytes)?;
         self.segments.tombstone(tx, old_row)?;
@@ -562,7 +562,7 @@ fn upsert_one_in_tx(
     let prev_row = tx.get_id_map(id)?;
     if let Some(old_row) = prev_row {
         let old_bytes = tx.get_row_bytes(old_row)?.ok_or_else(|| {
-            TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_rows"))
+            TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_records 0x01"))
         })?;
         let old_view = RowView::parse(&old_bytes)?;
         let vec_equal = vectors_bitwise_equal(tx, old_row, old_view.has_vector(), prepared_vec)?;
@@ -656,7 +656,7 @@ fn apply_patch_in_tx(
         return Err(TreeError::DocumentNotFound(id));
     };
     let old_bytes = tx.get_row_bytes(old_row)?.ok_or_else(|| {
-        TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_rows"))
+        TreeError::InvariantViolation(format!("row {old_row:?} missing in cf_records 0x01"))
     })?;
     let old_view = RowView::parse(&old_bytes)?;
 

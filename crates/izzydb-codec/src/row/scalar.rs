@@ -5,7 +5,7 @@ use izzydb_core::schema::ScalarValue;
 use super::super::*;
 use super::*;
 
-/// One scalar element borrowed from a `cf_rows` blob.
+/// One scalar element borrowed from a `cf_records 0x01` blob.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RawScalar<'a> {
     Bool(bool),
@@ -59,14 +59,14 @@ impl<'a> RowFieldRef<'a> {
         let fixed8 = |what: &str| -> Result<[u8; 8]> {
             payload
                 .try_into()
-                .map_err(|_| TreeError::CorruptedData(format!("cf_rows {what} truncated")))
+                .map_err(|_| TreeError::CorruptedData(format!("cf_records 0x01 {what} truncated")))
         };
         Ok(match kind {
             ROW_VAL_NULL => Self::Null,
             ROW_VAL_BOOL => match payload {
                 [0] => Self::Scalar(RawScalar::Bool(false)),
                 [1] => Self::Scalar(RawScalar::Bool(true)),
-                _ => return Err(TreeError::CorruptedData("cf_rows bool invalid".into())),
+                _ => return Err(TreeError::CorruptedData("cf_records 0x01 bool invalid".into())),
             },
             ROW_VAL_INT => Self::Scalar(RawScalar::Int(i64::from_le_bytes(fixed8("i64")?))),
             ROW_VAL_UINT => Self::Scalar(RawScalar::Uint(u64::from_le_bytes(fixed8("u64")?))),
@@ -77,7 +77,7 @@ impl<'a> RowFieldRef<'a> {
             ROW_VAL_UINT_ARRAY => Self::UintArray(payload),
             other => {
                 return Err(TreeError::CorruptedData(format!(
-                    "unknown cf_rows value kind: {other}"
+                    "unknown cf_records 0x01 value kind: {other}"
                 )));
             }
         })
@@ -94,27 +94,27 @@ impl<'a> RowFieldRef<'a> {
             Self::Scalar(v) => f(v),
             Self::StringArray(payload) => {
                 let mut r = ByteReader::new(payload);
-                let len = r.read_u32_le("cf_rows string array len")? as usize;
+                let len = r.read_u32_le("cf_records 0x01 string array len")? as usize;
                 for _ in 0..len {
-                    let n = r.read_u32_le("cf_rows string elem len")? as usize;
-                    f(RawScalar::Str(r.read_bytes(n, "cf_rows string elem")?));
+                    let n = r.read_u32_le("cf_records 0x01 string elem len")? as usize;
+                    f(RawScalar::Str(r.read_bytes(n, "cf_records 0x01 string elem")?));
                 }
-                r.expect_eof("cf_rows string array")?;
+                r.expect_eof("cf_records 0x01 string array")?;
             }
             Self::IntArray(payload) => {
                 let mut r = ByteReader::new(payload);
-                let len = r.read_u32_le("cf_rows int array len")? as usize;
-                let body = r.read_bytes(len * 8, "cf_rows int array")?;
-                r.expect_eof("cf_rows int array")?;
+                let len = r.read_u32_le("cf_records 0x01 int array len")? as usize;
+                let body = r.read_bytes(len * 8, "cf_records 0x01 int array")?;
+                r.expect_eof("cf_records 0x01 int array")?;
                 for &c in body.as_chunks::<8>().0 {
                     f(RawScalar::Int(i64::from_le_bytes(c)));
                 }
             }
             Self::UintArray(payload) => {
                 let mut r = ByteReader::new(payload);
-                let len = r.read_u32_le("cf_rows uint array len")? as usize;
-                let body = r.read_bytes(len * 8, "cf_rows uint array")?;
-                r.expect_eof("cf_rows uint array")?;
+                let len = r.read_u32_le("cf_records 0x01 uint array len")? as usize;
+                let body = r.read_bytes(len * 8, "cf_records 0x01 uint array")?;
+                r.expect_eof("cf_records 0x01 uint array")?;
                 for &c in body.as_chunks::<8>().0 {
                     f(RawScalar::Uint(u64::from_le_bytes(c)));
                 }
@@ -129,25 +129,25 @@ pub(super) fn raw_eq_scalar(kind: u8, payload: &[u8], target: &ScalarValue) -> R
         (ROW_VAL_NULL, ScalarValue::Null) => Ok(true),
         (ROW_VAL_BOOL, ScalarValue::Bool(b)) => {
             if payload.len() != 1 {
-                return Err(TreeError::CorruptedData("cf_rows bool len".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 bool len".into()));
             }
             Ok((payload[0] != 0) == *b)
         }
         (ROW_VAL_INT, ScalarValue::Int(b)) => {
             if payload.len() != 8 {
-                return Err(TreeError::CorruptedData("cf_rows i64 len".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 i64 len".into()));
             }
             Ok(i64::from_le_bytes(payload.try_into().unwrap()) == *b)
         }
         (ROW_VAL_UINT, ScalarValue::Uint(b)) => {
             if payload.len() != 8 {
-                return Err(TreeError::CorruptedData("cf_rows u64 len".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 u64 len".into()));
             }
             Ok(u64::from_le_bytes(payload.try_into().unwrap()) == *b)
         }
         (ROW_VAL_FLOAT, ScalarValue::Float(b)) => {
             if payload.len() != 8 {
-                return Err(TreeError::CorruptedData("cf_rows f64 len".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 f64 len".into()));
             }
             let a = f64::from_le_bytes(payload.try_into().unwrap());
             Ok(!a.is_nan() && !b.is_nan() && a == *b)
@@ -161,19 +161,19 @@ pub(super) fn raw_cmp_scalar(kind: u8, payload: &[u8], target: &ScalarValue) -> 
     match (kind, target) {
         (ROW_VAL_INT, ScalarValue::Int(b)) => {
             if payload.len() != 8 {
-                return Err(TreeError::CorruptedData("cf_rows i64 len".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 i64 len".into()));
             }
             Ok(Some(i64::from_le_bytes(payload.try_into().unwrap()).cmp(b)))
         }
         (ROW_VAL_UINT, ScalarValue::Uint(b)) => {
             if payload.len() != 8 {
-                return Err(TreeError::CorruptedData("cf_rows u64 len".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 u64 len".into()));
             }
             Ok(Some(u64::from_le_bytes(payload.try_into().unwrap()).cmp(b)))
         }
         (ROW_VAL_FLOAT, ScalarValue::Float(b)) => {
             if payload.len() != 8 {
-                return Err(TreeError::CorruptedData("cf_rows f64 len".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 f64 len".into()));
             }
             let a = f64::from_le_bytes(payload.try_into().unwrap());
             if a.is_nan() || b.is_nan() {
@@ -186,7 +186,7 @@ pub(super) fn raw_cmp_scalar(kind: u8, payload: &[u8], target: &ScalarValue) -> 
         }
         (ROW_VAL_STRING, ScalarValue::String(b)) => {
             let s = std::str::from_utf8(payload)
-                .map_err(|e| TreeError::CorruptedData(format!("invalid utf8 in cf_rows: {e}")))?;
+                .map_err(|e| TreeError::CorruptedData(format!("invalid utf8 in cf_records 0x01: {e}")))?;
             Ok(Some(s.cmp(b.as_str())))
         }
         _ => Ok(None),
@@ -197,19 +197,19 @@ pub(super) fn raw_contains_scalar(kind: u8, payload: &[u8], target: &ScalarValue
     match (kind, target) {
         (ROW_VAL_STRING_ARRAY, ScalarValue::String(t)) => {
             if payload.len() < 4 {
-                return Err(TreeError::CorruptedData("cf_rows str array len".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 str array len".into()));
             }
             let arr_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
             let mut off = 4usize;
             let tb = t.as_bytes();
             for _ in 0..arr_len {
                 if off + 4 > payload.len() {
-                    return Err(TreeError::CorruptedData("cf_rows str elem len".into()));
+                    return Err(TreeError::CorruptedData("cf_records 0x01 str elem len".into()));
                 }
                 let slen = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
                 off += 4;
                 if off + slen > payload.len() {
-                    return Err(TreeError::CorruptedData("cf_rows str elem".into()));
+                    return Err(TreeError::CorruptedData("cf_records 0x01 str elem".into()));
                 }
                 if &payload[off..off + slen] == tb {
                     return Ok(true);
@@ -220,11 +220,11 @@ pub(super) fn raw_contains_scalar(kind: u8, payload: &[u8], target: &ScalarValue
         }
         (ROW_VAL_INT_ARRAY, ScalarValue::Int(t)) => {
             if payload.len() < 4 {
-                return Err(TreeError::CorruptedData("cf_rows int array len".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 int array len".into()));
             }
             let arr_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
             if payload.len() != 4 + arr_len * 8 {
-                return Err(TreeError::CorruptedData("cf_rows int array".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 int array".into()));
             }
             for &chunk in payload[4..].as_chunks::<8>().0 {
                 if i64::from_le_bytes(chunk) == *t {
@@ -235,11 +235,11 @@ pub(super) fn raw_contains_scalar(kind: u8, payload: &[u8], target: &ScalarValue
         }
         (ROW_VAL_UINT_ARRAY, ScalarValue::Uint(t)) => {
             if payload.len() < 4 {
-                return Err(TreeError::CorruptedData("cf_rows uint array len".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 uint array len".into()));
             }
             let arr_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
             if payload.len() != 4 + arr_len * 8 {
-                return Err(TreeError::CorruptedData("cf_rows uint array".into()));
+                return Err(TreeError::CorruptedData("cf_records 0x01 uint array".into()));
             }
             for &chunk in payload[4..].as_chunks::<8>().0 {
                 if u64::from_le_bytes(chunk) == *t {

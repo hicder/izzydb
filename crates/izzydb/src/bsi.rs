@@ -1,6 +1,6 @@
 //! Seal-time construction of per-segment bit-sliced indexes.
 //!
-//! `cf_bsi` stores one presence bitmap and up to 64 value planes per
+//! `cf_records 0x02` stores one presence bitmap and up to 64 value planes per
 //! `(segment, attribute, 65,536-row chunk)`. The index is built when a segment is sealed
 //! (online writes) or emitted directly by the bulk importer, so it never adds per-insert
 //! read-modify-write amplification.
@@ -46,7 +46,7 @@ pub(crate) fn bsi_specs(schema: &CollectionSchema) -> Vec<BsiSpec> {
     specs
 }
 
-/// Build `cf_bsi` for all eligible attributes of `seg` from live rows visible inside `tx`.
+/// Build `cf_records 0x02` for all eligible attributes of `seg` from live rows visible inside `tx`.
 ///
 /// `seg` must already be sealed; rows are read in ascending `RowId` order so chunk boundaries
 /// and plane keys are emitted deterministically.

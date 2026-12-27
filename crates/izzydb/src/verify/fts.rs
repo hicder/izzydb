@@ -13,12 +13,11 @@ use izzydb_fts::{
     dl_over_tf_lower_bound,
 };
 use izzydb_storage::codec::{
-    FTS_DOC_LEN_TAG,
-    decode_doc_len_key, RowView,
+    FTS_DOC_LEN_TAG, POSTING_FTS_SKIP_TAG, REC_FTS_POS_TAG, decode_doc_len_key,
+    decode_fts_block_key, decode_fts_chunk_key, encode_fts_term_key, RowView,
 };
 use izzydb_storage::{
-    CF_FTS_POSITIONS,
-    CF_FTS_SKIPS, Storage,
+    CF_POSTINGS, CF_RECORDS, Storage,
 };
 
 
@@ -88,7 +87,7 @@ pub(super) fn verify_fts_invariants(
                     .insert(slot, analyzed.doc_len);
                 let idx_pos = entry.full_text_search.as_ref().unwrap().index_positions;
                 for (tok, term) in analyzed.terms {
-                    let tkey = izzydb_storage::codec::encode_fts_term_key(entry.id, &tok);
+                    let tkey = encode_fts_term_key(entry.id, &tok);
                     let te = exp_terms
                         .entry(tkey.clone())
                         .or_insert_with(|| (0, 0, f32::INFINITY, BTreeMap::new()));
@@ -154,43 +153,54 @@ pub(super) fn verify_fts_invariants(
         }
     }
 
-    // Check FTS terms, unified chunks in cf_fts_skips, and positions (filtered to live slots in visible segments).
+    // Check FTS terms (`default` 0x21), unified chunks in `cf_postings` 0x02, and positions
+    // in `cf_records` 0x03 (filtered to live slots in visible segments).
     let disk_terms: HashMap<Vec<u8>, Vec<u8>> = storage.all_fts_terms()?.into_iter().collect();
     let mut disk_chunks_by_tid: HashMap<TermId, BTreeMap<SkipChunk, Vec<u8>>> = HashMap::new();
     let mut total_disk_postings = 0usize;
-    storage.visit_cf_raw(CF_FTS_SKIPS, |k, v| {
-        if k.len() != 12 {
-            return Err(TreeError::InvariantViolation("12B skip chunk key expected".into()));
+    storage.visit_cf_prefix_raw(CF_POSTINGS, &[POSTING_FTS_SKIP_TAG], |k, v| {
+        if k.len() != 13 || k[0] != POSTING_FTS_SKIP_TAG {
+            return Err(TreeError::InvariantViolation(
+                "13B cf_postings 0x02 skip chunk key expected".into(),
+            ));
         }
-        let tid = u32::from_be_bytes(k[0..4].try_into().unwrap());
-        let seg = SegmentId::from_be_bytes(k[4..8].try_into().unwrap());
-        let chunk = u32::from_be_bytes(k[8..12].try_into().unwrap());
-        if !dropped.contains(seg) && seg_snap.segments.get(&seg).is_some_and(|e| e.is_visible()) {
+        let (tid, chunk) = decode_fts_chunk_key(k)?;
+        if !dropped.contains(chunk.seg())
+            && seg_snap
+                .segments
+                .get(&chunk.seg())
+                .is_some_and(|e| e.is_visible())
+        {
             let cv = FtsChunkView::parse(v)?;
             total_disk_postings += cv.count;
             disk_chunks_by_tid
                 .entry(tid)
                 .or_default()
-                .insert(SkipChunk::new(seg, chunk), v.to_vec());
+                .insert(chunk, v.to_vec());
         }
         Ok(())
     })?;
 
     let mut disk_positions_by_tid: HashMap<TermId, BTreeMap<RowBlock, Vec<u8>>> = HashMap::new();
     let mut total_disk_positions = 0usize;
-    storage.visit_cf_raw(CF_FTS_POSITIONS, |k, v| {
-        if k.len() != 12 {
-            return Err(TreeError::InvariantViolation("12B position key expected".into()));
+    storage.visit_cf_prefix_raw(CF_RECORDS, &[REC_FTS_POS_TAG], |k, v| {
+        if k.len() != 13 || k[0] != REC_FTS_POS_TAG {
+            return Err(TreeError::InvariantViolation(
+                "13B cf_records 0x03 position key expected".into(),
+            ));
         }
-        let tid = u32::from_be_bytes(k[0..4].try_into().unwrap());
-        let seg = SegmentId::from_be_bytes(k[4..8].try_into().unwrap());
-        let blk = u32::from_be_bytes(k[8..12].try_into().unwrap());
-        if !dropped.contains(seg) && seg_snap.segments.get(&seg).is_some_and(|e| e.is_visible()) {
+        let (tid, rblk) = decode_fts_block_key(k)?;
+        if !dropped.contains(rblk.seg())
+            && seg_snap
+                .segments
+                .get(&rblk.seg())
+                .is_some_and(|e| e.is_visible())
+        {
             total_disk_positions += 1;
             disk_positions_by_tid
                 .entry(tid)
                 .or_default()
-                .insert(RowBlock::new(seg, blk), v.to_vec());
+                .insert(rblk, v.to_vec());
         }
         Ok(())
     })?;
@@ -209,7 +219,7 @@ pub(super) fn verify_fts_invariants(
     for (tkey, (exp_df, exp_max_tf, exp_min_ratio, exp_blocks)) in &exp_terms {
         let Some(raw_rec) = disk_terms.get(tkey) else {
             return Err(TreeError::InvariantViolation(
-                "missing live FTS term in cf_fts_terms".into(),
+                "missing live FTS term in default 0x21 fts_terms".into(),
             ));
         };
         let rec = TermRecord::decode(raw_rec)?;
@@ -276,7 +286,7 @@ pub(super) fn verify_fts_invariants(
                     pblk.recompute_bounds_with(|slot| {
                         disk_dls
                             .get(&(
-                                u16::from_be_bytes([tkey[0], tkey[1]]),
+                                u16::from_be_bytes([tkey[1], tkey[2]]),
                                 rblk,
                             ))
                             .map_or(0, |d| d.get(slot))
@@ -325,14 +335,14 @@ pub(super) fn verify_fts_invariants(
         if let Some(exp_pos_blocks) = exp_positions.get(tkey) {
             let disk_pos_blocks = disk_positions_by_tid.get(&rec.term_id).ok_or_else(|| {
                 TreeError::InvariantViolation(format!(
-                    "missing cf_fts_positions for tid={}",
+                    "missing cf_records 0x03 FTS positions for tid={}",
                     rec.term_id
                 ))
             })?;
             for (rblk, exp_slots_pos) in exp_pos_blocks {
                 let raw_pos = disk_pos_blocks.get(rblk).ok_or_else(|| {
                     TreeError::InvariantViolation(format!(
-                        "missing cf_fts_positions block {rblk:?} for tid={}",
+                        "missing cf_records 0x03 FTS positions block {rblk:?} for tid={}",
                         rec.term_id
                     ))
                 })?;
@@ -350,7 +360,7 @@ pub(super) fn verify_fts_invariants(
                 disk_live.sort_unstable_by_key(|(s, _)| *s);
                 if disk_live != exp_sorted {
                     return Err(TreeError::InvariantViolation(format!(
-                        "cf_fts_positions (∩ live) mismatch at {rblk:?} for tid={}",
+                        "cf_records 0x03 FTS positions (∩ live) mismatch at {rblk:?} for tid={}",
                         rec.term_id
                     )));
                 }

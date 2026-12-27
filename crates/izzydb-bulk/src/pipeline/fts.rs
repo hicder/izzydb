@@ -28,6 +28,7 @@ use super::*;
 pub(super) fn emit_sorted_kv_sst(
     bundle_dir: &Path,
     cf_name: &str,
+    rel_prefix: &str,
     target_sst_bytes: u64,
     sorter: ExternalSorter<KvItem>,
 ) -> Result<Vec<SstFileInfo>> {
@@ -38,7 +39,7 @@ pub(super) fn emit_sorted_kv_sst(
         cf_name,
         &opts,
         target_sst_bytes,
-        format!("{cf_name}/part-00"),
+        rel_prefix.to_owned(),
     );
     let mut iter = sorter.into_sorted_iter()?;
     while let Some(item) = iter.next_item()? {

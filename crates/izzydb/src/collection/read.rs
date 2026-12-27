@@ -25,7 +25,7 @@ impl Collection {
             return Ok(None);
         };
         let row_bytes = self.storage.get_row_bytes_pinned(row)?.ok_or_else(|| {
-            TreeError::InvariantViolation(format!("doc {id} mapped to {row:?} missing in cf_rows"))
+            TreeError::InvariantViolation(format!("doc {id} mapped to {row:?} missing in cf_records 0x01"))
         })?;
         let view = RowView::parse(&row_bytes)?;
         let embedding = if view.has_vector() {
@@ -72,7 +72,7 @@ impl Collection {
             to_fetch.iter().zip(row_slices.iter()).enumerate()
         {
             let slice = opt_slice.as_ref().ok_or_else(|| {
-                TreeError::InvariantViolation(format!("row {row:?} missing in cf_rows"))
+                TreeError::InvariantViolation(format!("row {row:?} missing in cf_records 0x01"))
             })?;
             let view = RowView::parse(slice)?;
             if view.has_vector() {

@@ -1,5 +1,5 @@
-//! Merge-operand staging for in-place cell patches (`cf_rows`, `cf_columns`,
-//! `cf_attr_postings`) staged through the transaction overlay.
+//! Merge-operand staging for in-place cell patches (`cf_records` `0x01`, `cf_columns`,
+//! `cf_postings` `0x01`) staged through the transaction overlay.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

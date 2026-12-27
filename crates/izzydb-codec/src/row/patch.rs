@@ -1,4 +1,4 @@
-//! `RowPatch` merge operands for `cf_rows`.
+//! `RowPatch` merge operands for `cf_records 0x01`.
 //!
 //! Binary format (v1):
 //! ```text
@@ -209,7 +209,7 @@ pub fn merge_row_operands(existing: Option<&[u8]>, operands: &[&[u8]]) -> Result
             let (attr_id, kind, start, end) = view.dir_entry(idx);
             if end < start || end > bytes.len() {
                 return Err(TreeError::CorruptedData(
-                    "cf_rows directory offset out of bounds".into(),
+                    "cf_records 0x01 directory offset out of bounds".into(),
                 ));
             }
             merged.insert(attr_id, (kind, &bytes[start..end]));

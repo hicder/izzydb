@@ -24,8 +24,7 @@ use izzydb::node::decode_f32_into;
 use izzydb::rabitq::{EncodeScratch, RabitqQuantizer};
 use izzydb::schema::{AttributeType, AttributeValue, CollectionSchema, FullTextSearchConfig};
 use izzydb::storage::{
-    CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_FTS_POSITIONS,
-    CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_RABITQ_CODES, CF_ROWS, CF_SLABS,
+    CF_COLUMNS, CF_POSTINGS, CF_RECORDS, CF_SLABS, DEFAULT_CF_NAME,
     cf_options_for, default_sst_block_cache, doc_key,
 };
 use izzydb_storage::{RabitqChunkBuilder, VectorChunkBuilder};
@@ -203,11 +202,9 @@ pub fn emit_segment_range_ssts(
     } else {
         None
     };
-    let rows_opts = cf_options_for(CF_ROWS, &block_cache)?;
+    let records_opts = cf_options_for(CF_RECORDS, &block_cache)?;
     let slabs_opts = cf_options_for(CF_SLABS, &block_cache)?;
-    let rabitq_chunks_opts = cf_options_for(CF_RABITQ_CODES, &block_cache)?;
     let cols_opts = cf_options_for(CF_COLUMNS, &block_cache)?;
-    let bsi_opts = cf_options_for(CF_BSI, &block_cache)?;
 
     let worker_results: Vec<WorkerSegAccum> = pool.install(|| -> Result<Vec<_>> {
         seg_ranges
@@ -223,10 +220,10 @@ pub fn emit_segment_range_ssts(
 
                 let mut rows_sink = SstSink::new(
                     bundle_dir.to_path_buf(),
-                    CF_ROWS,
-                    &rows_opts,
+                    CF_RECORDS,
+                    &records_opts,
                     target_sst_bytes,
-                    format!("{CF_ROWS}/part-{w_idx:02}"),
+                    format!("{CF_RECORDS}/rows-part-{w_idx:02}"),
                 );
                 let mut vec_chunks_sink = if has_vectors {
                     Some(SstSink::new(
@@ -242,10 +239,10 @@ pub fn emit_segment_range_ssts(
                 let mut rabitq_chunks_sink = if rabitq_ctx.is_some() {
                     Some(SstSink::new(
                         bundle_dir.to_path_buf(),
-                        CF_RABITQ_CODES,
-                        &rabitq_chunks_opts,
+                        CF_SLABS,
+                        &slabs_opts,
                         target_sst_bytes,
-                        format!("{CF_RABITQ_CODES}/part-{w_idx:02}"),
+                        format!("{CF_SLABS}/rabitq-part-{w_idx:02}"),
                     ))
                 } else {
                     None
@@ -271,10 +268,10 @@ pub fn emit_segment_range_ssts(
                 let mut bsi_sink = if !bsi_specs.is_empty() {
                     Some(SstSink::new(
                         bundle_dir.to_path_buf(),
-                        CF_BSI,
-                        &bsi_opts,
+                        CF_RECORDS,
+                        &records_opts,
                         target_sst_bytes,
-                        format!("{CF_BSI}/part-{w_idx:02}"),
+                        format!("{CF_RECORDS}/bsi-part-{w_idx:02}"),
                     ))
                 } else {
                     None
@@ -430,7 +427,7 @@ pub fn emit_segment_range_ssts(
                         if let Some(ref mut shard) = id_map_shard {
                             shard.push(KvItem {
                                 key: doc_key(doc_id).to_vec(),
-                                val: row_key(row_id).to_vec(),
+                                val: row_id.to_be_bytes().to_vec(),
                             })?;
                         }
 
@@ -741,34 +738,18 @@ pub fn emit_segment_range_ssts(
     let mut merged_fts_stats: BTreeMap<AttrId, AttrFtsStats> = BTreeMap::new();
     let mut slabs_doc_ids_ssts: Vec<SstFileInfo> = Vec::new();
     let mut slabs_vec_chunks_ssts: Vec<SstFileInfo> = Vec::new();
+    let mut slabs_rabitq_ssts: Vec<SstFileInfo> = Vec::new();
+    let mut records_rows_ssts: Vec<SstFileInfo> = Vec::new();
+    let mut records_bsi_ssts: Vec<SstFileInfo> = Vec::new();
+    let mut cols_ssts: Vec<SstFileInfo> = Vec::new();
 
     for w in worker_results {
-        if !w.rows_ssts.is_empty() {
-            cf_files
-                .entry(CF_ROWS.to_owned())
-                .or_default()
-                .extend(w.rows_ssts);
-        }
+        records_rows_ssts.extend(w.rows_ssts);
         slabs_doc_ids_ssts.extend(w.doc_ids_ssts);
         slabs_vec_chunks_ssts.extend(w.vec_chunks_ssts);
-        if !w.rabitq_chunks_ssts.is_empty() {
-            cf_files
-                .entry(CF_RABITQ_CODES.to_owned())
-                .or_default()
-                .extend(w.rabitq_chunks_ssts);
-        }
-        if !w.cols_ssts.is_empty() {
-            cf_files
-                .entry(CF_COLUMNS.to_owned())
-                .or_default()
-                .extend(w.cols_ssts);
-        }
-        if !w.bsi_ssts.is_empty() {
-            cf_files
-                .entry(CF_BSI.to_owned())
-                .or_default()
-                .extend(w.bsi_ssts);
-        }
+        slabs_rabitq_ssts.extend(w.rabitq_chunks_ssts);
+        cols_ssts.extend(w.cols_ssts);
+        records_bsi_ssts.extend(w.bsi_ssts);
         seg_metas.extend(w.seg_metas);
         zones.extend(w.zones);
         doc_len_blocks.extend(w.doc_len_blocks);
@@ -778,25 +759,30 @@ pub fn emit_segment_range_ssts(
             entry.total_tokens += st.total_tokens;
         }
     }
-    // Keep `cf_slabs` SSTs ordered by tag: all 0x01 doc-ID parts before all 0x02
-    // vector-chunk parts, each group ascending by segment.
-    slabs_doc_ids_ssts.extend(slabs_vec_chunks_ssts);
-    if !slabs_doc_ids_ssts.is_empty() {
-        cf_files.insert(CF_SLABS.to_owned(), slabs_doc_ids_ssts);
+    if !cols_ssts.is_empty() {
+        cf_files.insert(CF_COLUMNS.to_owned(), cols_ssts);
     }
 
+    let mut default_id_map_files: Vec<SstFileInfo> = Vec::new();
     if let Some(sorter) = id_map_sorter {
-        let files = emit_sorted_kv_sst(bundle_dir, CF_ID_MAP, target_sst_bytes, sorter)?;
-        if !files.is_empty() {
-            cf_files.insert(CF_ID_MAP.to_owned(), files);
-        }
+        default_id_map_files = emit_sorted_kv_sst(
+            bundle_dir,
+            DEFAULT_CF_NAME,
+            "default/id-map-part-00",
+            target_sst_bytes,
+            sorter,
+        )?;
     }
 
+    let mut postings_attr_files: Vec<SstFileInfo> = Vec::new();
     if let Some(sorter) = attr_postings_sorter {
-        let files = emit_sorted_kv_sst(bundle_dir, CF_ATTR_POSTINGS, target_sst_bytes, sorter)?;
-        if !files.is_empty() {
-            cf_files.insert(CF_ATTR_POSTINGS.to_owned(), files);
-        }
+        postings_attr_files = emit_sorted_kv_sst(
+            bundle_dir,
+            CF_POSTINGS,
+            "cf_postings/attr-part-00",
+            target_sst_bytes,
+            sorter,
+        )?;
     }
     let attr_count_deltas = if let Some(sorter) = attr_counts_sorter {
         collect_summed_counts(sorter)?
@@ -804,6 +790,9 @@ pub fn emit_segment_range_ssts(
         Vec::new()
     };
 
+    let mut postings_skip_files: Vec<SstFileInfo> = Vec::new();
+    let mut records_pos_files: Vec<SstFileInfo> = Vec::new();
+    let mut default_terms_files: Vec<SstFileInfo> = Vec::new();
     let (new_fts_terms, updated_fts_terms, next_fts_term_id) = if let Some(sorter) = fts_sorter {
         let attr_lookup: HashMap<AttrId, bool> = fts_attrs
             .iter()
@@ -859,46 +848,46 @@ pub fn emit_segment_range_ssts(
             skips_shard.finish()?;
             positions_shard.finish()?;
 
-            let skips_files =
-                emit_sorted_kv_sst(bundle_dir, CF_FTS_SKIPS, target_sst_bytes, skips_sorter)?;
-            let positions_files = emit_sorted_kv_sst(
+            postings_skip_files = emit_sorted_kv_sst(
                 bundle_dir,
-                CF_FTS_POSITIONS,
+                CF_POSTINGS,
+                "cf_postings/fts-skips-part-00",
+                target_sst_bytes,
+                skips_sorter,
+            )?;
+            records_pos_files = emit_sorted_kv_sst(
+                bundle_dir,
+                CF_RECORDS,
+                "cf_records/fts-pos-part-00",
                 target_sst_bytes,
                 positions_sorter,
             )?;
-            if !skips_files.is_empty() {
-                cf_files.insert(CF_FTS_SKIPS.to_owned(), skips_files);
-            }
-            if !positions_files.is_empty() {
-                cf_files.insert(CF_FTS_POSITIONS.to_owned(), positions_files);
-            }
             (new_terms, upd_terms, next_tid)
         } else {
-            let terms_opts = cf_options_for(CF_FTS_TERMS, &block_cache)?;
-            let skips_opts = cf_options_for(CF_FTS_SKIPS, &block_cache)?;
-            let positions_opts = cf_options_for(CF_FTS_POSITIONS, &block_cache)?;
+            let terms_opts = cf_options_for(DEFAULT_CF_NAME, &block_cache)?;
+            let skips_opts = cf_options_for(CF_POSTINGS, &block_cache)?;
+            let positions_opts = cf_options_for(CF_RECORDS, &block_cache)?;
 
             let mut terms_sink = SstSink::new(
                 bundle_dir.to_path_buf(),
-                CF_FTS_TERMS,
+                DEFAULT_CF_NAME,
                 &terms_opts,
                 target_sst_bytes,
-                format!("{CF_FTS_TERMS}/part-00"),
+                "default/fts-terms-part-00",
             );
             let mut skips_sink = SstSink::new(
                 bundle_dir.to_path_buf(),
-                CF_FTS_SKIPS,
+                CF_POSTINGS,
                 &skips_opts,
                 target_sst_bytes,
-                format!("{CF_FTS_SKIPS}/part-00"),
+                "cf_postings/fts-skips-part-00",
             );
             let mut positions_sink = SstSink::new(
                 bundle_dir.to_path_buf(),
-                CF_FTS_POSITIONS,
+                CF_RECORDS,
                 &positions_opts,
                 target_sst_bytes,
-                format!("{CF_FTS_POSITIONS}/part-00"),
+                "cf_records/fts-pos-part-00",
             );
 
             let next_tid = emit_fts_streams_inner(
@@ -913,23 +902,41 @@ pub fn emit_segment_range_ssts(
                 &mut |k, v| positions_sink.put(k, v),
             )?;
 
-            let tf = terms_sink.finish()?;
-            let sf = skips_sink.finish()?;
-            let posf = positions_sink.finish()?;
-            if !tf.is_empty() {
-                cf_files.insert(CF_FTS_TERMS.to_owned(), tf);
-            }
-            if !sf.is_empty() {
-                cf_files.insert(CF_FTS_SKIPS.to_owned(), sf);
-            }
-            if !posf.is_empty() {
-                cf_files.insert(CF_FTS_POSITIONS.to_owned(), posf);
-            }
+            default_terms_files = terms_sink.finish()?;
+            postings_skip_files = skips_sink.finish()?;
+            records_pos_files = positions_sink.finish()?;
             (Vec::new(), Vec::new(), next_tid)
         }
     } else {
         (Vec::new(), Vec::new(), fts_next_term_id_init)
     };
+
+    // Assemble each shared CF in strictly ascending leading-tag order.
+    let mut slabs_files = slabs_doc_ids_ssts; // 0x01
+    slabs_files.extend(slabs_vec_chunks_ssts); // 0x02
+    slabs_files.extend(slabs_rabitq_ssts); // 0x04
+    if !slabs_files.is_empty() {
+        cf_files.insert(CF_SLABS.to_owned(), slabs_files);
+    }
+
+    let mut records_files = records_rows_ssts; // 0x01
+    records_files.extend(records_bsi_ssts); // 0x02
+    records_files.extend(records_pos_files); // 0x03
+    if !records_files.is_empty() {
+        cf_files.insert(CF_RECORDS.to_owned(), records_files);
+    }
+
+    let mut postings_files = postings_attr_files; // 0x01
+    postings_files.extend(postings_skip_files); // 0x02
+    if !postings_files.is_empty() {
+        cf_files.insert(CF_POSTINGS.to_owned(), postings_files);
+    }
+
+    let mut default_files = default_id_map_files; // 0x20
+    default_files.extend(default_terms_files); // 0x21
+    if !default_files.is_empty() {
+        cf_files.insert(DEFAULT_CF_NAME.to_owned(), default_files);
+    }
 
     Ok(SegmentPassOutputs {
         cf_files,

@@ -139,7 +139,7 @@ pub(super) fn eval_token_sequence_predicate(
     unique_term_ids.sort_unstable();
     unique_term_ids.dedup();
 
-    let mut pos_keys: Vec<[u8; 12]> = Vec::with_capacity(unique_term_ids.len());
+    let mut pos_keys: Vec<[u8; 13]> = Vec::with_capacity(unique_term_ids.len());
     let mut matched_rows: Vec<RowId> = Vec::new();
     for (block_id, cand_mask) in candidate_blocks {
         match_block_positions(
@@ -168,7 +168,7 @@ pub(super) fn match_block_positions(
     prefix_recs: &[TermRecord],
     rel_positions: &[u32],
     last_as_prefix: bool,
-    pos_keys: &mut Vec<[u8; 12]>,
+    pos_keys: &mut Vec<[u8; 13]>,
     out_rows: &mut Vec<RowId>,
 ) -> Result<()> {
     pos_keys.clear();

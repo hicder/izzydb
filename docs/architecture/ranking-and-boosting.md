@@ -2,7 +2,7 @@
 
 This document describes how `izzydb` executes the generalized `RankBy` AST (BM25, filter boosts, attribute scores, multiplicative products) and attribute-ordered queries (`OrderBy`). Implementation: [`rank.rs`](../../crates/izzydb-core/src/rank.rs) (AST, math, normalization), [`maxscore/mod.rs`](../../crates/izzydb-fts/src/maxscore/mod.rs) (pruned lexical execution), [`planner/rank.rs`](../../crates/izzydb/src/planner/rank.rs) (shape planning), [`rank_eval/mod.rs`](../../crates/izzydb/src/rank_eval/mod.rs) (exact executors), [`order_by.rs`](../../crates/izzydb/src/order_by.rs) (index-order scan).
 
-Attribute scores read through `AttrReader` (`cf_columns` on sealed segments and zero-copy `RowView` in `cf_rows` on open segments; merge operands fold transparently on both); filter boosts compile through the query planner into `RowSource` / `RowSet` or per-row checks; `OrderBy` streams value-major `cf_attr_postings` keys.
+Attribute scores read through `AttrReader` (`cf_columns` on sealed segments and zero-copy `RowView` in `cf_records` `0x01` on open segments; merge operands fold transparently on both); filter boosts compile through the query planner into `RowSource` / `RowSet` or per-row checks; `OrderBy` streams value-major `cf_postings` `0x01` keys.
 
 ## 1. The AST and its invariants
 
@@ -80,7 +80,7 @@ Pure lexical expressions keep the posting-union bitmap population, so per-facet 
 
 `Collection::order_by(&[OrderBySpec], filter, top_k)` (alias of `query_ordered`) returns the top-k documents by one or more ordered scalar attributes (`Int`, `Uint`, `Float`, `String`), `Asc` / `Desc`, `NullsFirst` / `NullsLast` per key. The primary key must be `filterable`; secondary keys are read via `AttrReader`.
 
-- **Streaming path (default).** Walks value-major `cf_attr_postings` for the primary `(attr_id, type_tag)` prefix, forward for `Asc` and reverse for `Desc`; keys are grouped by `(encoded_val, seg)` in sorted value order. For each value group, segment `SegPosting`s are merged into a `RowSet`, ANDed with `SegmentTableSnapshot` liveness and the filter, resolved to `DocId`s via `RowResolver`, and ordered by any secondary keys (`DocId` tie-breaker). The scan **stops as soon as `top_k` rows exist** at a value boundary.
+- **Streaming path (default).** Walks value-major `cf_postings` `0x01` for the primary `(attr_id, type_tag)` prefix, forward for `Asc` and reverse for `Desc`; keys are grouped by `(encoded_val, seg)` in sorted value order. For each value group, segment `SegPosting`s are merged into a `RowSet`, ANDed with `SegmentTableSnapshot` liveness and the filter, resolved to `DocId`s via `RowResolver`, and ordered by any secondary keys (`DocId` tie-breaker). The scan **stops as soon as `top_k` rows exist** at a value boundary.
 - **Selective-filter crossover.** When the filter materializes to at most `8,192` rows, matches are fetched via `AttrReader` / `ColumnReader` and sorted in memory. Dictionary-encoded `String` sort keys are loaded as compact `(chunk_idx, code)` values against the batch's chunk dictionaries rather than allocating a string per row; comparisons use integer code order when both values share a sorted dictionary and borrowed dictionary bytes otherwise, and only the winning `top_k` rows materialize `ScalarValue::String`. FSST-encoded `String` sort keys decode only the selected candidate slots into a reusable scratch buffer (the scalar reader path for FSST-only attributes, or the dictionary-string path when a dictionary+FSST chunk fell back to FSST). The same sort path orders rows within value groups by secondary keys.
 - **Nulls.** Documents with an absent/`Null` primary key (`IsNull`) are emitted before the scan for `NullsFirst`, or appended after it (only if rows remain) for `NullsLast`.
 - **Float ordering.** `-0.0` and `0.0` share one key (the index normalizes them), so they tie and break by `DocId`; NaN is rejected at write time.
@@ -103,7 +103,7 @@ Pure lexical expressions keep the posting-union bitmap population, so per-facet 
 | `BM25 x BM25` (exact fallback) | ~6 ms |
 | `Sum(Saturate, Filter)` (candidate scan, no BM25) | ~12 ms |
 
-Modifier queries cost more than plain BM25 because surviving candidates read attributes via `AttrReader` / `cf_rows`; a strong modifier bound (e.g. a large additive weight) weakens pruning because `theta - add_ub` stays small.
+Modifier queries cost more than plain BM25 because surviving candidates read attributes via `AttrReader` / `cf_records` `0x01`; a strong modifier bound (e.g. a large additive weight) weakens pruning because `theta - add_ub` stays small.
 
 ## 6. Testing
 

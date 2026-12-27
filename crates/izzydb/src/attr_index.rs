@@ -1,4 +1,4 @@
-//! Per-segment value-major attribute index (`cf_attr_postings`, `default[0x06]`, `default[0x12]`).
+//! Per-segment value-major attribute index (`cf_postings 0x01`, `default[0x06]`, `default[0x12]`).
 
 use izzydb_core::config::RowId;
 use izzydb_core::error::Result;
@@ -13,7 +13,7 @@ use crate::segments::RowIndexHook;
 
 /// Per-segment inverted attribute index hook.
 ///
-/// On insert: writes segment-scoped postings (`cf_attr_postings`), increments live counts
+/// On insert: writes segment-scoped postings (`cf_postings 0x01`), increments live counts
 /// (`default[0x06]`), and widens per-segment zone maps (`default[0x12]`).
 /// On delete: decrements live counts (`default[0x06]`) only; postings and zones stay immutable
 /// until segment compaction drops dead segments.
