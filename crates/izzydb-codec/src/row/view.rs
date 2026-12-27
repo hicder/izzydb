@@ -9,7 +9,7 @@ use izzydb_core::schema::{
 use super::super::*;
 use super::*;
 
-/// Zero-copy view over a v3 `cf_rows` blob supporting O(log F) single-attribute reads.
+/// Zero-copy view over a v3 `cf_records 0x01` blob supporting O(log F) single-attribute reads.
 #[derive(Debug, Clone, Copy)]
 pub struct RowView<'a> {
     bytes: &'a [u8],
@@ -22,26 +22,26 @@ impl<'a> RowView<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() < ROW_HEADER_LEN {
             return Err(TreeError::CorruptedData(
-                "cf_rows payload too short".into(),
+                "cf_records 0x01 payload too short".into(),
             ));
         }
         if bytes[0] != ROW_FORMAT_V3 {
             return Err(TreeError::CorruptedData(format!(
-                "unsupported cf_rows format version: {}",
+                "unsupported cf_records 0x01 format version: {}",
                 bytes[0]
             )));
         }
         let flags = bytes[1];
         if (flags & !ROW_FLAG_HAS_VECTOR) != 0 {
             return Err(TreeError::CorruptedData(format!(
-                "unknown cf_rows flags: {flags:#04x}"
+                "unknown cf_records 0x01 flags: {flags:#04x}"
             )));
         }
         let count = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
         let dir_end = ROW_HEADER_LEN + count * ROW_DIR_ENTRY_LEN;
         if bytes.len() < dir_end {
             return Err(TreeError::CorruptedData(
-                "cf_rows directory truncated".into(),
+                "cf_records 0x01 directory truncated".into(),
             ));
         }
         Ok(Self {
@@ -145,7 +145,7 @@ impl<'a> RowView<'a> {
             Some(RowFieldRef::Scalar(RawScalar::Float(v))) => ScalarValue::Float(v),
             Some(RowFieldRef::Scalar(RawScalar::Str(b))) => ScalarValue::String(
                 String::from_utf8(b.to_vec())
-                    .map_err(|_| TreeError::CorruptedData("cf_rows string not utf-8".into()))?,
+                    .map_err(|_| TreeError::CorruptedData("cf_records 0x01 string not utf-8".into()))?,
             ),
             _ => ScalarValue::Null,
         })

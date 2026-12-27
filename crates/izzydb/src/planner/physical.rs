@@ -127,7 +127,7 @@ pub(crate) enum ResidualEval {
     PostingMembership,
     /// `cf_columns` block evaluation (sealed, columnized, scalar-only).
     ColumnBlocks,
-    /// `cf_rows` + `RowView::matches_filter`.
+    /// `cf_records 0x01` + `RowView::matches_filter`.
     RowView,
 }
 

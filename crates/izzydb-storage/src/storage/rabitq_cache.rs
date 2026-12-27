@@ -1,4 +1,4 @@
-//! Bounded resident cache of flat per-segment `cf_rabitq_codes` slabs.
+//! Bounded resident cache of flat per-segment `cf_slabs 0x04` slabs.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use izzydb_core::config::SegmentId;
 pub const DEFAULT_RABITQ_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Bounded resident cache storing one contiguous `row_count * stride` byte slab per cached
-/// sealed segment (`cf_rabitq_codes`).
+/// sealed segment (`cf_slabs 0x04`).
 ///
 /// Eliminates chunk-boundary math, mask-tail cache misses, and DTLB fragmentation on hot
 /// `RabitqScan` loops: row `(seg, local)` reads `&slab[local * stride ..]` directly while FIFO

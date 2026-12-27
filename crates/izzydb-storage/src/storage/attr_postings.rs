@@ -9,19 +9,19 @@ use izzydb_core::config::{AttrId, RowId, SegmentId};
 use izzydb_core::error::{Result, TreeError};
 
 use crate::codec::{
-    ATTR_COUNT_TAG, SegPosting, ZONE_TAG, ZoneEntry, decode_row_key, encode_attr_prefix, row_key,
-    split_posting_key,
+    ATTR_COUNT_TAG, POSTING_ATTR_TAG, REC_ROW_TAG, SegPosting, ZONE_TAG, ZoneEntry,
+    decode_row_key, encode_attr_prefix, prefix_upper_bound, row_key, split_posting_key,
 };
 
 use super::*;
 
 /// Bounded FIFO cache of immutable sealed-segment attribute postings.
 ///
-/// `cf_attr_postings` entries for sealed segments never change, so decoded bitmaps can be
+/// `cf_postings` 0x01 entries for sealed segments never change, so decoded bitmaps can be
 /// reused across queries. Open-segment postings bypass the cache because they are mutated.
 ///
 /// ```text
-/// // ~153 segments × 2 postings/query, keyed by the full posting key (attr value || seg)
+/// // ~153 segments × 2 postings/query, keyed by the full `cf_postings` 0x01 key
 /// cache.get(&make_posting_key(&key, seg))
 /// ```
 pub struct AttrPostingCache {
@@ -29,7 +29,7 @@ pub struct AttrPostingCache {
     capacity_bytes: usize,
     /// Current resident bytes across all cached entries.
     used_bytes: usize,
-    /// Decoded postings keyed by the full `cf_attr_postings` key.
+    /// Decoded postings keyed by the full `cf_postings` 0x01 key.
     map: HashMap<Vec<u8>, Arc<RoaringBitmap>>,
     /// Insertion order used for FIFO eviction; never contains duplicate keys.
     order: VecDeque<Vec<u8>>,
@@ -80,10 +80,13 @@ impl AttrPostingCache {
 
     pub(crate) fn remove_attr(&mut self, attr_id: AttrId) {
         let prefix = attr_id.to_be_bytes();
+        let matches = |key: &[u8]| {
+            key.len() >= 3 && key[0] == POSTING_ATTR_TAG && key[1..3] == prefix
+        };
         let removed: Vec<Vec<u8>> = self
             .map
             .keys()
-            .filter(|key| key.len() >= 2 && key[..2] == prefix)
+            .filter(|key| matches(key.as_slice()))
             .cloned()
             .collect();
         for key in removed {
@@ -91,7 +94,7 @@ impl AttrPostingCache {
                 self.used_bytes = self.used_bytes.saturating_sub(Self::entry_bytes(&key, &bm));
             }
         }
-        self.order.retain(|key| !(key.len() >= 2 && key[..2] == prefix));
+        self.order.retain(|key| !matches(key.as_slice()));
     }
 
     pub(crate) fn remove_segment(&mut self, seg: SegmentId) {
@@ -132,7 +135,7 @@ impl Storage {
     }
 
     pub fn get_attr_posting(&self, key: &[u8]) -> Result<Option<SegPosting>> {
-        let cf = self.cf(CF_ATTR_POSTINGS)?;
+        let cf = self.cf(CF_POSTINGS)?;
         match self.db.get_pinned_cf(cf, key).map_err(map_db_err)? {
             Some(bytes) => Ok(Some(SegPosting::decode(&bytes)?)),
             None => Ok(None),
@@ -146,7 +149,7 @@ impl Storage {
         if sorted_keys.is_empty() {
             return Ok(Vec::new());
         }
-        let cf = self.cf(CF_ATTR_POSTINGS)?;
+        let cf = self.cf(CF_POSTINGS)?;
         let results = self.db.batched_multi_get_cf(cf, sorted_keys.iter(), true);
         let mut out = Vec::with_capacity(sorted_keys.len());
         for res in results {
@@ -155,8 +158,8 @@ impl Storage {
         Ok(out)
     }
 
-    /// Fetch `cf_attr_postings` entries for one attribute key across ascending `segs` using a
-    /// single flat key scratch buffer (no per-segment `Vec` allocation).
+    /// Fetch `cf_postings` 0x01 entries for one untagged attribute key across ascending `segs`
+    /// using a single flat key scratch buffer (no per-segment `Vec` allocation).
     pub fn multi_get_attr_posting_slices_for_segs(
         &self,
         attr_key: &[u8],
@@ -165,14 +168,15 @@ impl Storage {
         if sorted_segs.is_empty() {
             return Ok(Vec::new());
         }
-        let key_len = attr_key.len() + 4;
+        let key_len = 1 + attr_key.len() + 4;
         let mut buf = vec![0u8; key_len * sorted_segs.len()];
         for (idx, &seg) in sorted_segs.iter().enumerate() {
             let off = idx * key_len;
-            buf[off..off + attr_key.len()].copy_from_slice(attr_key);
-            buf[off + attr_key.len()..off + key_len].copy_from_slice(&seg.to_be_bytes());
+            buf[off] = POSTING_ATTR_TAG;
+            buf[off + 1..off + 1 + attr_key.len()].copy_from_slice(attr_key);
+            buf[off + 1 + attr_key.len()..off + key_len].copy_from_slice(&seg.to_be_bytes());
         }
-        let cf = self.cf(CF_ATTR_POSTINGS)?;
+        let cf = self.cf(CF_POSTINGS)?;
         let results = self
             .db
             .batched_multi_get_cf(cf, buf.chunks_exact(key_len), true);
@@ -189,12 +193,17 @@ impl Storage {
         mut visit: impl FnMut(SegmentId, &[u8]) -> Result<()>,
     ) -> Result<()> {
         debug_assert!(attr_key.len() >= 3);
-        let cf = self.cf(CF_ATTR_POSTINGS)?;
+        let cf = self.cf(CF_POSTINGS)?;
+        let mut seek_key = Vec::with_capacity(1 + attr_key.len());
+        seek_key.push(POSTING_ATTR_TAG);
+        seek_key.extend_from_slice(attr_key);
         let mut ro = ReadOptions::default();
-        ro.set_prefix_same_as_start(true);
+        if let Some(bound) = prefix_upper_bound(&seek_key) {
+            ro.set_iterate_upper_bound(bound);
+        }
         let iter =
             self.db
-                .iterator_cf_opt(cf, ro, IteratorMode::From(attr_key, Direction::Forward));
+                .iterator_cf_opt(cf, ro, IteratorMode::From(&seek_key, Direction::Forward));
         for item in iter {
             let (k, v) = item.map_err(map_db_err)?;
             let (prefix, seg) = split_posting_key(&k)?;
@@ -213,19 +222,23 @@ impl Storage {
         start_val: &[u8],
         mut visit: impl FnMut(&[u8], SegmentId, &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let cf = self.cf(CF_ATTR_POSTINGS)?;
-        let prefix = encode_attr_prefix(attr_id, type_tag);
-        let mut seek_key = Vec::with_capacity(prefix.len() + start_val.len());
-        seek_key.extend_from_slice(&prefix);
+        let cf = self.cf(CF_POSTINGS)?;
+        let attr_prefix = encode_attr_prefix(attr_id, type_tag);
+        let mut tagged_prefix = [POSTING_ATTR_TAG; 4];
+        tagged_prefix[1..4].copy_from_slice(&attr_prefix);
+        let mut seek_key = Vec::with_capacity(tagged_prefix.len() + start_val.len());
+        seek_key.extend_from_slice(&tagged_prefix);
         seek_key.extend_from_slice(start_val);
         let mut ro = ReadOptions::default();
-        ro.set_prefix_same_as_start(true);
+        if let Some(bound) = prefix_upper_bound(&tagged_prefix) {
+            ro.set_iterate_upper_bound(bound);
+        }
         let iter =
             self.db
                 .iterator_cf_opt(cf, ro, IteratorMode::From(&seek_key, Direction::Forward));
         for item in iter {
             let (k, v) = item.map_err(map_db_err)?;
-            if !k.starts_with(&prefix) {
+            if !k.starts_with(&tagged_prefix) {
                 break;
             }
             let (val_prefix, seg) = split_posting_key(&k)?;
@@ -241,13 +254,20 @@ impl Storage {
         seg: SegmentId,
         mut visit: impl FnMut(RowId, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let cf = self.cf(CF_ROWS)?;
+        let cf = self.cf(CF_RECORDS)?;
         let start = row_key(RowId::new(seg, 0));
-        let iter = self
-            .db
-            .iterator_cf(cf, IteratorMode::From(&start, Direction::Forward));
+        let mut ro = ReadOptions::default();
+        if let Some((_, hi)) = crate::codec::tagged_seg_range(REC_ROW_TAG, seg) {
+            ro.set_iterate_upper_bound(hi);
+        }
+        let iter =
+            self.db
+                .iterator_cf_opt(cf, ro, IteratorMode::From(&start, Direction::Forward));
         for item in iter {
             let (k, v) = item.map_err(map_db_err)?;
+            if k.len() != 9 || k[0] != REC_ROW_TAG {
+                break;
+            }
             let row = decode_row_key(&k)?;
             if row.seg() != seg {
                 break;
@@ -257,8 +277,9 @@ impl Storage {
         Ok(())
     }
 
-    /// Visit all `(val_bytes, seg, posting_bytes)` for `(attr_id, type_tag)` in `cf_attr_postings`,
-    /// ordered forward (`reverse == false`) or reverse (`reverse == true`) by `(val_bytes, seg)`.
+    /// Visit all `(val_bytes, seg, posting_bytes)` for `(attr_id, type_tag)` in `cf_postings`
+    /// 0x01, ordered forward (`reverse == false`) or reverse (`reverse == true`) by
+    /// `(val_bytes, seg)`.
     pub fn visit_attr_postings_prefix(
         &self,
         attr_id: AttrId,
@@ -266,8 +287,10 @@ impl Storage {
         reverse: bool,
         mut visit: impl FnMut(&[u8], SegmentId, &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let cf = self.cf(CF_ATTR_POSTINGS)?;
-        let prefix = encode_attr_prefix(attr_id, type_tag);
+        let cf = self.cf(CF_POSTINGS)?;
+        let attr_prefix = encode_attr_prefix(attr_id, type_tag);
+        let mut prefix = [POSTING_ATTR_TAG; 4];
+        prefix[1..4].copy_from_slice(&attr_prefix);
         let mut options = ReadOptions::default();
         options.set_iterate_range(PrefixRange(&prefix[..]));
         options.set_total_order_seek(true);

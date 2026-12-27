@@ -1,4 +1,4 @@
-//! Unified per-chunk skip + compact posting container stored in `cf_fts_skips`.
+//! Unified per-chunk skip + compact posting container stored in `cf_postings 0x02`.
 
 use izzydb_core::config::FTS_SKIP_CHUNK_SIZE;
 use izzydb_core::error::{Result, TreeError};
@@ -131,7 +131,7 @@ impl FtsChunkLayout {
     }
 }
 
-/// Zero-copy view over an encoded `FtsChunk` value in `cf_fts_skips`.
+/// Zero-copy view over an encoded `FtsChunk` value in `cf_postings 0x02`.
 ///
 /// Exposes both the Block-Max skip bounds and the compact posting payload slice for each
 /// active block in the 256-block chunk.
@@ -223,7 +223,7 @@ fn read_end_at(u16_offsets: bool, ends_bytes: &[u8], idx: usize) -> usize {
     }
 }
 
-/// Encoder and splicer for unified v4 per-chunk values in `cf_fts_skips`.
+/// Encoder and splicer for unified v4 per-chunk values in `cf_postings 0x02`.
 ///
 /// Combines skip bounds and compact posting block payloads for up to 256 consecutive
 /// `RowBlock`s into a single RocksDB value keyed by `(term_id, seg, chunk)`.

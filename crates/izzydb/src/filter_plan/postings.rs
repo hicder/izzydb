@@ -198,12 +198,12 @@ fn load_bsi_segment(
         };
         let Some((base, width)) = decode_base(&base_bytes) else {
             return Err(TreeError::CorruptedData(format!(
-                "invalid cf_bsi base record for seg {seg} attr {attr_id} chunk {chunk}"
+                "invalid cf_records 0x02 base record for seg {seg} attr {attr_id} chunk {chunk}"
             )));
         };
         let Some(present) = decode_plane(&present_bytes) else {
             return Err(TreeError::CorruptedData(format!(
-                "invalid cf_bsi presence plane for seg {seg} attr {attr_id} chunk {chunk}"
+                "invalid cf_records 0x02 presence plane for seg {seg} attr {attr_id} chunk {chunk}"
             )));
         };
         let keys: Vec<(SegmentId, AttrId, u32, u8)> =
@@ -215,7 +215,7 @@ fn load_bsi_segment(
             let decoded = match slice.as_ref() {
                 Some(bytes) => Some(decode_plane(bytes).ok_or_else(|| {
                     TreeError::CorruptedData(format!(
-                        "invalid cf_bsi value plane {plane} for seg {seg} attr {attr_id} chunk {chunk}"
+                        "invalid cf_records 0x02 value plane {plane} for seg {seg} attr {attr_id} chunk {chunk}"
                     ))
                 })?),
                 None => None,

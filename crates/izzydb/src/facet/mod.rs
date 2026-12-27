@@ -1,6 +1,6 @@
 //! Exact faceting engine on v3 segments: adaptive strategy dispatch over live global counts
 //! (`default[0x06]`), forward [`AttrReader`] passes (`"docs"`), and inverted per-segment posting
-//! intersections (`cf_attr_postings`). The query planner (`planner`) chooses the strategy per facet group.
+//! intersections (`cf_postings 0x01`). The query planner (`planner`) chooses the strategy per facet group.
 
 mod accum;
 mod dispatch;
@@ -37,7 +37,7 @@ pub(crate) enum Population<'a> {
     },
     /// An explicit live [`RowSet`] (filter modes are ignored).
     RowSet(&'a RowSet),
-    /// Explicit `DocId`s (filter modes are ignored; resolved via `cf_id_map`).
+    /// Explicit `DocId`s (filter modes are ignored; resolved via `default 0x20 id_map`).
     #[allow(dead_code)]
     Docs(&'a [DocId]),
 }

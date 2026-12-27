@@ -1,4 +1,4 @@
-//! Contiguous sealed-segment 4-bit rotated RaBitQ code chunk codec for `cf_rabitq_codes`.
+//! Contiguous sealed-segment 4-bit rotated RaBitQ code chunk codec for `cf_slabs 0x04`.
 //!
 //! Each chunk packs up to [`RABITQ_CHUNK_SIZE`] (256) contiguous slot records
 //! (`[res_norm_sq: f32 LE][vl: f32 LE][delta: f32 LE][nibbles: rabitq_words * 32 B]`),
@@ -11,14 +11,14 @@ use izzydb_core::error::{Result, TreeError};
 /// Trailing presence bitmask size in bytes (`[u64; 4]` covers 256 slots).
 pub const RABITQ_MASK_BYTES: usize = 32;
 
-/// Return the encoded byte length of one 4-bit slot in `cf_rabitq_codes` for `rabitq_words`
+/// Return the encoded byte length of one 4-bit slot in `cf_slabs 0x04` for `rabitq_words`
 /// (`padded_dim / 64`, so `padded_dim / 2 = rabitq_words * 32`).
 #[inline]
 pub const fn rabitq_slot_stride(rabitq_words: usize) -> usize {
     12 + rabitq_words * 32
 }
 
-/// Incremental encoder for one `cf_rabitq_codes` value holding up to `RABITQ_CHUNK_SIZE` codes.
+/// Incremental encoder for one `cf_slabs 0x04` value holding up to `RABITQ_CHUNK_SIZE` codes.
 ///
 /// Used at segment seal, compaction, and bulk import to pack sealed segment 4-bit rotated
 /// residual codes encoded against the collection's global routing reference centroid.
@@ -122,7 +122,7 @@ impl RabitqChunkBuilder {
     }
 }
 
-/// Zero-copy reader over a `cf_rabitq_codes` value blob.
+/// Zero-copy reader over a `cf_slabs 0x04` value blob.
 ///
 /// Validates the trailing `[u64; 4]` presence mask and byte length once, then exposes both
 /// individual slot records and the contiguous `[0..chunk_len * stride]` payload for slab caching.
@@ -144,7 +144,7 @@ pub struct RabitqChunkView<'a> {
 }
 
 impl<'a> RabitqChunkView<'a> {
-    /// Parse and validate a `cf_rabitq_codes` value blob for `rabitq_words` (`padded_dim / 64`).
+    /// Parse and validate a `cf_slabs 0x04` value blob for `rabitq_words` (`padded_dim / 64`).
     #[inline]
     pub fn parse(bytes: &'a [u8], rabitq_words: usize) -> Result<Self> {
         let stride = rabitq_slot_stride(rabitq_words);

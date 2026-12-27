@@ -228,7 +228,7 @@ impl RoutingQuery {
     }
 }
 
-/// Precomputed query state for brute-force scanning sealed 4-bit rotated `cf_rabitq_codes` slabs.
+/// Precomputed query state for brute-force scanning sealed 4-bit rotated `cf_slabs 0x04` slabs.
 ///
 /// Quantizes `P^{-1}(q - routing_ref)` once per query into symmetric `i8` even/odd lanes and
 /// scores 64-row batches from flat segment slabs via AVX-512 VNNI with software prefetching.

@@ -19,7 +19,7 @@ pub mod segments;
 pub(crate) mod attr_reader;
 /// Per-segment inverted attribute index.
 pub mod attr_index;
-/// Seal-time per-segment bit-sliced index construction (`cf_bsi`).
+/// Seal-time per-segment bit-sliced index construction (`cf_records 0x02`).
 pub(crate) mod bsi;
 /// Seal-time and maintenance transposition into `cf_columns`.
 pub(crate) mod columns;

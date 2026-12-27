@@ -12,10 +12,9 @@ use crate::codec::{
 use crate::node::{AnnMeta, PackedInternalNode, PackedLeafNode, encode_f32_slice};
 
 use super::{
-    ANN_META_KEY, CENTROID_GRAPH_KEY, CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_FTS_POSITIONS,
-    CF_FTS_SKIPS, CF_FTS_TERMS, CF_ID_MAP, CF_LEAF_ENTRIES, CF_RABITQ_CODES, CF_ROWS, CF_SLABS,
-    DROPPED_SEGMENTS_KEY, FTS_META_KEY, MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY, Storage,
-    doc_key, node_key, tagged_key,
+    ANN_META_KEY, CENTROID_GRAPH_KEY, CF_COLUMNS, CF_LEAF_ENTRIES, CF_POSTINGS, CF_RECORDS,
+    CF_SLABS, DROPPED_SEGMENTS_KEY, FTS_META_KEY, MANIFEST_KEY, ROUTING_REF_KEY, SCHEMA_KEY,
+    Storage, doc_key, node_key, tagged_key,
 };
 
 /// Typed wrapper around `rocksdb::WriteBatch` for atomic v3 storage mutations.
@@ -140,26 +139,26 @@ impl<'a> StorageBatch<'a> {
         bytes: &[u8],
     ) {
         self.put_cf(
-            CF_BSI,
+            CF_RECORDS,
             &crate::bsi::bsi_key(seg, attr_id, chunk, plane),
             bytes,
         );
     }
 
     pub fn put_id_map(&mut self, doc_id: DocId, row_id: RowId) {
-        self.put_cf(CF_ID_MAP, &doc_key(doc_id), &row_key(row_id));
+        self.batch.put(doc_key(doc_id), row_id.to_be_bytes());
     }
 
     pub fn delete_id_map(&mut self, doc_id: DocId) {
-        self.delete_cf(CF_ID_MAP, &doc_key(doc_id));
+        self.batch.delete(doc_key(doc_id));
     }
 
     pub fn put_row_bytes(&mut self, row: RowId, bytes: &[u8]) {
-        self.put_cf(CF_ROWS, &row_key(row), bytes);
+        self.put_cf(CF_RECORDS, &row_key(row), bytes);
     }
 
     pub fn delete_row(&mut self, row: RowId) {
-        self.delete_cf(CF_ROWS, &row_key(row));
+        self.delete_cf(CF_RECORDS, &row_key(row));
     }
 
     pub fn put_doc_id_block(&mut self, seg: SegmentId, block: u32, ids: &[DocId; ROW_BLOCK_SIZE]) {
@@ -187,15 +186,15 @@ impl<'a> StorageBatch<'a> {
     }
 
     pub fn put_rabitq_chunk(&mut self, seg: SegmentId, chunk: u32, bytes: &[u8]) {
-        self.put_cf(CF_RABITQ_CODES, &rabitq_chunk_key(seg, chunk), bytes);
+        self.put_cf(CF_SLABS, &rabitq_chunk_key(seg, chunk), bytes);
     }
 
     pub fn put_attr_posting(&mut self, key: &[u8], bytes: &[u8]) {
-        self.put_cf(CF_ATTR_POSTINGS, key, bytes);
+        self.put_cf(CF_POSTINGS, key, bytes);
     }
 
     pub fn delete_attr_posting(&mut self, key: &[u8]) {
-        self.delete_cf(CF_ATTR_POSTINGS, key);
+        self.delete_cf(CF_POSTINGS, key);
     }
 
     pub fn put_column_block(&mut self, key: &[u8; 10], bytes: &[u8]) {
@@ -245,9 +244,9 @@ impl<'a> StorageBatch<'a> {
         self.batch.merge_cf(cf, key, operand);
     }
 
-    /// Stage a `RowPatch` merge operand for `row` in `cf_rows`.
+    /// Stage a `RowPatch` merge operand for `row` in `cf_records` 0x01.
     pub fn merge_row(&mut self, row: RowId, operand: &[u8]) {
-        self.merge_cf(CF_ROWS, &row_key(row), operand);
+        self.merge_cf(CF_RECORDS, &row_key(row), operand);
     }
 
     /// Stage a `ColumnBlockPatch` merge operand for the block at `key` in `cf_columns`.
@@ -255,9 +254,9 @@ impl<'a> StorageBatch<'a> {
         self.merge_cf(CF_COLUMNS, key, operand);
     }
 
-    /// Stage a `SegPostingPatch` merge operand for `key` in `cf_attr_postings`.
+    /// Stage a `SegPostingPatch` merge operand for `key` in `cf_postings` 0x01.
     pub fn merge_attr_posting(&mut self, key: &[u8], operand: &[u8]) {
-        self.merge_cf(CF_ATTR_POSTINGS, key, operand);
+        self.merge_cf(CF_POSTINGS, key, operand);
     }
 
     pub fn delete_bsi_plane(
@@ -268,7 +267,7 @@ impl<'a> StorageBatch<'a> {
         plane: u8,
     ) {
         self.delete_cf(
-            CF_BSI,
+            CF_RECORDS,
             &crate::bsi::bsi_key(seg, attr_id, chunk, plane),
         );
     }
@@ -292,31 +291,31 @@ impl<'a> StorageBatch<'a> {
     }
 
     pub fn put_fts_term(&mut self, key: &[u8], bytes: &[u8]) {
-        self.put_cf(CF_FTS_TERMS, key, bytes);
+        self.batch.put(key, bytes);
     }
 
     pub fn delete_fts_term(&mut self, key: &[u8]) {
-        self.delete_cf(CF_FTS_TERMS, key);
+        self.batch.delete(key);
     }
 
     pub fn put_fts_skip(&mut self, term_id: TermId, chunk: SkipChunk, bytes: &[u8]) {
-        self.put_cf(CF_FTS_SKIPS, &fts_chunk_key_coord(term_id, chunk), bytes);
+        self.put_cf(CF_POSTINGS, &fts_chunk_key_coord(term_id, chunk), bytes);
     }
 
     pub fn delete_fts_skip(&mut self, term_id: TermId, chunk: SkipChunk) {
-        self.delete_cf(CF_FTS_SKIPS, &fts_chunk_key_coord(term_id, chunk));
+        self.delete_cf(CF_POSTINGS, &fts_chunk_key_coord(term_id, chunk));
     }
 
     pub fn put_fts_position(&mut self, term_id: TermId, block: RowBlock, bytes: &[u8]) {
         self.put_cf(
-            CF_FTS_POSITIONS,
+            CF_RECORDS,
             &fts_block_key_coord(term_id, block),
             bytes,
         );
     }
 
     pub fn delete_fts_position(&mut self, term_id: TermId, block: RowBlock) {
-        self.delete_cf(CF_FTS_POSITIONS, &fts_block_key_coord(term_id, block));
+        self.delete_cf(CF_RECORDS, &fts_block_key_coord(term_id, block));
     }
 
     pub fn put_fts_doc_len(&mut self, attr_id: AttrId, block: RowBlock, bytes: &[u8]) {

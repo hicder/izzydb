@@ -8,15 +8,15 @@ use izzydb_core::config::{
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::{CollectionConfig, CollectionSchema};
 use izzydb_storage::codec::{
-    Manifest, NODE_SUMMARY_TAG, RowView, SEG_DELETES_TAG, SEG_META_TAG, SLAB_DOC_IDS_TAG,
-    SLAB_OPEN_VECTORS_TAG, SLAB_VECTOR_CHUNKS_TAG, SegmentMeta, SegmentState, ZoneEntry,
-    decode_doc_id_block, decode_doc_id_block_key, decode_open_vector_key, decode_rabitq_chunk_key,
-    decode_row_key, decode_vector_chunk_key,
+    Manifest, NODE_SUMMARY_TAG, REC_ROW_TAG, RowView, SEG_DELETES_TAG, SEG_META_TAG,
+    SLAB_DOC_IDS_TAG, SLAB_OPEN_VECTORS_TAG, SLAB_RABITQ_CODES_TAG, SLAB_VECTOR_CHUNKS_TAG,
+    SegmentMeta, SegmentState, ZoneEntry, decode_doc_id_block, decode_doc_id_block_key,
+    decode_open_vector_key, decode_rabitq_chunk_key, decode_row_key, decode_vector_chunk_key,
 };
 use izzydb_storage::leaf_attrs::NodeSummary;
 use izzydb_storage::node::{AnnMeta, PackedInternalNode, decode_f32_slice};
 use izzydb_storage::{
-    CF_RABITQ_CODES, CF_ROWS, CF_SLABS, RabitqChunkView, Storage, VectorChunkView,
+    CF_RECORDS, CF_SLABS, RabitqChunkView, Storage, VectorChunkView,
 };
 use crate::tree::verify_tree_invariants;
 use crate::{CollectionStats, TreeStats};
@@ -239,10 +239,12 @@ pub fn verify_collection_invariants(
                     "unexpected {chunk_keys} cf_slabs 0x02 vector-chunk keys for vectorless collection"
                 )));
             }
-            let rabitq_keys = storage.count_keys_in_cf(Some(CF_RABITQ_CODES), |_| true)?;
+            let rabitq_keys = storage.count_keys_in_cf(Some(CF_SLABS), |k| {
+                k.first().copied() == Some(SLAB_RABITQ_CODES_TAG)
+            })?;
             if rabitq_keys != 0 {
                 return Err(TreeError::InvariantViolation(format!(
-                    "unexpected {rabitq_keys} keys in cf_rabitq_codes for vectorless collection"
+                    "unexpected {rabitq_keys} cf_slabs 0x04 rabitq-chunk keys for vectorless collection"
                 )));
             }
             None
@@ -259,7 +261,10 @@ pub fn verify_collection_invariants(
         };
         if !matches!(
             tag,
-            SLAB_DOC_IDS_TAG | SLAB_VECTOR_CHUNKS_TAG | SLAB_OPEN_VECTORS_TAG
+            SLAB_DOC_IDS_TAG
+                | SLAB_VECTOR_CHUNKS_TAG
+                | SLAB_OPEN_VECTORS_TAG
+                | SLAB_RABITQ_CODES_TAG
         ) {
             return Err(TreeError::InvariantViolation(format!(
                 "cf_slabs key {:02x?} has unknown tag {tag:#04x}",
@@ -275,26 +280,26 @@ pub fn verify_collection_invariants(
         Ok(())
     })?;
 
-    // 3. cf_rows <-> cf_slabs 0x01 doc-ID blocks <-> cf_id_map bijection & vector presence.
-    let mut cf_rows_visible: HashMap<RowId, Vec<u8>> = HashMap::new();
+    // 3. cf_records 0x01 <-> cf_slabs 0x01 doc-ID blocks <-> default 0x20 id_map bijection & vector presence.
+    let mut cf_records_visible: HashMap<RowId, Vec<u8>> = HashMap::new();
     let mut row_counts_per_seg: HashMap<SegmentId, u32> = HashMap::new();
-    storage.visit_cf_raw(CF_ROWS, |k, v| {
+    storage.visit_cf_prefix_raw(CF_RECORDS, &[REC_ROW_TAG], |k, v| {
         let row = decode_row_key(k)?;
         let seg = row.seg();
         if let Some(entry) = seg_snap.segments.get(&seg) {
             if row.local() >= entry.meta.row_count {
                 return Err(TreeError::InvariantViolation(format!(
-                    "cf_rows key {row:?} >= row_count {}",
+                    "cf_records 0x01 row key {row:?} >= row_count {}",
                     entry.meta.row_count
                 )));
             }
             if entry.is_visible() {
                 *row_counts_per_seg.entry(seg).or_insert(0) += 1;
-                cf_rows_visible.insert(row, v.to_vec());
+                cf_records_visible.insert(row, v.to_vec());
             }
         } else if !dropped.contains(seg) {
             return Err(TreeError::InvariantViolation(format!(
-                "cf_rows key {row:?} belongs to unknown non-dropped segment"
+                "cf_records 0x01 row key {row:?} belongs to unknown non-dropped segment"
             )));
         }
         Ok(())
@@ -305,7 +310,7 @@ pub fn verify_collection_invariants(
             let cnt = row_counts_per_seg.get(&seg).copied().unwrap_or(0);
             if cnt != entry.meta.row_count {
                 return Err(TreeError::InvariantViolation(format!(
-                    "visible segment {seg} cf_rows count {cnt} != row_count {}",
+                    "visible segment {seg} cf_records 0x01 count {cnt} != row_count {}",
                     entry.meta.row_count
                 )));
             }
@@ -343,8 +348,10 @@ pub fn verify_collection_invariants(
     for (&seg, live_bm) in &live_by_seg {
         for local in live_bm.iter() {
             let row = RowId::new(seg, local);
-            let bytes = cf_rows_visible.remove(&row).ok_or_else(|| {
-                TreeError::InvariantViolation(format!("live row {row:?} missing in cf_rows"))
+            let bytes = cf_records_visible.remove(&row).ok_or_else(|| {
+                TreeError::InvariantViolation(format!(
+                    "live row {row:?} missing in cf_records 0x01"
+                ))
             })?;
             let doc_id = *row_to_doc_id.get(&row).ok_or_else(|| {
                 TreeError::InvariantViolation(format!(
@@ -358,7 +365,7 @@ pub fn verify_collection_invariants(
     let id_map = storage.all_id_map()?;
     if id_map.len() != live_rows.len() {
         return Err(TreeError::InvariantViolation(format!(
-            "cf_id_map count {} != live_rows count {}",
+            "default 0x20 id_map count {} != live_rows count {}",
             id_map.len(),
             live_rows.len()
         )));
@@ -367,17 +374,17 @@ pub fn verify_collection_invariants(
     for (doc_id, row) in &id_map {
         let Some(&(exp_doc_id, _)) = live_rows.get(row) else {
             return Err(TreeError::InvariantViolation(format!(
-                "cf_id_map ({doc_id} -> {row:?}) points to dead, forwarding, or non-existent row"
+                "default 0x20 id_map ({doc_id} -> {row:?}) points to dead, forwarding, or non-existent row"
             )));
         };
         if exp_doc_id != *doc_id {
             return Err(TreeError::InvariantViolation(format!(
-                "cf_id_map ({doc_id} -> {row:?}) disagrees with cf_slabs 0x01 doc-ID block ({exp_doc_id})"
+                "default 0x20 id_map ({doc_id} -> {row:?}) disagrees with cf_slabs 0x01 doc-ID block ({exp_doc_id})"
             )));
         }
         if !seen_rows_from_id_map.insert(*row) {
             return Err(TreeError::InvariantViolation(format!(
-                "duplicate RowId {row:?} target in cf_id_map"
+                "duplicate RowId {row:?} target in default 0x20 id_map"
             )));
         }
     }
@@ -512,26 +519,26 @@ pub fn verify_collection_invariants(
 
         let rabitq_words = dim.next_power_of_two().max(64) / 64;
         let mut rabitq_present: HashSet<RowId> = HashSet::new();
-        storage.visit_cf_raw(CF_RABITQ_CODES, |k, v| {
+        storage.visit_cf_prefix_raw(CF_SLABS, &[SLAB_RABITQ_CODES_TAG], |k, v| {
             let (seg, chunk_idx) = decode_rabitq_chunk_key(k)?;
             if dropped.contains(seg) {
                 return Ok(());
             }
             let Some(entry) = seg_snap.segments.get(&seg) else {
                 return Err(TreeError::InvariantViolation(format!(
-                    "cf_rabitq_codes ({seg}, {chunk_idx}) belongs to unknown non-dropped segment"
+                    "cf_slabs 0x04 RaBitQ chunk ({seg}, {chunk_idx}) belongs to unknown non-dropped segment"
                 )));
             };
             if entry.meta.state == SegmentState::Open {
                 return Err(TreeError::InvariantViolation(format!(
-                    "open segment {seg} has chunk ({seg}, {chunk_idx}) in cf_rabitq_codes"
+                    "open segment {seg} has chunk ({seg}, {chunk_idx}) in cf_slabs 0x04"
                 )));
             }
             if entry.is_visible() {
                 let base_local = chunk_idx.saturating_mul(RABITQ_CHUNK_SIZE as u32);
                 if base_local >= entry.meta.row_count {
                     return Err(TreeError::InvariantViolation(format!(
-                        "cf_rabitq_codes ({seg}, {chunk_idx}) starts past row_count {}",
+                        "cf_slabs 0x04 RaBitQ chunk ({seg}, {chunk_idx}) starts past row_count {}",
                         entry.meta.row_count
                     )));
                 }
@@ -540,7 +547,7 @@ pub fn verify_collection_invariants(
                 let view = RabitqChunkView::parse(v, rabitq_words)?;
                 if view.chunk_len() != expected_len {
                     return Err(TreeError::InvariantViolation(format!(
-                        "cf_rabitq_codes ({seg}, {chunk_idx}) len {} != expected {expected_len}",
+                        "cf_slabs 0x04 RaBitQ chunk ({seg}, {chunk_idx}) len {} != expected {expected_len}",
                         view.chunk_len()
                     )));
                 }
@@ -549,7 +556,7 @@ pub fn verify_collection_invariants(
                         let row = RowId::new(seg, base_local + slot as u32);
                         if !rabitq_present.insert(row) {
                             return Err(TreeError::InvariantViolation(format!(
-                                "duplicate slot {row:?} in cf_rabitq_codes"
+                                "duplicate slot {row:?} in cf_slabs 0x04 RaBitQ chunks"
                             )));
                         }
                     }
@@ -564,12 +571,12 @@ pub fn verify_collection_invariants(
             match seg_entry.meta.state {
                 SegmentState::Open if in_rabitq => {
                     return Err(TreeError::InvariantViolation(format!(
-                        "open live row {row:?} unexpectedly present in cf_rabitq_codes"
+                        "open live row {row:?} unexpectedly present in cf_slabs 0x04 RaBitQ chunk"
                     )));
                 }
                 SegmentState::Sealed if view.has_vector() != in_rabitq => {
                     return Err(TreeError::InvariantViolation(format!(
-                        "sealed live row {row:?} RowView.has_vector={} != cf_rabitq_codes presence",
+                        "sealed live row {row:?} RowView.has_vector={} != cf_slabs 0x04 RaBitQ chunk presence",
                         view.has_vector()
                     )));
                 }

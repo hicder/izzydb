@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use rocksdb::{
     BlockBasedIndexType, BlockBasedOptions, Cache, DBCompressionType, DEFAULT_COLUMN_FAMILY_NAME,
-    DataBlockIndexType, Options, SliceTransform,
+    DataBlockIndexType, Options,
 };
 
 use izzydb_core::error::{Result, TreeError};
+
+use crate::codec::{POSTING_ATTR_TAG, REC_ROW_TAG};
 
 use super::compaction_filter::*;
 use super::*;
@@ -17,9 +19,6 @@ use super::*;
 /// The cache is shared by every column family; partitioned index and filter blocks keep the
 /// per-CF metadata footprint small enough to stay resident.
 pub const DEFAULT_BLOCK_CACHE_BYTES: usize = 128 * 1024 * 1024;
-
-/// Data block size for large point-lookup column families (16 KiB).
-const LARGE_CF_BLOCK_SIZE: usize = 16 * 1024;
 
 /// Data block size for `cf_leaf_entries` (32 KiB) so a ~20-30 KiB posting-list leaf fits in a
 /// single uncompressed SST block with zero multi-block read amplification.
@@ -84,25 +83,24 @@ impl CfTuning {
 
 /// Return the table tuning for `cf_name`.
 ///
-/// Search hot paths read `cf_slabs`, `cf_leaf_entries`, `cf_rows`, and `cf_rabitq_codes` by
+/// Search hot paths read `cf_slabs`, `cf_leaf_entries`, and `cf_records` 0x01 rows by
 /// `RowId`/`NodeId` that are known to exist, so Bloom filters there only cost cache capacity
-/// and hash cycles. Attributes, id maps, and FTS terms keep their Bloom filters because
-/// negative lookups are common on those paths.
+/// and hash cycles. `default`, `cf_postings`, and `cf_columns` keep whole-key Bloom filters
+/// because negative lookups are common and `default` / `cf_postings` mix differently-prefixed
+/// keyspaces with no fixed-length prefix extractor.
 pub(super) fn cf_tuning(cf_name: &str) -> CfTuning {
     let mut tuning = CfTuning::new();
     match cf_name {
+        DEFAULT_COLUMN_FAMILY_NAME => {
+            tuning.two_level_index = true;
+            tuning.partition_filters = true;
+        }
         CF_SLABS => {
-            // 8-slot chunks (~1.5-3 KiB for 96-d F16/F32), doc-ID blocks, and open vectors
-            // share one uncompressed 4 KiB block profile.
+            // 8-slot chunks (~1.5-3 KiB for 96-d F16/F32), doc-ID blocks, open vectors, and
+            // RaBitQ chunks share one uncompressed 4 KiB block profile.
             tuning.bloom = false;
             tuning.two_level_index = true;
             tuning.block_size = DEFAULT_CF_BLOCK_SIZE;
-            tuning.uncompressed = true;
-        }
-        CF_RABITQ_CODES => {
-            tuning.bloom = false;
-            tuning.two_level_index = true;
-            tuning.block_size = LARGE_CF_BLOCK_SIZE;
             tuning.uncompressed = true;
         }
         CF_LEAF_ENTRIES => {
@@ -111,19 +109,15 @@ pub(super) fn cf_tuning(cf_name: &str) -> CfTuning {
             tuning.block_size = LEAF_CF_BLOCK_SIZE;
             tuning.uncompressed = true;
         }
-        CF_BSI => {
-            tuning.bloom = false;
-            tuning.two_level_index = true;
-            tuning.block_size = LARGE_CF_BLOCK_SIZE;
-            tuning.data_block_hash = true;
-        }
-        CF_ROWS => {
+        CF_RECORDS => {
+            // Rows, BSI planes, and FTS position blocks share Snappy-compressed 4 KiB blocks.
             tuning.bloom = false;
             tuning.two_level_index = true;
         }
-        CF_ID_MAP => {
+        CF_POSTINGS => {
             tuning.two_level_index = true;
             tuning.partition_filters = true;
+            tuning.uncompressed = true;
         }
         CF_COLUMNS => {
             tuning.two_level_index = true;
@@ -143,17 +137,11 @@ pub(super) fn cf_options_with_filters(
 ) -> Result<Options> {
     let mut opts = match cf_name {
         DEFAULT_COLUMN_FAMILY_NAME
-        | CF_ID_MAP
-        | CF_ROWS
-        | CF_COLUMNS
         | CF_SLABS
-        | CF_RABITQ_CODES
         | CF_LEAF_ENTRIES
-        | CF_BSI => point_lookup_cf_opts(block_cache, cf_tuning(cf_name)),
-        CF_ATTR_POSTINGS => prefix_cf_opts(block_cache, ATTR_POSTING_PREFIX_LEN, true),
-        CF_FTS_TERMS => prefix_cf_opts(block_cache, 2, false),
-        CF_FTS_SKIPS => prefix_cf_opts_no_filter(block_cache, 4, true),
-        CF_FTS_POSITIONS => prefix_cf_opts(block_cache, 4, false),
+        | CF_RECORDS
+        | CF_POSTINGS
+        | CF_COLUMNS => point_lookup_cf_opts(block_cache, cf_tuning(cf_name)),
         other => {
             return Err(TreeError::InvalidConfig(format!(
                 "unknown column family '{other}'"
@@ -163,7 +151,7 @@ pub(super) fn cf_options_with_filters(
 
     // Register merge operators for patchable CFs.
     match cf_name {
-        CF_ROWS => opts.set_merge_operator(
+        CF_RECORDS => opts.set_merge_operator(
             "izzydb_row_patch_v1",
             full_merge_rows,
             partial_merge_rows,
@@ -173,7 +161,7 @@ pub(super) fn cf_options_with_filters(
             full_merge_column_block,
             partial_merge_column_block,
         ),
-        CF_ATTR_POSTINGS => opts.set_merge_operator(
+        CF_POSTINGS => opts.set_merge_operator(
             "izzydb_seg_posting_patch_v1",
             full_merge_posting,
             partial_merge_posting,
@@ -184,12 +172,10 @@ pub(super) fn cf_options_with_filters(
     if let Some(dropped) = filters {
         let kind = match cf_name {
             DEFAULT_COLUMN_FAMILY_NAME => Some(OrphanFilterKind::DefaultCf),
-            CF_ROWS | CF_RABITQ_CODES | CF_COLUMNS | CF_BSI => {
-                Some(OrphanFilterKind::LeadingSeg)
-            }
             CF_SLABS => Some(OrphanFilterKind::TaggedLeadingSeg),
-            CF_ATTR_POSTINGS => Some(OrphanFilterKind::AttrPostings),
-            CF_FTS_SKIPS | CF_FTS_POSITIONS => Some(OrphanFilterKind::FtsTermSeg),
+            CF_RECORDS => Some(OrphanFilterKind::RecordsCf),
+            CF_POSTINGS => Some(OrphanFilterKind::PostingsCf),
+            CF_COLUMNS => Some(OrphanFilterKind::LeadingSeg),
             _ => None,
         };
         if let Some(kind) = kind {
@@ -234,42 +220,6 @@ fn point_lookup_cf_opts(block_cache: &Cache, tuning: CfTuning) -> Options {
     opts
 }
 
-fn prefix_cf_opts(block_cache: &Cache, prefix_len: usize, disable_compression: bool) -> Options {
-    let mut opts = Options::default();
-    opts.set_prefix_extractor(SliceTransform::create_fixed_prefix(prefix_len));
-    opts.set_memtable_whole_key_filtering(true);
-    if disable_compression {
-        opts.set_compression_type(DBCompressionType::None);
-    }
-
-    let mut bbo = BlockBasedOptions::default();
-    bbo.set_block_cache(block_cache);
-    bbo.set_bloom_filter(10.0, false);
-    bbo.set_whole_key_filtering(true);
-    bbo.set_cache_index_and_filter_blocks(true);
-    bbo.set_pin_l0_filter_and_index_blocks_in_cache(true);
-    opts.set_block_based_table_factory(&bbo);
-    opts
-}
-
-fn prefix_cf_opts_no_filter(
-    block_cache: &Cache,
-    prefix_len: usize,
-    disable_compression: bool,
-) -> Options {
-    let mut opts = Options::default();
-    opts.set_prefix_extractor(SliceTransform::create_fixed_prefix(prefix_len));
-    if disable_compression {
-        opts.set_compression_type(DBCompressionType::None);
-    }
-
-    let mut bbo = BlockBasedOptions::default();
-    bbo.set_block_cache(block_cache);
-    bbo.set_cache_index_and_filter_blocks(true);
-    bbo.set_pin_l0_filter_and_index_blocks_in_cache(true);
-    opts.set_block_based_table_factory(&bbo);
-    opts
-}
 
 
 // ---------------------------------------------------------------------------
@@ -281,19 +231,21 @@ fn collect_operands(operands: &rocksdb::MergeOperands) -> Vec<&[u8]> {
 }
 
 fn full_merge_rows(
-    _key: &[u8],
+    key: &[u8],
     existing: Option<&[u8]>,
     operands: &rocksdb::MergeOperands,
 ) -> Option<Vec<u8>> {
+    debug_assert_eq!(key.first(), Some(&REC_ROW_TAG));
     let ops = collect_operands(operands);
     crate::codec::merge_row_operands(existing, &ops).ok()
 }
 
 fn partial_merge_rows(
-    _key: &[u8],
+    key: &[u8],
     _existing: Option<&[u8]>,
     operands: &rocksdb::MergeOperands,
 ) -> Option<Vec<u8>> {
+    debug_assert_eq!(key.first(), Some(&REC_ROW_TAG));
     let ops = collect_operands(operands);
     crate::codec::partial_merge_row_operands(&ops).ok()
 }
@@ -317,19 +269,21 @@ fn partial_merge_column_block(
 }
 
 fn full_merge_posting(
-    _key: &[u8],
+    key: &[u8],
     existing: Option<&[u8]>,
     operands: &rocksdb::MergeOperands,
 ) -> Option<Vec<u8>> {
+    debug_assert_eq!(key.first(), Some(&POSTING_ATTR_TAG));
     let ops = collect_operands(operands);
     crate::codec::merge_posting_operands(existing, &ops).ok()
 }
 
 fn partial_merge_posting(
-    _key: &[u8],
+    key: &[u8],
     _existing: Option<&[u8]>,
     operands: &rocksdb::MergeOperands,
 ) -> Option<Vec<u8>> {
+    debug_assert_eq!(key.first(), Some(&POSTING_ATTR_TAG));
     let ops = collect_operands(operands);
     crate::codec::partial_merge_posting_operands(&ops).ok()
 }

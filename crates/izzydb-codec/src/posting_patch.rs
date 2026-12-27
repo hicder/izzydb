@@ -1,4 +1,4 @@
-//! `SegPostingPatch` merge operands for `cf_attr_postings`.
+//! `SegPostingPatch` merge operands for `cf_postings 0x01`.
 //!
 //! Binary format (v1):
 //! ```text

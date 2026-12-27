@@ -365,7 +365,7 @@ pub(super) fn search_exact_rowset(
         let row_slices = storage.multi_get_row_bytes_pinned(&missing_rows)?;
         for (&row_id, opt_row) in missing_rows.iter().zip(row_slices.iter()) {
             let slice = opt_row.as_ref().ok_or_else(|| {
-                TreeError::InvariantViolation(format!("row {row_id:?} missing in cf_rows"))
+                TreeError::InvariantViolation(format!("row {row_id:?} missing in cf_records 0x01"))
             })?;
             let view = RowView::parse(slice)?;
             if view.has_vector() {
@@ -433,7 +433,7 @@ fn push_bounded_rabitq_hit(
 }
 
 /// Brute-force score all matching rows in `rowset` using resident per-segment flat 4-bit
-/// `cf_rabitq_codes` slabs (with exact `cf_slabs` open-vector fallback), then
+/// `cf_slabs 0x04` slabs (with exact `cf_slabs` open-vector fallback), then
 /// exact-rerank top candidates.
 #[allow(clippy::too_many_arguments)]
 fn search_rabitq_rowset(
@@ -1080,7 +1080,7 @@ fn verify_chunk(
     let slices = storage.multi_get_row_bytes_pinned(rows)?;
     for (&(row, cand), opt_slice) in chunk.iter().zip(slices.iter()) {
         let slice = opt_slice.as_ref().ok_or_else(|| {
-            TreeError::InvariantViolation(format!("row {row:?} missing in cf_rows"))
+            TreeError::InvariantViolation(format!("row {row:?} missing in cf_records 0x01"))
         })?;
         let view = RowView::parse(slice)?;
         if view.matches_filter(

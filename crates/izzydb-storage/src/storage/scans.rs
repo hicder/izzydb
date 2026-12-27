@@ -11,8 +11,8 @@ use izzydb_core::config::{
 use izzydb_core::error::{Result, TreeError};
 
 use crate::codec::{
-    INTERNAL_NODE_TAG, SLAB_OPEN_VECTORS_TAG, SLAB_VECTOR_CHUNKS_TAG, decode_open_vector_key,
-    decode_vector_chunk_key,
+    ID_MAP_TAG, INTERNAL_NODE_TAG, SLAB_OPEN_VECTORS_TAG, SLAB_VECTOR_CHUNKS_TAG,
+    decode_id_map_key, decode_open_vector_key, decode_vector_chunk_key,
 };
 use crate::node::{PackedInternalNode, PackedLeafNode, decode_f32_slice};
 use crate::vector_chunks::VectorChunkView;
@@ -92,12 +92,16 @@ impl Storage {
     }
 
     pub fn all_id_map(&self) -> Result<Vec<(DocId, RowId)>> {
-        self.scan_cf(CF_ID_MAP, decode_u64_key, |v| {
+        let mut out = Vec::new();
+        self.visit_cf_prefix_raw(DEFAULT_CF_NAME, &[ID_MAP_TAG], |k, v| {
+            let doc_id = decode_id_map_key(k)?;
             let arr: [u8; 8] = v.try_into().map_err(|_| {
-                TreeError::CorruptedData("cf_id_map value expected 8 bytes".into())
+                TreeError::CorruptedData("default 0x20 id_map value expected 8 bytes".into())
             })?;
-            Ok(RowId::from_be_bytes(arr))
-        })
+            out.push((doc_id, RowId::from_be_bytes(arr)));
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     pub fn visit_cf_raw(

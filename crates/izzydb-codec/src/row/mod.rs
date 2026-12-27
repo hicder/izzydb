@@ -1,4 +1,4 @@
-//! Packed row format v3 (`cf_rows`): writer, zero-copy view, raw scalar comparisons, decoding.
+//! Packed row format v3 (`cf_records 0x01`): writer, zero-copy view, raw scalar comparisons, decoding.
 
 mod decode;
 pub mod patch;

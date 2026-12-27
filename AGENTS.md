@@ -76,7 +76,7 @@ CI does not run `cargo fmt` or Clippy; run Clippy yourself. Always run benches w
 - Config and option types use builder methods named `with_*` (`CollectionConfig::with_attribute`, `SearchOptions::with_rerank`). Specs use constructors like `OrderBySpec::asc`, `RankBy::bm25`.
 - Requests are validated against the schema before execution (`Filter::validate`, `RankBy::validate`, `validate_order_by` in `izzydb-core`).
 - Every `mod` declaration in `crates/izzydb/src/lib.rs` has a one-line `///` doc; keep that when adding modules.
-- Decode errors name the CF and field, e.g. `TreeError::CorruptedData("cf_rows bool truncated".into())`.
+- Decode errors name the CF and field, e.g. `TreeError::CorruptedData("cf_records bool truncated".into())`.
 - Unit tests go in a sibling `tests.rs` (`#[cfg(test)] mod tests;`) or an inline `mod tests`. Integration tests live in `crates/<crate>/tests/*_tests.rs` and use `tempfile::TempDir`.
 - Integration tests check results against brute-force oracles (in-memory copy of docs) and call `col.verify_invariants()` after mutations. `model_test.rs` is a randomized state-machine test against an in-memory model; extend it when adding new mutation or query paths.
 - Commits and PR titles use Conventional Commits with a scope, e.g. `feat(group-by): …`, `perf(fts)!: …`, `docs(plan): …`; `!` marks breaking or on-disk format changes.

@@ -280,7 +280,7 @@ impl FtsPostingSource for StorageFtsSource<'_> {
         _term_id: TermId,
         _block_id: RowBlock,
     ) -> Result<Option<Self::PostingGuard<'a>>> {
-        // FTS v4 carries postings inline in `cf_fts_skips` chunks and rare-term
+        // FTS v4 carries postings inline in `cf_postings` 0x02 chunks and rare-term
         // `TermRecord`s, so `RocksSkipCursor::current_posting_encoded` always serves
         // payloads and there is no out-of-line posting block family.
         Ok(None)

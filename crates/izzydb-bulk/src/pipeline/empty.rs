@@ -192,6 +192,10 @@ pub fn emit_empty_import_ssts(
         pool,
     )?;
 
+    let default_id_map_and_terms = seg_out
+        .cf_files
+        .remove(DEFAULT_CF_NAME)
+        .unwrap_or_default();
     for (cf, files) in seg_out.cf_files {
         cf_files.insert(cf, files);
     }
@@ -277,7 +281,9 @@ pub fn emit_empty_import_ssts(
         def_sink.put(&zone_key(seg, attr_id, tag), &zone.encode())?;
     }
 
-    cf_files.insert(DEFAULT_CF_NAME.to_owned(), def_sink.finish()?);
+    let mut default_files = def_sink.finish()?;
+    default_files.extend(default_id_map_and_terms);
+    cf_files.insert(DEFAULT_CF_NAME.to_owned(), default_files);
 
     Ok((
         cf_files,

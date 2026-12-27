@@ -42,7 +42,7 @@ pub(crate) struct SegmentStore {
     pub(crate) seal_rows: u32,
     /// Skip synchronous `cf_columns` construction at seal time.
     pub(crate) defer_column_build: bool,
-    /// Build `cf_bsi` planes for ordered numeric filterable attributes at seal time.
+    /// Build `cf_records 0x02` planes for ordered numeric filterable attributes at seal time.
     pub(crate) bit_sliced_index: bool,
 }
 
@@ -88,7 +88,7 @@ impl SegmentStore {
         Ok(RowId::new(open_seg, local))
     }
 
-    /// Persist a newly allocated row's bytes, optional vector, `cf_id_map`, and `cf_slabs` 0x01 doc-ID block.
+    /// Persist a newly allocated row's bytes, optional vector, `default 0x20 id_map`, and `cf_slabs` 0x01 doc-ID block.
     pub(crate) fn write_row(
         &self,
         tx: &mut TxContext<'_>,
@@ -115,7 +115,7 @@ impl SegmentStore {
         Ok(())
     }
 
-    /// Tombstone an existing live row (keeping `cf_rows` / `cf_slabs` vectors until compaction).
+    /// Tombstone an existing live row (keeping `cf_records 0x01` / `cf_slabs` vectors until compaction).
     pub(crate) fn tombstone(&self, tx: &mut TxContext<'_>, row: RowId) -> Result<()> {
         tx.tombstone_row(row)?;
         tx.manifest_mut().live_rows -= 1;

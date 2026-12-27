@@ -30,9 +30,9 @@ use izzydb_core::error::{Result, TreeError};
 use izzydb_core::schema::CollectionConfig;
 
 use crate::codec::{
-    Manifest, NODE_SUMMARY_TAG, SEG_DELETES_TAG, SEG_META_TAG, SLAB_DOC_IDS_TAG,
-    SLAB_OPEN_VECTORS_TAG, SLAB_VECTOR_CHUNKS_TAG, SegmentMeta, SegmentState, ZONE_TAG,
-    decode_roaring_bitmap, slab_seg_range,
+    Manifest, NODE_SUMMARY_TAG, REC_BSI_TAG, REC_ROW_TAG, SEG_DELETES_TAG, SEG_META_TAG,
+    SLAB_DOC_IDS_TAG, SLAB_OPEN_VECTORS_TAG, SLAB_RABITQ_CODES_TAG, SLAB_VECTOR_CHUNKS_TAG,
+    SegmentMeta, SegmentState, ZONE_TAG, decode_roaring_bitmap, slab_seg_range, tagged_seg_range,
 };
 use crate::leaf_attrs::{LeafAttrSpec, NodeSummary};
 use crate::node::{AnnMeta, PackedLeafNode};
@@ -58,33 +58,21 @@ pub enum LeafVisitAction {
     StopAfter,
 }
 
-use types::{decode_u32_key, decode_u64_key, map_db_err};
+use types::{decode_u32_key, map_db_err};
 
 pub const DEFAULT_CF_NAME: &str = DEFAULT_COLUMN_FAMILY_NAME;
-pub const CF_ID_MAP: &str = "cf_id_map";
-pub const CF_ROWS: &str = "cf_rows";
-pub const CF_SLABS: &str = "cf_slabs";
-pub const CF_RABITQ_CODES: &str = "cf_rabitq_codes";
 pub const CF_LEAF_ENTRIES: &str = "cf_leaf_entries";
-pub const CF_ATTR_POSTINGS: &str = "cf_attr_postings";
+pub const CF_SLABS: &str = "cf_slabs";
+pub const CF_RECORDS: &str = "cf_records";
 pub const CF_COLUMNS: &str = "cf_columns";
-pub const CF_BSI: &str = "cf_bsi";
-pub const CF_FTS_TERMS: &str = "cf_fts_terms";
-pub const CF_FTS_SKIPS: &str = "cf_fts_skips";
-pub const CF_FTS_POSITIONS: &str = "cf_fts_positions";
+pub const CF_POSTINGS: &str = "cf_postings";
 
-pub const ALL_DATA_CF_NAMES: [&str; 11] = [
-    CF_ID_MAP,
-    CF_ROWS,
-    CF_SLABS,
-    CF_RABITQ_CODES,
+pub const ALL_DATA_CF_NAMES: [&str; 5] = [
     CF_LEAF_ENTRIES,
-    CF_ATTR_POSTINGS,
+    CF_SLABS,
+    CF_RECORDS,
     CF_COLUMNS,
-    CF_BSI,
-    CF_FTS_TERMS,
-    CF_FTS_SKIPS,
-    CF_FTS_POSITIONS,
+    CF_POSTINGS,
 ];
 
 pub const SCHEMA_KEY: &[u8] = b"\x01schema";
@@ -100,7 +88,6 @@ pub const BULK_IMPORT_MARKER_KEY: &[u8] = b"\x01bulk_import_v3";
 pub const CENTROID_GRAPH_KEY: &[u8] = b"\x01centroid_graph";
 
 const DB_WRITE_BUFFER_BYTES: usize = 128 * 1024 * 1024;
-const ATTR_POSTING_PREFIX_LEN: usize = 3;
 /// Default bounded `cf_slabs` 0x01 doc-ID block cache: 16,384 blocks × 2,048 B = 32 MiB.
 const DOC_ID_BLOCK_CACHE_CAP: usize = 16_384;
 
@@ -171,7 +158,7 @@ pub struct Storage {
     pub(super) node_summaries: RwLock<NodeSummaryCache>,
     /// Cached global routing reference centroid used for internal-node RaBitQ child codes.
     pub(super) routing_ref: RwLock<Option<Arc<Vec<f32>>>>,
-    /// Bounded resident cache of sealed-segment `cf_rabitq_codes` blobs.
+    /// Bounded resident cache of sealed-segment `cf_slabs` 0x04 RaBitQ blobs.
     pub(super) rabitq_code_cache: RwLock<rabitq_cache::RabitqCodeCache>,
     /// Bounded resident FIFO cache of decoded `cf_columns` chunk dictionaries.
     pub(super) column_dict_cache: RwLock<column_dict_cache::ColumnDictCache>,
@@ -774,13 +761,17 @@ impl Storage {
             if let Some(next_seg) = seg.checked_add(1) {
                 let lo = seg.to_be_bytes();
                 let hi = next_seg.to_be_bytes();
-                for cf_name in [CF_ROWS, CF_RABITQ_CODES, CF_COLUMNS, CF_BSI] {
-                    batch.delete_range_cf(cf_name, &lo, &hi);
+                batch.delete_range_cf(CF_COLUMNS, &lo, &hi);
+                for tag in [REC_ROW_TAG, REC_BSI_TAG] {
+                    if let Some((rlo, rhi)) = tagged_seg_range(tag, seg) {
+                        batch.delete_range_cf(CF_RECORDS, &rlo, &rhi);
+                    }
                 }
                 for tag in [
                     SLAB_DOC_IDS_TAG,
                     SLAB_VECTOR_CHUNKS_TAG,
                     SLAB_OPEN_VECTORS_TAG,
+                    SLAB_RABITQ_CODES_TAG,
                 ] {
                     if let Some((slo, shi)) = slab_seg_range(tag, seg) {
                         batch.delete_range_cf(CF_SLABS, &slo, &shi);
@@ -871,9 +862,10 @@ pub fn node_key(id: NodeId) -> [u8; 4] {
     id.to_be_bytes()
 }
 
+/// Build a `default` 0x20 id-map key: `ID_MAP_TAG || doc_id (u64 BE)` (9 bytes).
 #[inline]
-pub fn doc_key(id: DocId) -> [u8; 8] {
-    id.to_be_bytes()
+pub fn doc_key(id: DocId) -> [u8; 9] {
+    crate::codec::id_map_key(id)
 }
 
 #[inline]

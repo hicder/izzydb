@@ -366,7 +366,7 @@ pub(crate) struct CellChangeCtx {
 /// Stage in-place changes for one live `row`.
 ///
 /// Each `(attr_id, new_val)` change (where the value actually differs) stages:
-/// a `RowPatch` cell on `cf_rows`; a `ColumnBlockPatch` slot when the segment serves the
+/// a `RowPatch` cell on `cf_records 0x01`; a `ColumnBlockPatch` slot when the segment serves the
 /// attribute from `cf_columns`; `SegPostingPatch` membership plus `0x06` count deltas for
 /// filterable attributes; and a widen-only `0x12` zone update for ordered attributes.
 /// Returns `Ok(true)` when at least one cell changed.

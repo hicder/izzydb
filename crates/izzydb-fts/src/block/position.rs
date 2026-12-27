@@ -114,7 +114,7 @@ pub(super) fn read_pos_offset(u32_offsets: bool, bytes: &[u8], idx: usize) -> us
     }
 }
 
-/// Mutable 256-document delta-varint position block for `cf_fts_positions`.
+/// Mutable 256-document delta-varint position block for `cf_records 0x03`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackedPositionBlock {
     pub slots: Vec<u8>,
@@ -147,7 +147,7 @@ impl PackedPositionBlock {
         true
     }
 
-    /// Encode sorted `(slot, positions)` slices directly into `cf_fts_positions` bytes.
+    /// Encode sorted `(slot, positions)` slices directly into `cf_records 0x03` bytes.
     pub fn encode_from_sorted_slices(entries: &[(u8, &[u32])]) -> Vec<u8> {
         debug_assert!(!entries.is_empty() && entries.len() <= FTS_BLOCK_SIZE);
         debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));

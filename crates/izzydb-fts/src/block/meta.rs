@@ -273,7 +273,7 @@ impl TermStats {
     }
 }
 
-/// Term dictionary entry stored in `cf_fts_terms` (v4) with numeric `TermId`, `TermStats`,
+/// Term dictionary entry stored in `default 0x21` (v4) with numeric `TermId`, `TermStats`,
 /// and optional inline single-block posting payload for rare terms (`doc_freq <= INLINE_TERM_MAX_DF`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TermRecord {

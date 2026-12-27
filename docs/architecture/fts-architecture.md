@@ -9,7 +9,7 @@
   - `analyzer.rs`: `FtsAnalyzer` backed by `alyze` (`WordV4`, `Whitespace`, `PreTokenizedArray`, optional `fts-cjk` for `SmartCn`/`Kuromoji`/`Nori`), Snowball stemming (18 languages), stopwords (13 languages), ASCII folding, and `+2` position gaps between `StringArray` elements.
   - `block/`: `FtsMeta` v4 (`next_term_id`, per-attr live `(doc_count, total_tokens)`), `TermRecord` v4 (`term_id`, `TermStats`, inline standalone v3 posting block when single-`(seg, block)` and `doc_freq <= 8`), 256-slot `DocLenBlock` (`u8`/`u16`/`u32`), unified v4 `FtsChunk` per `(term_id, seg, chunk)` (combining skip bounds with compact `TfEncoding` posting payloads), and delta-varint `PackedPositionBlock`.
   - `simd/`, `bm25.rs`, `maxscore/`: Runtime-dispatched AVX-512F / AVX2+FMA / NEON / scalar Block-Max MAXSCORE top-$k$ execution supporting `Sum`, `Max`, constant `Product`, per-document `RankModifier` (see [ranking-and-boosting.md](ranking-and-boosting.md)), `last_as_prefix`, `BlockMaskProvider` segment liveness & filter pushdown, lazy filter predicates, single-clause chunk skipping, and segment-sharded Rayon parallelism (`execute_rank_by_with_shards`).
-- **`izzydb-storage`:** FTS column families (`cf_fts_terms`, `cf_fts_skips`, `cf_fts_positions`), `default[0x05]` doc lengths, `RocksSkipCursor`, and cached `RocksDocLenCursor` — installed with the `dropped_segments` compaction filter.
+- **`izzydb-storage`:** FTS keyspaces spread across the shared CFs (`default` `0x21` terms, `cf_postings` `0x02` skip/postings chunks, `cf_records` `0x03` positions), `default[0x05]` doc lengths, `RocksSkipCursor`, and cached `RocksDocLenCursor` — installed with the `dropped_segments` compaction filter.
 - **`izzydb`:** `FtsIndex` (`RowIndexHook`, `max_parallel_segments`), `RowResolver` (`cf_slabs` `0x01` doc-ID blocks), `LivenessMaskProvider`, `Collection::query_bm25` / `query` / `hybrid_search` / `compact_fts_stats`.
 
 ---
@@ -24,15 +24,15 @@ Instead of maintaining a separate dense `FtsDocId` namespace (`cf_doc_loc`, `Fts
 - `slot: u8 = (row.local() & 0xFF) as u8`
 
 Keys in RocksDB:
-- **`cf_fts_terms`:** `attr_id (u16 BE) || token_utf8` $\to$ `TermRecord` v4. Rare single-block terms (`doc_freq <= 8`) store `seg: u32 LE || block: u32 LE || v3 PackedPostingBlock` inline inside `TermRecord`. A second distinct `(seg, block)` promotes the term out-of-line into `cf_fts_skips`.
-- **`cf_fts_skips`:** `term_id (u32 BE) || seg (u32 BE) || chunk (u32 BE)` (12 B) $\to$ unified v4 **`FtsChunk`** (up to 256 blocks' `(max_tf, min_dl_over_tf)` skip bounds + compact `TfEncoding` posting payloads; 4-byte prefix extractor on `term_id`).
-- **`cf_fts_positions`:** `term_id (u32 BE) || seg (u32 BE) || block (u32 BE)` (12 B) $\to$ `PackedPositionBlock`.
+- **`default` `0x21`:** `FTS_TERM_TAG (0x21) || attr_id (u16 BE) || token_utf8` $\to$ `TermRecord` v4. Rare single-block terms (`doc_freq <= 8`) store `seg: u32 LE || block: u32 LE || v3 PackedPostingBlock` inline inside `TermRecord`. A second distinct `(seg, block)` promotes the term out-of-line into `cf_postings` `0x02`.
+- **`cf_postings` `0x02`:** `POSTING_FTS_SKIP_TAG (0x02) || term_id (u32 BE) || seg (u32 BE) || chunk (u32 BE)` (13 B) $\to$ unified v4 **`FtsChunk`** (up to 256 blocks' `(max_tf, min_dl_over_tf)` skip bounds + compact `TfEncoding` posting payloads; no prefix extractor, scans bound with explicit upper bounds).
+- **`cf_records` `0x03`:** `REC_FTS_POS_TAG (0x03) || term_id (u32 BE) || seg (u32 BE) || block (u32 BE)` (13 B) $\to$ `PackedPositionBlock`.
 - **`default[0x05]`:** `0x05 || attr_id (u16 BE) || seg (u32 BE) || block (u32 BE)` (11 B) $\to$ `DocLenBlock` (lazily cached per `(attr_id, seg, block)` in `Storage::fts_doc_lens_cache`).
 
 ### Deletes, Updates, and Compaction
 
 - **Live mutations:** Because `RowId`s are append-only in `Open` segments and immutable once sealed, sealed FTS chunks/position blocks never undergo random deletes. In-place non-FTS attribute updates (`patch` / same-vector `upsert` / `set_columns`) never touch FTS structures; an actually-changed FTS attribute copy-on-writes, moving its token postings to the new `RowId`. Tombstoning a row decrements `TermRecord.doc_freq` and `FtsMeta` live `(doc_count, total_tokens)`; `LivenessMaskProvider` masks out deleted slots in RAM during MAXSCORE and filter evaluation at `[u64; 4]` bitmask speed.
-- **Compaction (`Collection::compact`):** Copies live FTS terms/chunks/positions/doc-lens densely into new target segments and re-computes tight `TermStats` (`max_tf`, `min_dl_over_tf`); old segments' `cf_fts_skips` / `cf_fts_positions` / `default[0x05]` keys are dropped automatically by the `dropped_segments` compaction filter.
+- **Compaction (`Collection::compact`):** Copies live FTS terms/chunks/positions/doc-lens densely into new target segments and re-computes tight `TermStats` (`max_tf`, `min_dl_over_tf`); old segments' `cf_postings` `0x02` / `cf_records` `0x03` / `default[0x05]` keys are dropped automatically by the `dropped_segments` compaction filter (and range-deletes for doc lengths).
 - **`Collection::compact_fts_stats`:** Recomputes exact `TermStats` across all terms on demand.
 
 ---

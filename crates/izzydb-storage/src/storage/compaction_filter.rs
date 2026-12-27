@@ -9,7 +9,10 @@ use rocksdb::compaction_filter_factory::{CompactionFilterContext, CompactionFilt
 
 use izzydb_core::config::SegmentId;
 
-use crate::codec::{FTS_DOC_LEN_TAG, ZONE_TAG, split_posting_key};
+use crate::codec::{
+    FTS_DOC_LEN_TAG, POSTING_ATTR_TAG, POSTING_FTS_SKIP_TAG, REC_BSI_TAG, REC_FTS_POS_TAG,
+    REC_ROW_TAG, ZONE_TAG, split_posting_key,
+};
 
 pub(super) type FilterHandles<'a> = &'a Arc<RwLock<Arc<RoaringBitmap>>>;
 
@@ -18,8 +21,8 @@ pub(super) enum OrphanFilterKind {
     DefaultCf,
     LeadingSeg,
     TaggedLeadingSeg,
-    AttrPostings,
-    FtsTermSeg,
+    RecordsCf,
+    PostingsCf,
 }
 
 /// Compaction filter that drops keys belonging to retired segments.
@@ -31,8 +34,10 @@ pub(super) enum OrphanFilterKind {
 /// ```text
 /// cf_slabs key [0x02 || seg=7 (4 B BE) || chunk=0 (4 B BE)], dropped={7}, kind=TaggedLeadingSeg
 ///   => Decision::Remove
-/// cf_rows key [seg=7 (4 B BE) || local=0 (4 B BE)], dropped={7}, kind=LeadingSeg
+/// cf_records key [0x01 || seg=7 (4 B BE) || local=0 (4 B BE)], dropped={7}, kind=RecordsCf
 ///   => Decision::Remove
+/// cf_postings key [0x01 || attr=2 (2 B BE) || tag=5 || val || seg=7 (4 B BE)],
+///   dropped={7}, kind=PostingsCf => Decision::Remove
 /// ```
 pub(super) struct OrphanCompactionFilter {
     /// Selects the key layout used to locate the segment ID in each key.
@@ -56,15 +61,33 @@ impl CompactionFilter for OrphanCompactionFilter {
                         .dropped
                         .contains(SegmentId::from_be_bytes([key[1], key[2], key[3], key[4]]))
             }
-            OrphanFilterKind::AttrPostings => split_posting_key(key)
-                .map(|(_, seg)| self.dropped.contains(seg))
-                .unwrap_or(false),
-            OrphanFilterKind::FtsTermSeg => {
-                key.len() >= 8
-                    && self
-                        .dropped
-                        .contains(SegmentId::from_be_bytes([key[4], key[5], key[6], key[7]]))
-            }
+            OrphanFilterKind::RecordsCf => match key.first().copied() {
+                Some(REC_ROW_TAG) | Some(REC_BSI_TAG) => {
+                    key.len() >= 5
+                        && self
+                            .dropped
+                            .contains(SegmentId::from_be_bytes([key[1], key[2], key[3], key[4]]))
+                }
+                Some(REC_FTS_POS_TAG) => {
+                    key.len() >= 9
+                        && self
+                            .dropped
+                            .contains(SegmentId::from_be_bytes([key[5], key[6], key[7], key[8]]))
+                }
+                _ => false,
+            },
+            OrphanFilterKind::PostingsCf => match key.first().copied() {
+                Some(POSTING_ATTR_TAG) => split_posting_key(key)
+                    .map(|(_, seg)| self.dropped.contains(seg))
+                    .unwrap_or(false),
+                Some(POSTING_FTS_SKIP_TAG) => {
+                    key.len() >= 9
+                        && self
+                            .dropped
+                            .contains(SegmentId::from_be_bytes([key[5], key[6], key[7], key[8]]))
+                }
+                _ => false,
+            },
             OrphanFilterKind::DefaultCf => match key.first().copied() {
                 Some(FTS_DOC_LEN_TAG) => {
                     key.len() >= 7

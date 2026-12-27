@@ -1,7 +1,7 @@
-//! Attribute-ordered top-k queries (`ORDER BY`) over v3 `cf_attr_postings`
+//! Attribute-ordered top-k queries (`ORDER BY`) over v3 `cf_postings 0x01`
 //! and [`AttrReader`].
 //!
-//! * Broad / unfiltered queries stream `cf_attr_postings` in `(value, seg)` key order
+//! * Broad / unfiltered queries stream `cf_postings 0x01` in `(value, seg)` key order
 //!   (forward for `Asc`, reverse for `Desc`), merge segments per value into a [`RowSet`],
 //!   AND with segment liveness + filter, and stop after `top_k` rows at the end of a value group.
 //! * Selective filters (materialized `<= 8,192` rows) read sort keys via [`AttrReader`]
@@ -288,7 +288,7 @@ impl Collection {
     }
 
     /// Stream `(value, sorted RowIds)` groups of documents matching `pop` in the order of `spec`
-    /// by walking `cf_attr_postings` (`reverse` for `Desc`). `f` returns `false` to stop.
+    /// by walking `cf_postings 0x01` (`reverse` for `Desc`). `f` returns `false` to stop.
     pub(crate) fn stream_value_groups(
         &self,
         ctx: &PlanContext<'_>,

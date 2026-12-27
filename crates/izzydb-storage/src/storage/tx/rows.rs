@@ -178,8 +178,8 @@ impl <'a> TxContext<'a> {
         self.storage.get_vector(row)
     }
 
-    /// Pack all live vectors in newly sealed `seg` into `cf_slabs` 0x02 blobs inside this
-    /// transaction and drop per-row 0x03 open-vector entries for `seg`.
+    /// Pack all live vectors in newly sealed `seg` into `cf_slabs` `0x02` blobs inside this
+    /// transaction and drop per-row `0x03` open-vector entries for `seg`.
     pub fn build_segment_vector_chunks(&mut self, seg: SegmentId) -> Result<usize> {
         let meta = self.get_seg_meta(seg).ok_or_else(|| {
             TreeError::CorruptedData(format!(
@@ -268,13 +268,13 @@ impl <'a> TxContext<'a> {
         Ok(chunks_written)
     }
 
-    /// Stage one raw `cf_rabitq_codes` chunk blob for `(seg, chunk)` inside this transaction.
+    /// Stage one raw `cf_slabs` 0x04 RaBitQ chunk blob for `(seg, chunk)` inside this transaction.
     pub fn put_rabitq_chunk(&mut self, seg: SegmentId, chunk: u32, bytes: Vec<u8>) {
         self.dirty_rabitq_chunks.insert((seg, chunk), bytes);
     }
 
     /// Encode all vector slots of newly sealed `seg` against the collection's global routing
-    /// reference centroid and stage them into `cf_rabitq_codes`.
+    /// reference centroid and stage them into `cf_slabs` `0x04`.
     ///
     /// Expects [`TxContext::build_segment_vector_chunks`] to have already run for `seg`. If
     /// `metric != DotProduct` and `routing_ref` has not been initialized yet, initializes

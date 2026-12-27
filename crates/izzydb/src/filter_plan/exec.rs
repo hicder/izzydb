@@ -287,7 +287,7 @@ pub(crate) fn materialize_residual(
                     let slices = ctx.storage.multi_get_row_bytes_pinned(batch)?;
                     for (&row, slice) in batch.iter().zip(slices.iter()) {
                         let slice = slice.as_ref().ok_or_else(|| {
-                            TreeError::InvariantViolation(format!("row {row:?} missing in cf_rows"))
+                            TreeError::InvariantViolation(format!("row {row:?} missing in cf_records 0x01"))
                         })?;
                         if row_matches(ctx, residual, slice)? {
                             bitmap.insert(row.local());

@@ -114,7 +114,7 @@ A filter that turns out to match every live row runs the unfiltered plan; an emp
 | `Exact { oversample }` | lexical / rescored / general `RankBy` | The inner query returns its best `max_groups * group_size * oversample` hits (at least 32; 16,384 for general shapes) with their rows; the prefix doubles until saturated or every match is read. Exact |
 | `Oversample { factor, max_rounds }` | vector, hybrid | Same loop, ×4 for at most `group_max_expansion_rounds` (3) rounds, widening the beam to `raw_k / min_leaf_size` leaves; keeps going while the vector regime is an exact scan |
 
-Executors return `RowId`s with their hits (`rank_rows_in`, `resolve_search_rows`, `execute_rank_by_rows_with_shards`, and hybrid fusion keeps a `DocId -> RowId` map of its two legs), so grouping never looks rows up in `cf_id_map`.
+Executors return `RowId`s with their hits (`rank_rows_in`, `resolve_search_rows`, `execute_rank_by_rows_with_shards`, and hybrid fusion keeps a `DocId -> RowId` map of its two legs), so grouping never looks rows up in `default[0x20]` id map.
 
 Attached aggregates under `MatchedPopulation` run once on the winning groups: with all-`filterable` keys the population is `filter AND (key = k1 OR key = k2 ...)`, materialized and scanned; otherwise the matching rows are scanned and folded into pre-allocated accumulators. `GroupHits` only reads the aggregate attributes of the returned hits.
 

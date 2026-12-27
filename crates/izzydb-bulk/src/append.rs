@@ -151,12 +151,8 @@ pub(super) fn bulk_append_checked(
     let mut existing_fts_terms: HashMap<(AttrId, String), TermRecord> = HashMap::new();
     if schema.has_fts() {
         for (k, v) in col.storage().all_fts_terms()? {
-            if k.len() >= 2 {
-                let aid = u16::from_be_bytes([k[0], k[1]]);
-                if let Ok(tok) = std::str::from_utf8(&k[2..]) {
-                    existing_fts_terms.insert((aid, tok.to_owned()), TermRecord::decode(&v)?);
-                }
-            }
+            let (aid, tok) = izzydb::codec::decode_fts_term_key(&k)?;
+            existing_fts_terms.insert((aid, tok), TermRecord::decode(&v)?);
         }
     }
 
@@ -385,7 +381,11 @@ pub(super) fn bulk_append_checked(
     let move_files = same_filesystem(&bundle_dir, target);
     let mut sst_files = 0usize;
     let mut sst_bytes = 0u64;
-    for cf in ALL_DATA_CF_NAMES {
+    for cf in ALL_DATA_CF_NAMES
+        .iter()
+        .copied()
+        .chain(std::iter::once(DEFAULT_CF_NAME))
+    {
         let Some(infos) = seg_out.cf_files.get(cf) else {
             continue;
         };
@@ -411,7 +411,7 @@ pub(super) fn bulk_append_checked(
     }
 
     // Step 3: Atomic TxContext commit: tombstone replaced rows, flip Building -> Sealed,
-    // update cf_id_map, zones, counts, FTS terms/meta, and ANN tree.
+    // update default 0x20 id map, zones, counts, FTS terms/meta, and ANN tree.
     let t3 = Instant::now();
     {
         let dim = config.collection.vector.as_ref().map_or(0, |v| v.dim);

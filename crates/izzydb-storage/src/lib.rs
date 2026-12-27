@@ -29,8 +29,7 @@ pub use rabitq_chunks::{
 pub use rocksdb::DBPinnableSlice;
 pub use storage::{
     ALL_DATA_CF_NAMES, ANN_META_KEY, ATTR_COUNTS_VERSION_KEY, BULK_IMPORT_MARKER_KEY, ByteRange,
-    CF_ATTR_POSTINGS, CF_BSI, CF_COLUMNS, CF_FTS_POSITIONS, CF_FTS_SKIPS, CF_FTS_TERMS,
-    CF_ID_MAP, CF_LEAF_ENTRIES, CF_RABITQ_CODES, CF_ROWS, CF_SLABS, DEFAULT_CF_NAME,
+    CF_COLUMNS, CF_LEAF_ENTRIES, CF_POSTINGS, CF_RECORDS, CF_SLABS, DEFAULT_CF_NAME,
     DROPPED_SEGMENTS_KEY, ColumnDictCache, DictCodeOutcome, DocLenBlockTable, FTS_META_KEY,
     MANIFEST_KEY, LeafVisitAction, ROUTING_REF_KEY, RabitqCodeCache, RocksDocLenCursor,
     RocksSkipCursor, SCHEMA_KEY, SegmentEntry, SegmentTable, SegmentTableSnapshot, Storage,

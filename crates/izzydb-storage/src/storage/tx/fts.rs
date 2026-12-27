@@ -9,12 +9,11 @@ use izzydb_core::config::{
 };
 use izzydb_core::error::Result;
 
-use crate::codec::{
-    encode_fts_term_id_prefix, fts_chunk_key_coord,
-};
+use crate::codec::{decode_fts_chunk_key, fts_chunk_key_coord, fts_chunk_term_prefix,
+    fts_chunk_term_upper_bound};
 
 use crate::storage::types::map_db_err;
-use crate::storage::CF_FTS_SKIPS;
+use crate::storage::CF_POSTINGS;
 
 use super::*;
 
@@ -107,22 +106,23 @@ impl <'a> TxContext<'a> {
         term_id: TermId,
         mut f: impl FnMut(SkipChunk, &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let cf = self.storage.cf(CF_FTS_SKIPS)?;
-        let prefix = encode_fts_term_id_prefix(term_id);
+        let cf = self.storage.cf(CF_POSTINGS)?;
+        let prefix = fts_chunk_term_prefix(term_id);
         let mut ro = ReadOptions::default();
-        ro.set_prefix_same_as_start(true);
+        ro.set_iterate_upper_bound(fts_chunk_term_upper_bound(term_id));
         let iter = self
             .storage
             .db
             .iterator_cf_opt(cf, ro, IteratorMode::From(&prefix, Direction::Forward));
         for item in iter {
             let (k, v) = item.map_err(map_db_err)?;
-            if k.len() != 12 || k[0..4] != prefix {
+            if k.len() != 13 || k[0..5] != prefix {
                 break;
             }
-            let seg = u32::from_be_bytes(k[4..8].try_into().unwrap());
-            let cid = u32::from_be_bytes(k[8..12].try_into().unwrap());
-            let chunk = SkipChunk::new(seg, cid);
+            let (tid, chunk) = decode_fts_chunk_key(&k)?;
+            if tid != term_id {
+                break;
+            }
             if !self.dirty_fts_skips.contains_key(&(term_id, chunk)) && !f(chunk, &v)? {
                 return Ok(());
             }
