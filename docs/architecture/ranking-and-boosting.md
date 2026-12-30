@@ -1,110 +1,149 @@
 # Ranking, Boosting, and Attribute Sorting
 
-This document describes how `izzydb` executes the generalized `RankBy` AST (BM25, filter boosts, attribute scores, multiplicative products) and attribute-ordered queries (`OrderBy`). Implementation: [`rank.rs`](../../crates/izzydb-core/src/rank.rs) (AST, math, normalization), [`maxscore/mod.rs`](../../crates/izzydb-fts/src/maxscore/mod.rs) (pruned lexical execution), [`planner/rank.rs`](../../crates/izzydb/src/planner/rank.rs) (shape planning), [`rank_eval/mod.rs`](../../crates/izzydb/src/rank_eval/mod.rs) (exact executors), [`order_by.rs`](../../crates/izzydb/src/order_by.rs) (index-order scan).
+This manual explains how IzzyDB evaluates generalized `RankBy` scoring expressions—combining BM25 relevance with filters, attribute values, decay/saturation curves, and products—and how it sorts results by attribute (`OrderBy`).
 
-Attribute scores read through `AttrReader` (`cf_columns` on sealed segments and zero-copy `RowView` in `cf_records` `0x01` on open segments; merge operands fold transparently on both); filter boosts compile through the query planner into `RowSource` / `RowSet` or per-row checks; `OrderBy` streams value-major `cf_postings` `0x01` keys.
+Attribute values are read through a unified reader (column blocks on sealed segments, rows on open segments, with merge patches folded transparently). `OrderBy` streams sorted, value-major keys from `cf_postings 0x01`.
 
-## 1. The AST and its invariants
+---
+
+## Contents
+
+- [1. Scoring Expressions (`RankBy`)](#1-scoring-expressions-rankby)
+- [2. How IzzyDB Executes Each Expression Shape](#2-how-izzydb-executes-each-expression-shape)
+  - [2.1 Lexical Search With a Boost or Multiplier](#21-lexical-search-with-a-boost-or-multiplier)
+  - [2.2 Adding Non-Text Scores (Backfill)](#22-adding-non-text-scores-backfill)
+  - [2.3 Filter Boosts](#23-filter-boosts)
+  - [2.4 Exact Fallback for Complex Expressions](#24-exact-fallback-for-complex-expressions)
+  - [2.5 Fast Path for Monotone Attributes](#25-fast-path-for-monotone-attributes)
+- [3. Facets Over Boosted Queries](#3-facets-over-boosted-queries)
+- [4. Attribute Sorting (`OrderBy`)](#4-attribute-sorting-orderby)
+- [5. Benchmark Snapshot and Tests](#5-benchmark-snapshot-and-tests)
+- [Sources and Companion Docs](#sources-and-companion-docs)
+
+---
+
+## 1. Scoring Expressions (`RankBy`)
 
 ```text
-RankBy = Const(f32) | Bm25{..} | Filter(Filter)
-       | Attribute{attr, missing} | Saturate{attr, midpoint, exponent, missing}
-       | Decay{attr, origin, midpoint, exponent, mode, missing}
+RankBy = Const(f32)
+       | Bm25 { .. }
+       | Filter(Filter)
+       | Attribute { attr, missing }
+       | Saturate  { attr, midpoint, exponent, missing }
+       | Decay     { attr, origin, midpoint, exponent, mode, missing }
        | Sum(Vec) | Max(Vec) | Product(Vec)
 ```
 
-- **Scores are finite and `>= 0`.** Negative numeric values clamp to `0` in `Attribute` / `Saturate`; every node therefore yields a non-negative number, which is what makes the product bounds below sound.
-- **Zero scores are excluded**; ties break by ascending `DocId`.
-- **Curves** (overflow-safe, computed in `f64`):
-  - `Saturate = 1 / (1 + (x/midpoint)^-e)` = `x^e / (x^e + midpoint^e)`, `0` for `x <= 0`.
-  - `Decay = 1 / (1 + (d/midpoint)^e)` where `d` is the distance from `origin` by `DecayMode` (`Symmetric` `|x-o|`, `Backward` `max(o-x,0)`, `Forward` `max(x-o,0)`); `1.0` when `d <= 0`.
-  - `missing` is the score for documents lacking the attribute.
-- `Filter(f)` is `1.0` when the document matches `f`, else `0.0`; `f` may contain attribute, FTS token/phrase, and boolean predicates.
+Three rules keep pruning mathematically safe:
+- **Every score is finite and `>= 0`.** Negative attribute values clamp to `0`, so multiplying by a node can never turn a positive score negative or break upper bounds.
+- **Zero scores are dropped.** Ties break by ascending `DocId`.
+- **Curves are computed in `f64` to avoid overflow:**
+  - `Saturate` rises smoothly from `0` to `1` as a value grows past `midpoint` (`x^e / (x^e + midpoint^e)`; `0` for `x <= 0`).
+  - `Decay` falls smoothly from `1` toward `0` as distance from `origin` grows (`1 / (1 + (d / midpoint)^e)`), measuring distance symmetrically, backward, or forward (`1.0` when `d <= 0`).
+  - `missing` sets the fallback score when a document lacks the attribute.
+- `Filter` contributes `1.0` when matched and `0.0` otherwise (supports attribute, full-text, and boolean conditions).
 
-`RankBy::normalize()` canonicalizes an expression: it flattens nested `Sum` / `Max` / `Product`, folds constants, drops zero terms, and rewrites `w * Sum(xs)` to `Sum(w * x)`. `Product([Const(w), e])` is exactly the old weighted product, so existing queries compile to the same MAXSCORE clauses.
+Before planning, normalization flattens nested `Sum` / `Max` / `Product` nodes, folds constants, removes zero terms, and pushes constant weights down into sums. A constant weight like `2 * BM25` therefore compiles identically to plain weighted BM25.
 
-## 2. Execution regimes
+---
 
-`Collection::query` normalizes the expression and picks a plan (`planner::rank::rank_shape`):
+## 2. How IzzyDB Executes Each Expression Shape
 
-| Normalized shape | Plan | Cost model |
+After normalization, the planner picks the fastest exact strategy for the expression's shape:
+
+| Expression shape | Execution strategy | Why it is fast |
 |---|---|---|
-| **Pure lexical**: BM25 leaves under `Sum` / `Max` / constant-weight `Product` | Block-Max MAXSCORE, unchanged | identical to plain BM25 |
-| **`L * m(doc)`**: one pure-lexical factor `L`, other factors have no BM25 (`Saturate`, `Decay`, `Filter`, `1 + w*Decay(..)`, ...) | MAXSCORE on `L * UB(m)`; survivors rescored exactly | forward attribute read only for candidates with `L * UB(m) > theta` |
-| **`L + a(doc)`**: lexical terms plus non-lexical additive terms | MAXSCORE with threshold `theta - UB(a)`; exact backfill of non-lexical docs when needed | backfill skipped when the lexical top-k is full and its weakest score `> UB(a)` |
-| **No BM25** | single monotone `filterable` attribute: index-order scan; otherwise candidate scan | `O(k)` index entries (monotone) / `O(candidates)` |
-| **Anything else** (e.g. `BM25 x BM25`) | exact evaluation over the positive candidate universe | unpruned over candidates |
+| Pure text (BM25 with `Sum`, `Max`, constant weights) | Standard Block-Max MAXSCORE | Zero overhead over plain BM25 |
+| Text × non-text multiplier (`L * m(doc)`) | MAXSCORE using the max possible multiplier; rescore survivors | Only reads attributes for candidates that can beat the cutoff |
+| Text + non-text boost (`L + a(doc)`) | MAXSCORE with cutoff lowered by max boost; backfill non-text docs if needed | Skips non-text scan when text top-`k` already beats the max boost |
+| No BM25 at all | Single monotone filterable attribute streams in order; otherwise scans candidates | Reads only `k` index entries for monotone curves |
+| Anything else (e.g., `BM25 * BM25`) | Exact evaluation over candidate universe | Always correct, though unpruned |
 
-### 2.1 MAXSCORE with a modifier
+### 2.1 Lexical Search With a Boost or Multiplier
 
-`izzydb-fts::execute_rank_by_with` accepts a `RankModifier { mult_ub, add_ub, rescore }`. The true score is
+For expressions of the form `score(doc) = L(doc) * m(doc) + a(doc)` with known upper bounds on `m` and `a`:
 
-```text
-score(doc) = L(doc) * m(doc) + a(doc),   0 <= m <= mult_ub,   0 <= a <= add_ub
-```
+1. Text terms compile scaled by the **maximum possible multiplier**, so SIMD scores never underestimate a document's true text contribution.
+2. Every skipping decision uses `max(cutoff - max_boost, 0)`, so no document that could enter the top-`k` is ever pruned.
+3. Only surviving candidates are read from disk once to compute their exact final score before entering the top-`k` heap.
 
-- The lexical clauses are compiled with weight `mult_ub`, so the SIMD score buffers hold `L * mult_ub >= L * m`, an upper bound of the lexical part.
-- Every pruning decision (block skipping, essential/non-essential partitioning, the candidate threshold) uses `prune_theta = max(theta - add_ub, 0)`. A document can only enter the top-k if `L * mult_ub + add_ub > theta`, so no qualifying document is pruned.
-- Candidates that survive reach `rescore(doc_id, L * mult_ub)`, which reads the document once, evaluates `m` and `a`, and returns the exact final score. The heap and `theta` hold exact scores.
+If an `Attribute` term is not filterable, it has no finite upper bound in the index, so the planner safely falls back to exact evaluation. For filterable attributes, the upper bound comes from the largest live value in `default[0x06]`.
 
-Upper bounds: `Const(c) = c`, `Filter = 1`, `Saturate`/`Decay = max(1, missing)`, `Sum = sum`, `Max = max`, `Product = product`. `Attribute` is unbounded by definition; for a `filterable` attribute its bound is read from the largest live value key in `default[0x06]` (rounded up to `f32`). A modifier with no finite bound (e.g. `Attribute` on a non-filterable attribute) falls back to the exact plan.
+### 2.2 Adding Non-Text Scores (Backfill)
 
-### 2.2 Additive backfill
+Curves like `Decay` and `Saturate` can give positive scores even to documents matching **zero** search terms. After MAXSCORE finds the top-`k` documents matching text, IzzyDB scans non-matching documents by the boost expression alone and merges both lists.
 
-`Decay` and `Saturate` can be `> 0` for documents that match no BM25 term, so `BM25 + w*Decay(..)` may rank non-lexical documents. After MAXSCORE returns the exact top-k *over lexical documents*, the planner scans non-lexical documents (those outside the lexical match bitmap) by `a(doc)` alone and merges the two sets. This is exact because a non-lexical document scores exactly `a(doc)`. The scan is skipped when the lexical result is full and its weakest score strictly exceeds `add_ub`. When the additive term is `w * Filter(..)`, the scan universe is just that filter's matches.
+- This extra scan is **skipped completely** when the text top-`k` is already full and its weakest score strictly beats the maximum possible boost.
+- When the additive term is a weighted `Filter`, only documents matching that filter are scanned.
 
-### 2.3 Filter leaves
+### 2.3 Filter Boosts
 
-`RankBy::Filter` leaves whose predicate is exactly resolvable from the indexes (FTS token/phrase predicates, selective filters) are resolved once per query into a `RowSet`, making per-document scoring a bitmap/set lookup instead of re-analyzing text. Other filters are evaluated per row via `RowView::matches_filter` (FTS predicates decode the attribute value from the row).
+If a `RankBy::Filter` leaf can be resolved cleanly from indexes (such as token/phrase queries or selective filters), IzzyDB builds its row set once per query so per-document scoring is just a quick bitmap check. Otherwise it checks the filter per row.
 
-### 2.4 Exact fallback
+### 2.4 Exact Fallback for Complex Expressions
 
-For shapes MAXSCORE cannot prune (conjunctive `BM25 x BM25`, nested sums inside products, ...), `general_eval`:
+When MAXSCORE cannot prune an expression (such as `BM25 * BM25`), the exact evaluator:
+1. Derives a safe superset of candidate rows (`Product` intersects children's positive sets; `Sum` and `Max` union them; non-text leaves widen to all rows).
+2. Applies the query filter.
+3. Scores each maximal text-only subtree over that candidate set using MAXSCORE.
+4. Evaluates the full formula per candidate and returns the top-`k`.
 
-1. derives a candidate superset from the expression (`Product` = intersection of children's positive sets, `Sum` / `Max` = union; non-lexical leaves widen to "all documents");
-2. applies the query filter;
-3. fetches BM25 scores of each maximal pure-lexical subtree for those candidates via MAXSCORE restricted to the candidate bitmap;
-4. evaluates the full expression per candidate and keeps the top-k.
+### 2.5 Fast Path for Monotone Attributes
 
-This is exact but not pruned. A pruned conjunctive clause (block-level `max(current_block)` skipping across factors) is a possible future optimization; it does not change results.
+Single-attribute `Attribute`, `Saturate`, and one-sided `Decay` (`Forward` or `Backward`) with `missing = 0` change monotonically with the stored value. The planner streams values in score order using the `OrderBy` scanner, stopping as soon as it completes `k` results **plus any remaining groups tied at the exact same score** (so ties break cleanly by `DocId`).
 
-### 2.5 Monotone attribute fast path
+---
 
-`Attribute`, `Saturate`, `Decay(Forward | Backward)` over a `filterable` attribute with `missing = 0`, optionally scaled by a constant, are monotone in the stored value. The planner streams the attribute's value groups in score order (via the `OrderBy` scanner), stops after the group in which `k` results were reached **and** every following group with an equal score (equal-score groups must be merged by `DocId`), then sorts by `score DESC, DocId ASC`.
+## 3. Facets Over Boosted Queries
 
-## 3. Facets over boosted queries
+Pure text queries keep their posting-union bitmap, so per-facet options like `ExcludeSelf` continue to work normally. Boosted queries produce a fixed set of matching documents with `score > 0`, where per-facet modes are ignored (just like top-`k` or candidate-window facets). Hybrid search inherits boosted ranking on its text leg unchanged.
 
-Pure lexical expressions keep the posting-union bitmap population, so per-facet filter modes (`ExcludeSelf`, ...) work as before. Expressions with boosts / attribute scores are evaluated exactly into a fixed document set of all documents with `score > 0` that match the filter; as for `TopK` / `Candidates` populations, per-facet filter modes are ignored for those. Hybrid search inherits boosted expressions on its lexical leg unchanged.
+---
 
-## 4. Attribute sorting (`OrderBy`)
+## 4. Attribute Sorting (`OrderBy`)
 
-`Collection::order_by(&[OrderBySpec], filter, top_k)` (alias of `query_ordered`) returns the top-k documents by one or more ordered scalar attributes (`Int`, `Uint`, `Float`, `String`), `Asc` / `Desc`, `NullsFirst` / `NullsLast` per key. The primary key must be `filterable`; secondary keys are read via `AttrReader`.
+`Collection::order_by` (alias of `query_ordered`) sorts matching documents by one or more ordered scalars (`Int`, `Uint`, `Float`, `String`), each with its own direction (`Asc` / `Desc`) and null placement (`NullsFirst` / `NullsLast`). The primary sort key must be filterable.
 
-- **Streaming path (default).** Walks value-major `cf_postings` `0x01` for the primary `(attr_id, type_tag)` prefix, forward for `Asc` and reverse for `Desc`; keys are grouped by `(encoded_val, seg)` in sorted value order. For each value group, segment `SegPosting`s are merged into a `RowSet`, ANDed with `SegmentTableSnapshot` liveness and the filter, resolved to `DocId`s via `RowResolver`, and ordered by any secondary keys (`DocId` tie-breaker). The scan **stops as soon as `top_k` rows exist** at a value boundary.
-- **Selective-filter crossover.** When the filter materializes to at most `8,192` rows, matches are fetched via `AttrReader` / `ColumnReader` and sorted in memory. Dictionary-encoded `String` sort keys are loaded as compact `(chunk_idx, code)` values against the batch's chunk dictionaries rather than allocating a string per row; comparisons use integer code order when both values share a sorted dictionary and borrowed dictionary bytes otherwise, and only the winning `top_k` rows materialize `ScalarValue::String`. FSST-encoded `String` sort keys decode only the selected candidate slots into a reusable scratch buffer (the scalar reader path for FSST-only attributes, or the dictionary-string path when a dictionary+FSST chunk fell back to FSST). The same sort path orders rows within value groups by secondary keys.
-- **Nulls.** Documents with an absent/`Null` primary key (`IsNull`) are emitted before the scan for `NullsFirst`, or appended after it (only if rows remain) for `NullsLast`.
-- **Float ordering.** `-0.0` and `0.0` share one key (the index normalizes them), so they tie and break by `DocId`; NaN is rejected at write time.
+- **Index streaming (default):** Walks value-major `cf_postings 0x01` forward (`Asc`) or backward (`Desc`). Each value group intersects its posting bitmaps with live rows and the filter, resolves `DocId`s, and breaks ties with secondary keys (then `DocId`). Stops immediately once `top_k` results are collected at a value boundary.
+- **Selective filter shortcut (`<= 8,192` rows):** Fetches the matching rows through columns (or the row store) and sorts in memory instead—the same helper used to break ties on secondary keys.
+  - Dictionary strings sort using integer codes within sorted dictionaries and materialize text only for the final `top_k`.
+  - FSST strings decode only selected candidate slots into a reusable buffer.
+- **Nulls:** Absent/`Null` primary values are emitted before the scan for `NullsFirst`, or appended after it (only if slots remain) for `NullsLast`.
+- **Floats:** `-0.0` and `+0.0` normalize to the same key and break ties by `DocId`; `NaN` is rejected on write.
 
-## 5. Performance
+---
 
-`cargo run --release -p izzydb-bench --bin rank_bench` (20k docs, top-10, one core, release build):
+## 5. Benchmark Snapshot and Tests
+
+Measured on 20k docs, top-10, 1 core, release build (`cargo run --release -p izzydb-bench --bin rank_bench`):
 
 | Query | Latency |
-|---|---|
-| BM25 (baseline) | ~97 us |
-| `2 x BM25` (constant product) | ~95 us (no regression: same clauses) |
-| `BM25 + 3 x Filter(phrase)` | ~1.3 ms |
-| `BM25 x (1 + 2 x Decay(created))` | ~0.8 ms |
-| `BM25 x Saturate(popularity)` | ~0.35 ms |
-| `BM25 + 0.05 x Decay(created)` | ~0.26 ms |
-| `Saturate(popularity)` (monotone index scan) | ~20 us |
+|---|---:|
+| `BM25` (baseline) | ~97 us |
+| `2 * BM25` (constant weight) | ~95 us |
+| `BM25 + 3 * Filter(phrase)` | ~1.3 ms |
+| `BM25 * (1 + 2 * Decay(created))` | ~0.8 ms |
+| `BM25 * Saturate(popularity)` | ~0.35 ms |
+| `BM25 + 0.05 * Decay(created)` | ~0.26 ms |
+| `Saturate(popularity)` (monotone scan) | ~20 us |
 | `OrderBy created DESC` (unfiltered) | ~23 us |
 | `OrderBy popularity DESC, created ASC` | ~30 us |
-| `BM25 x BM25` (exact fallback) | ~6 ms |
-| `Sum(Saturate, Filter)` (candidate scan, no BM25) | ~12 ms |
+| `BM25 * BM25` (exact fallback) | ~6 ms |
+| `Sum(Saturate, Filter)` (candidate scan) | ~12 ms |
 
-Modifier queries cost more than plain BM25 because surviving candidates read attributes via `AttrReader` / `cf_records` `0x01`; a strong modifier bound (e.g. a large additive weight) weakens pruning because `theta - add_ub` stays small.
+Large additive boosts weaken pruning (because `cutoff - max_boost` shrinks), and surviving candidates must read attributes from disk.
 
-## 6. Testing
+**Correctness tests:**
+- [`rank_boost_tests.rs`](../../crates/izzydb/tests/rank_boost_tests.rs) compares every ranking regime against a brute-force evaluator across filters, result sizes, updates, and deletes.
+- [`order_by_tests.rs`](../../crates/izzydb/tests/order_by_tests.rs) compares sorting against an in-memory reference across all ordered types, directions, null placements, ties, filters, and mutated trees.
 
-`crates/izzydb/tests/rank_boost_tests.rs` compares every plan against a brute-force reference evaluator (full-collection scores, with and without filters, `k` in `{1, 3, 10, all}`, after updates and deletes); non-BM25 expressions are compared with exact `(score, DocId)` equality. `crates/izzydb/tests/order_by_tests.rs` compares `query_ordered` against an in-memory sort across all ordered types, directions, null placements, multi-key ties, selective and broad filters, and mutated / split trees.
+---
+
+## Sources and Companion Docs
+
+- AST, math & normalization: [`crates/izzydb-core/src/rank.rs`](../../crates/izzydb-core/src/rank.rs)
+- Pruned lexical execution: [`crates/izzydb-fts/src/maxscore/mod.rs`](../../crates/izzydb-fts/src/maxscore/mod.rs)
+- Shape planning: [`crates/izzydb/src/planner/rank.rs`](../../crates/izzydb/src/planner/rank.rs)
+- Exact evaluators: [`crates/izzydb/src/rank_eval/mod.rs`](../../crates/izzydb/src/rank_eval/mod.rs)
+- Index-order sort scanner: [`crates/izzydb/src/order_by.rs`](../../crates/izzydb/src/order_by.rs)
+- Companion docs: [blockmax-simd.md](blockmax-simd.md), [query-planner.md](query-planner.md), [filtering-and-inverted-index.md](filtering-and-inverted-index.md)

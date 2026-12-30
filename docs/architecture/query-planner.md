@@ -1,128 +1,141 @@
 # Query Planner
 
-Every query is turned into an explicit physical plan before any posting list, row or vector is read. Executors run that plan and make no strategy choices of their own.
+Every query in IzzyDB is turned into an explicit physical plan *before* any posting list, row, column, or vector is read. Execution layers simply follow that plan—they do not improvise their own strategies.
 
-Implementation sources:
-- Planner: [`crates/izzydb/src/planner/`](../../crates/izzydb/src/planner/mod.rs)
-- Row-source executor and adaptive resolver: [`crates/izzydb/src/filter_plan/`](../../crates/izzydb/src/filter_plan/mod.rs)
-- Design and status: [query planner plan](../plans/2026-11-30-query-planner-plan.md)
+---
 
-## 1. Layers
+## Contents
+
+- [1. How Planning Works](#1-how-planning-works)
+- [2. One Snapshot Per Query](#2-one-snapshot-per-query)
+- [3. Planning Filters and Access Paths](#3-planning-filters-and-access-paths)
+- [4. Adaptive Switch Points](#4-adaptive-switch-points)
+- [5. Planning `GROUP BY` and Grouped Search](#5-planning-group-by-and-grouped-search)
+- [6. Inspecting Plans With `explain` and Traces](#6-inspecting-plans-with-explain-and-traces)
+- [Sources and Companion Docs](#sources-and-companion-docs)
+
+---
+
+## 1. How Planning Works
+
+Planning reads only lightweight metadata—global value counts (`default[0x06]`), full-text document frequencies, min/max zone maps (`default[0x12]`), and segment metadata—never posting lists or document rows.
 
 ```text
- request ─► LogicalFilter   validate + compile once (FilterExpr with pre-order ids)
-         ─► PlanContext     one segment snapshot; zones, segment
-                            classes, leaf specs and live rows loaded on first use
-         ─► planner         memoized estimates; access path per predicate x segment class;
-                            query strategy
-         ─► PlanNode        plain data: printable, comparable, executable
-         ─► executors       search / facet / order_by / rank_eval / filter_plan
-         ─► results + ExecStats
+User request
+  |
+  v  Validate & normalize the filter once
+  v  Capture one segment snapshot (loads zones/classes lazily)
+  v  Estimate row counts & pick access paths per segment type
+  v  Produce a plain, printable plan tree
+  v  Run the plan via the appropriate executor
+  v  Return results (+ execution stats when traced)
 ```
 
-| File | Contents |
+| File (`crates/izzydb/src/planner/`) | Responsibility |
 |---|---|
-| `context.rs` | `PlanContext`, `SegmentClass`, `AnnShape` |
-| `logical.rs` | `LogicalFilter`, `FilterExpr` normalization |
-| `estimate.rs` | `Estimator`: cardinalities from `0x06` live counts and FTS document frequencies |
-| `cost.rs` | `CostParams`: every threshold, including the `GROUP BY` ones |
-| `rows.rs` | Row-source planning, zone pruning, range and residual access paths |
-| `keys.rs` | Encoded range bounds and key lookup helpers |
-| `query.rs` | `FilterQuery` and the vector, `ORDER BY`, lexical, rank and facet planners |
-| `rank.rs` | Rank-expression shape (`Lexical`, `Rescored`, `Monotone`, `General`) |
-| `physical.rs` | `RowSource`, `PlanNode` and the per-query-kind plans (including `GroupAgg` and `GroupBy`) |
-| `explain.rs` | `QueryRequest`, `QueryPlanReport`, `QueryTrace` |
-| `stats.rs` | `ExecStats` |
+| `context.rs` | Captures the segment snapshot and groups segments by class |
+| `logical.rs` | Validates and normalizes filter expressions |
+| `estimate.rs` | Estimates cardinalities from live counts and FTS frequencies |
+| `cost.rs` | Central table of switching thresholds (including `GROUP BY`) |
+| `rows.rs` | Builds row-source plans, zone pruning, range and residual paths |
+| `keys.rs` | Encodes range bounds and key lookups |
+| `query.rs` | Plans vector search, sorting, full-text, boosted ranking, and facets |
+| `rank.rs` | Classifies ranking expressions (pure lexical, rescored, monotone, general) |
+| `physical.rs` | Plan tree types (including `GROUP BY` and grouped search) |
+| `explain.rs` | Printable plans and execution trace formatting |
+| `stats.rs` | Runtime execution counters |
 
-Planning reads only catalog data: value counts, FTS term records, zone maps and segment metadata.
+---
 
-## 2. Snapshot
+## 2. One Snapshot Per Query
 
-`PlanContext::capture` takes the segment table once. Planning, posting loads, FTS predicate evaluation and sharding, residual evaluation, every vector regime, facets, `ORDER BY` streaming and ranking all use that table, so a seal or compaction that publishes a new table mid-query cannot make execution disagree with the plan. This pins segment visibility and row liveness; it is not a RocksDB snapshot. Through the `Collection` API writes need `&mut self`, so they cannot overlap a query at all.
+At the start of a query, the planner pins a single snapshot of the segment table. Every stage—planning, loading postings, full-text sharding, residual checks, vector search, faceting, sorting, and ranking—uses that exact snapshot so a concurrent seal or compaction can never contradict the plan. *(Through the `Collection` API, writes already require `&mut self`, so they cannot overlap a query anyway.)*
 
-`FilterQuery` holds one request's filter and compiles, estimates, plans and executes it at most once. Both legs of a hybrid query share it.
+A hybrid query shares one compiled filter across both its vector and full-text legs, so the filter is planned and evaluated at most once.
 
-## 3. Row sources
+---
 
-A filter plans to a `RowSource` tree: `AllLive`, `Empty`, `Postings`, `Range`, `Fts`, `Intersect`, `Union`, `Complement`, or a `Residual` over an input. Execution uses four wrapper variants: `Filter` (the shared query filter, so both hybrid legs share one materialization), `Input` (rows an enclosing `Adaptive` already produced), `Materialize` (inner source with any residual applied), and `Given` (rows computed before planning, such as full-text matches).
+## 3. Planning Filters and Access Paths
 
-- A predicate whose estimate exceeds the materialization limit, `max(65_536, live_rows / 8)`, becomes a residual.
-- `And` orders children by estimate, intersects what fits under the limit, and leaves the rest as one residual over that seed. `Residual` therefore only appears at the root.
-- A predicate known at plan time to match everything or nothing is folded without loading its siblings where possible.
+A filter compiles into a tree of set operations (`AllLive`, `Empty`, postings, ranges, full-text matches, intersections, unions, negations, and residuals). Wrapper nodes share materialized results across hybrid legs and adaptive switches so nothing is computed twice.
 
-Access paths are chosen per **segment class** (`open` or `sealed`, with or without columns and deletes), not per segment:
+**Core rules:**
+- Any predicate estimated to match more than `max(65,536, live_rows / 8)` rows stays a **residual** (checked lazily later instead of building a giant bitmap).
+- For `AND`, children are ordered smallest-first. Selective children are intersected up front; any remaining broad children stay together as one root-level residual.
+- Predicates known at plan time to match *everything* or *nothing* fold away immediately.
 
-| Decision | Paths | Rule |
+**Access paths are chosen per segment class** (open vs. sealed, with or without columns and deletes):
+
+| Decision | Options | Rule |
 |---|---|---|
-| Range | `Bsi`, `Postings`, `ZonePruned` | `Bsi` for sealed classes of numeric attributes when the range covers at least 1,024 distinct values. Segment metadata does not record BSI presence, so a segment without planes falls back to postings at run time. |
-| Residual | `ColumnBlocks`, `RowView`, `PostingMembership` | Scalar-only filters read `cf_columns` on columnized segments (dictionary-enabled `String` attributes resolve predicates to dictionary codes/ranges per chunk; FSST-enabled strings compare compressed equality literals and compressed-vs-literal ranges); everything else reads rows (`RowView`, with merge operands folded transparently by RocksDB). Vector post-filtering prefers posting membership for a single equality or its negation. |
+| Numeric range | Bit-sliced index (`BSI`), postings, or zone-pruned | Uses `BSI` on sealed numeric segments when a range spans `>= 1,024` distinct values; falls back to postings at runtime if a segment lacks BSI planes. |
+| Residual check | Column blocks, full row, or posting bitmap | Scalar-only filters read compact `cf_columns` blocks (with dictionary and FSST pushdown) on columnar segments. Vector post-filtering prefers cached posting bitmaps for single equalities/negations. Everything else checks `cf_records 0x01` (with merge patches folded). |
 
-Executing a source yields a `RowOutcome`: `All`, `Empty`, `Rows`, or `Lazy { residual, seed, estimate }`.
+Two small batch-dependent checks stay inside the executors: column blocks are used only when reading them takes no more lookups than reading rows, and full-text post-filters evaluate matches row by row.
 
-Two heuristics stay inside executors because they depend on the candidates of one batch: `ColumnFilter` reads column blocks only when that needs no more keys than row lookups, and lexical post-filters evaluate matches row by row.
+---
 
-## 4. Adaptive switch points
+## 4. Adaptive Switch Points
 
-Estimates are exact for `Eq` and `In` but rough for `And` (the smallest child) and prefix FTS. Wherever a strategy depends on the actual size, the plan says so:
+Row-count estimates are exact for simple equality checks (`Eq`, `In`), but rough for `AND` combinations and prefix full-text queries. Whenever the best strategy depends on the *actual* match count, the plan emits an `Adaptive` switch:
 
 ```text
 Adaptive {
-  source,               // produced first
-  arms: [(rule, plan)], // first rule that accepts the row count wins
-  otherwise,
-  on_all,               // the source turned out to be every live row
-  on_empty,             // otherwise an empty source means no results
+  run the filter source first,
+  then pick the first rule whose row-count threshold matches,
+  with fast shortcuts when the source matches ALL rows or ZERO rows
 }
 ```
 
-A lazy source is sized by its seed. Inside an arm, `Input` refers to the rows already produced, so nothing is read twice. `on_all` handles a source that turned out to match every live row, and `on_empty` handles an empty source. The planner does not yet skip a switch when an estimate is far from its threshold, and materialization does not abort early.
+Lazy sources are routed using the size of their seed set. Inside the winning branch, the already-computed rows are reused without rereading disk. *(Skipping a switch when an estimate is far from any threshold and aborting materialization early are not yet implemented.)*
 
-| Query | Switch | Arms (default thresholds) |
+| Query | Based on | Default thresholds |
 |---|---|---|
-| Filtered vector search | materialized size | `<= 4_096` exact scan; `<= 200_000` and selectivity `<= 0.015` RaBitQ scan; selectivity `<= 0.5` masked traversal; else post-filter |
-| Lazy filtered vector search | seed size | `<= 4_096` exact scan; else post-filter |
-| `ORDER BY` | size or seed size | `<= 8_192` in-memory sort; else stream postings |
-| Facet complement | excluded-set size | `<= 2_048` subtract from global counts; else general |
-| Facet general | population size | `<= 2_048` forward pass; else posting intersection |
-| `group_by` counts | population size | `<= 2_048` hash aggregate; else posting intersection |
+| Filtered vector search | Matched row count | `<= 4,096`: exact scan · `<= 200,000` and `<= 1.5%`: 4-bit RaBitQ scan · `<= 50%`: masked traversal · otherwise: post-filter |
+| Lazy filtered vector search | Seed row count | `<= 4,096`: exact scan · otherwise: post-filter |
+| `ORDER BY` | Matched or seed count | `<= 8,192`: in-memory sort · otherwise: stream postings |
+| Complement facets | Excluded row count | `<= 2,048`: subtract from global counts · otherwise: general path |
+| General facets | Population size | `<= 2,048`: forward column pass · otherwise: posting intersection |
+| `group_by` counts | Population size | `<= 2,048`: hash aggregate · otherwise: posting intersection |
 
-Rank `Filter` leaves keep a row set up to `1 << 20` rows and are otherwise evaluated per row.
+`RankBy::Filter` leaves materialize a row set up to `1,048,576` rows and check per row above that. Vector search thresholds can be overridden per query via `SearchOptions`. All thresholds are fixed rules rather than a calibrated cost model.
 
-`SearchOptions::{exact_scan_threshold, rabitq_scan_threshold, rabitq_scan_max_selectivity}` override the matching `CostParams` fields for one query. All thresholds are fixed rules; calibrated cost formulas are not implemented.
+---
 
-## 5. Group by
+## 5. Planning `GROUP BY` and Grouped Search
 
-[Grouped aggregation](../guide/13-group-by.md) and grouped search are planned like any other request; executors live in [`crates/izzydb/src/group_by/`](../../crates/izzydb/src/group_by/mod.rs).
+See [docs/guide/13-group-by.md](../guide/13-group-by.md) for the user guide.
 
-**`Collection::group_by`** plans to `PlanNode::GroupAgg`:
+### Aggregation (`Collection::group_by`)
 
-| Plan | Chosen when | Work |
+| Strategy | When chosen | How it works |
 |---|---|---|
-| `GlobalCounts` | no filter, one `filterable` key, aggregates are `Count` or `CountPresent`/`Min`/`Max` of the key | Live value counts (`default[0x06]`) through the facet engine; no rows read |
-| `PostingIntersect` | same aggregates, filter matching `> group_forward_max` (`2_048`) rows | Each value's postings intersected with the materialized `RowSet`, again via the facet engine |
-| `HashAggregate` | everything else | `RowSet` streamed in `(segment, chunk)`-aligned batches (up to 65,536 rows) through `ColumnReader`; one hash entry per group |
+| Global counts | No filter, one filterable key, simple aggregates (`Count`, `CountPresent`, `Min`, `Max` on the key) | Reads `default[0x06]` live counts directly (zero row reads). |
+| Posting intersection | Same simple aggregates, filter matches `> 2,048` rows | Intersects each value's posting bitmap with the matched row set. |
+| Hash aggregate | Everything else | Streams matched rows in chunk-aligned batches (up to 65,536 rows) through columns. |
 
-A filter that turns out to match every live row runs the unfiltered plan; an empty one returns nothing.
+Each 65,536-row chunk shares its cached dictionary or FSST table across all blocks:
+- **Dictionary strings:** Group directly by integer code and track `MIN`/`MAX` as codes until the chunk finishes.
+- **Pure FSST single-key strings:** Group on compressed byte slices and decode each distinct key only once at merge; `MIN`/`MAX` decode only new winners. Mixed or composite keys fall back to normal reads.
 
-`HashAggregate` reuses one cached `ColumnDict`/`ColumnFsstTable` and parsed block views per `(segment, chunk)`. For dictionary-encoded `String` attributes, a single string key groups directly into dense or sparse code maps and string `MIN`/`MAX` accumulators stay as codes until chunk end, then merge into the global group table via `GroupAcc::merge`. For FSST attributes, a single string key over a pure FSST chunk groups on compressed byte slices and decompresses each distinct key once at merge; string `MIN`/`MAX` compare incoming compressed values against the decoded winner in registers and decompress only new winners. Mixed or composite FSST key chunks fall back to the scalar `ColumnReader` path.
+### Grouped search (top-`k` per group)
 
-**Grouped search** wraps the inner plan of the underlying query in `PlanNode::GroupBy { inner, group, aggregates }`. Every strategy feeds hits in rank order to a `GroupCollector` through a `GroupFeeder` that reads group keys in 256-row chunks, so once the first `max_groups` groups hold `group_size` hits no later hit can change the answer and the source stops:
+Hits arrive in rank order into a collector that reads group keys in 256-row chunks, stopping as soon as the first `max_groups` groups each have `group_size` hits:
 
-| Strategy | Inner queries | How |
+| Strategy | Query type | How it works |
 |---|---|---|
-| `Stream { aligned }` | `ORDER BY`; `RankBy` monotone over one attribute | The ordered source is read once, in batches (`Collection::walk_ordered`, `monotone_batches`), and abandoned when the collector is saturated. With `aligned` the group key is the primary sort key, each value batch is a whole group, and no key is read. Exact |
-| `Exact { oversample }` | lexical / rescored / general `RankBy` | The inner query returns its best `max_groups * group_size * oversample` hits (at least 32; 16,384 for general shapes) with their rows; the prefix doubles until saturated or every match is read. Exact |
-| `Oversample { factor, max_rounds }` | vector, hybrid | Same loop, ×4 for at most `group_max_expansion_rounds` (3) rounds, widening the beam to `raw_k / min_leaf_size` leaves; keeps going while the vector regime is an exact scan |
+| Streaming | `ORDER BY`, or monotone single-attribute `RankBy` | Reads results in order and stops when full. If the group key matches the sort key, no key read is needed. **Exact.** |
+| Exact oversample | Lexical, rescored, or general `RankBy` | Requests an oversampled prefix (doubling until full or exhausted). **Exact.** |
+| Vector oversample | Vector or hybrid search | Expands the candidate window by `4×` up to `3` rounds, widening the search beam to match (keeps going during exact scans). |
 
-Executors return `RowId`s with their hits (`rank_rows_in`, `resolve_search_rows`, `execute_rank_by_rows_with_shards`, and hybrid fusion keeps a `DocId -> RowId` map of its two legs), so grouping never looks rows up in `default[0x20]` id map.
+Executors pass internal `RowId`s alongside hits so grouping skips `DocId → RowId` map lookups. Attached aggregates run once over the winning groups (either over the matching population of those groups or just over the returned hits). Execution traces record which strategy ran, how many expansion rounds happened, and how many candidates were scanned.
 
-Attached aggregates under `MatchedPopulation` run once on the winning groups: with all-`filterable` keys the population is `filter AND (key = k1 OR key = k2 ...)`, materialized and scanned; otherwise the matching rows are scanned and folded into pre-allocated accumulators. `GroupHits` only reads the aggregate attributes of the returned hits.
+---
 
-`ExecStats::{group_strategy, group_expansion_rounds, group_candidates_scanned}` record what ran.
+## 6. Inspecting Plans With `explain` and Traces
 
-## 6. Explain and traces
-
-`Collection::explain(&QueryRequest)` plans without executing (including the grouped request variants). `Collection::run_with_trace` returns the results with a `QueryTrace`: the plan report plus `ExecStats` (regime, facet strategies, range and BSI counters, and estimated versus actual rows per filter node). `FilterPlanTrace` is a view of the same counters. Vector plan headers also print the resolved routing parameters (`nprobe`, `internal_beam`, `rerank_cap`). Both methods are hidden from generated docs while the report format may still change.
+- **`Collection::explain`** returns the planned tree without executing the query.
+- **`Collection::run_with_trace`** executes the query and returns both the plan and actual runtime counters (chosen strategy, facet modes, range/BSI counts, and estimated vs. actual row counts). Vector headers also show resolved `nprobe`, internal beam, and rerank cap. *(Both APIs are hidden from generated rustdoc while the output format may still change.)*
 
 ```text
 Vector k=5 beam=4 nprobe=4 internal_beam=4 rerank_cap=8
@@ -135,4 +148,14 @@ Vector k=5 beam=4 nprobe=4 internal_beam=4 rerank_cap=8
    └─ otherwise: PostFilter sel=population verifier=seed
 ```
 
-Golden reports in [`planner/tests.rs`](../../crates/izzydb/src/planner/tests.rs) make any plan change show up as a reviewable diff.
+Golden snapshot tests in [`planner/tests.rs`](../../crates/izzydb/src/planner/tests.rs) surface any plan change as a readable diff during review.
+
+---
+
+## Sources and Companion Docs
+
+- Planner modules: [`crates/izzydb/src/planner/`](../../crates/izzydb/src/planner/mod.rs)
+- Row-source & adaptive execution: [`crates/izzydb/src/filter_plan/`](../../crates/izzydb/src/filter_plan/mod.rs)
+- Grouping executors: [`crates/izzydb/src/group_by/`](../../crates/izzydb/src/group_by/mod.rs)
+- Design plan: [2026-11-30-query-planner-plan.md](../plans/2026-11-30-query-planner-plan.md)
+- Companion docs: [search-path.md](search-path.md), [filtering-and-inverted-index.md](filtering-and-inverted-index.md), [ranking-and-boosting.md](ranking-and-boosting.md)

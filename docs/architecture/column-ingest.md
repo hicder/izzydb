@@ -1,59 +1,107 @@
 # Column Ingest & Merge Operators
 
-Any non-FTS attribute can be **bulk-ingested whole-column** or **point-updated in place** without row copy-on-write (CoW), vector/FTS re-indexing, or a separate storage subsystem. RocksDB **merge operators** patch values directly into `cf_records` `0x01` rows, `cf_columns`, and `cf_postings` `0x01` attribute postings; every attribute is a regular unified attribute (`CollectionSchema` v7 encoding with v5/v6 read compatibility) stored in the row store and transposed into `cf_columns` on seal like any other columnar attribute. `String` attributes configured with `AttributeConfig::with_dictionary(true)` and/or `.with_fsst(true)` use chunk-scoped dictionaries and/or immutable FSST symbol tables (65,536 rows = 256 blocks per chunk) with adaptive raw fallback across seal, compaction, bulk import, and in-place updates.
+Any non-FTS attribute can be updated **in place**—one document at a time or across an entire column—without copying rows, creating tombstones, or touching the vector or full-text indexes.
 
-Implementation sources:
-- Merge operands (pure logic): [`crates/izzydb-codec/src/row/patch.rs`](../../crates/izzydb-codec/src/row/patch.rs), [`crates/izzydb-codec/src/posting_patch.rs`](../../crates/izzydb-codec/src/posting_patch.rs), [`crates/izzydb-storage/src/column/patch.rs`](../../crates/izzydb-storage/src/column/patch.rs)
-- Operator registration: [`crates/izzydb-storage/src/storage/cf_options.rs`](../../crates/izzydb-storage/src/storage/cf_options.rs)
-- Shared cell-change engine, point writes, publish: [`crates/izzydb/src/column_ingest/mod.rs`](../../crates/izzydb/src/column_ingest/mod.rs)
-- Transaction staging: [`crates/izzydb-storage/src/storage/tx/patches.rs`](../../crates/izzydb-storage/src/storage/tx/patches.rs)
+IzzyDB makes this possible with RocksDB **merge operators**: instead of reading and rewriting a whole row, column block, or posting list, a write appends a tiny patch record. RocksDB merges those patches automatically when reading and folds them permanently during background compaction.
+
+There is no separate "column-ingest" storage format. Every attribute is stored as a normal schema field (`CollectionSchema` v7; v5/v6 readable) in the row store and transposed into `cf_columns` when a segment seals. String attributes can also opt into chunk-scoped dictionaries (`.with_dictionary(true)`) and/or immutable FSST compression (`.with_fsst(true)`), each covering 65,536 rows with automatic fallback to raw strings.
 
 ---
 
-## 1. Merge Operators
+## Contents
 
-Each operand format is versioned, associative, and last-writer-wins per cell (per `AttrId`, per slot, per `LocalId`):
+- [1. How the Three Merge Operators Work](#1-how-the-three-merge-operators-work)
+- [2. One Atomic Change Engine](#2-one-atomic-change-engine)
+- [3. Whole-Column Ingest (Two Phases)](#3-whole-column-ingest-two-phases)
+- [4. How Point Writes and Compaction Interact](#4-how-point-writes-and-compaction-interact)
+- [Sources and Companion Docs](#sources-and-companion-docs)
 
-| Column family | Operator name | Operand | Full merge |
+---
+
+## 1. How the Three Merge Operators Work
+
+Each patch format is versioned, associative, and last-writer-wins per cell.
+
+| Column family | What gets patched | Patch contents | How merging works |
 |---|---|---|---|
-| `cf_records` `0x01` | `izzydb_row_patch_v1` | `RowPatch` v1: sorted `(attr_id, ROW_VAL_* kind, payload)` directory; kind `0` (Null) removes the field | Two-pointer join of the existing `RowView` v3 directory with collapsed patches; `ROW_FLAG_HAS_VECTOR` preserved; untouched fields copied verbatim (zero-copy); merge operator guarded to `REC_ROW_TAG` |
-| `cf_columns` | `izzydb_column_block_patch_v1` | `ColumnBlockPatch` v1: `Patch` or `Replace` mode, sorted slots, present-bitset, compact typed values (`flags & 0x01` = `u32 LE` dictionary codes, `flags & 0x02` = FSST-compressed byte slices, both for `String` blocks) | 256-slot overlay over the existing block, rebuilt via `ColumnBlockBuilder` (raw), minimal-width code encoding (dictionary), or compressed-slice overlay (FSST); `Replace` switches encodings cleanly and non-`Replace` encoding mismatches error. An all-cleared block encodes validly with `present_count == 0` |
-| `cf_postings` `0x01` | `izzydb_seg_posting_patch_v1` | `SegPostingPatch` v1: sorted add/remove `LocalId` lists | Apply removes then adds to the decoded `SegPosting`; an emptied posting encodes as empty `Sparse`; merge operator guarded to `POSTING_ATTR_TAG` |
+| `cf_records 0x01` | One document's row | Sorted `(attr_id, value)` entries; `Null` removes the field | Joins the existing row directory with the patches, keeping untouched fields verbatim and preserving the `has_vector` flag. |
+| `cf_columns` | One 256-slot column block | `Patch` or `Replace` mode, sorted slot numbers, null mask, and typed values (raw, dict codes, or FSST slices) | Overlays the patched slots onto the existing block. `Replace` can switch encoding cleanly; mixing incompatible non-`Replace` encodings returns a corruption error. All-null blocks remain valid. |
+| `cf_postings 0x01` | One `(attr, value, segment)` posting | Sorted lists of local offsets to add and remove | Applies removes first, then adds. An empty posting encodes as an empty sparse list. |
 
-`partial_merge_*` collapses operands chronologically (preserving `Null` clears for rows, `Replace` mode for column blocks, final add/remove state for postings), so read-time folds stay short and background compaction folds operands into base values permanently. Untouched keys take RocksDB's zero-copy read path (`get_pinned_cf`, iterators fold merges transparently).
+RocksDB also collapses chains of patches together between compactions (`partial_merge`), so reads stay fast even after repeated updates. Keys with no pending patches take RocksDB's zero-copy read path.
 
----
-
-## 2. One Change Engine, One Atomic Transaction
-
-`publish_columns`, `set_columns_batch`, and document attribute updates (`patch`, `patch_batch`, `update_by_filter`, and same-vector/same-FTS existing-document `upsert`/`upsert_batch`) share `apply_cell_changes_in_tx`, which stages merge operands through `TxContext` and commits a single `WriteBatch`:
-
-- `cf_records` `0x01`: `RowPatch` cell per changed `(row, attr_id)`.
-- `cf_columns`: `ColumnBlockPatch` slot when the segment is sealed with `SEG_FLAG_HAS_COLUMNS` and the attribute is columnar. Dictionary-enabled `String` columns stage code patches against the effective chunk dictionary (read-through `TxContext` overlay of committed dictionaries and the same transaction's `dirty_column_dicts`): existing strings reuse their code, unseen strings append to the dirty dictionary and commit `put_cf(cf_columns, column_dict_key(...), dict.encode())` in the **same atomic `WriteBatch`** as the block patch. Appending past `MAX_DICT_ENTRIES` (`65,536`) or `MAX_DICT_BYTES` (`2 MiB`) materializes only that block to a raw `String` `ColumnBlock` (replacing any staged code patches for it), while raw blocks and chunks that fell back to raw stay raw; an all-null chunk with no dictionary or raw blocks creates a fresh dictionary on its first string write. FSST-enabled `String` columns stage compressed-slice patches against the effective chunk table (read-through `TxContext` overlay of committed tables and staged `dirty_column_fssts`): updates compress with the immutable table (unseen substrings use escape codes) and commit only the block patch; an all-null block in an FSST-coded chunk materializes as an FSST block. In a dictionary+FSST chunk, dictionary-coded blocks use the dictionary path and FSST blocks use the FSST path, while raw-fallback chunks stay raw.
-- `cf_postings` `0x01`: `SegPostingPatch` for filterable attributes — required because in-place updates keep the `RowId` live. Old and new index-key sets are diffed first, so unchanged keys (the presence key on non-null → non-null changes, unchanged array elements) emit no patch.
-- `default[0x06]`: exact count deltas (`-1` removed keys, `+1` added keys).
-- `default[0x12]`: zone entries **widened only** — always a sound pruning bound.
-- `cf_records` `0x02`: affected 65,536-row chunks rebuilt from patched rows (existing BSIs refreshed always; a missing BSI built on publish when `bit_sliced_index` is enabled and the segment is sealed with columns; stale higher planes deleted).
-- `cf_leaf_entries` / `default[0x03]` node summaries: affected leaves (one streaming zero-copy scan; stored `RowId`s resolved through the segment snapshot so pre-compaction forwarding rows match) marked dirty; the commit pipeline recomputes their attribute blocks and summaries from patched rows.
-
-After commit, `AttrPostingCache` entries for touched `attr_id`s and `ColumnDictCache` entries for touched dirty `(seg, attr_id, chunk)` dictionary chunks are invalidated; `ColumnFsstCache` entries are invalidated when chunk tables are written (point updates never rewrite immutable FSST tables, so they do not invalidate them). Retiring a segment also drops every cached dictionary and FSST table for that segment. Staged memory scales with the number of changed cells (plus a bounded dirty `ColumnDict` per touched chunk); there is no temporary SST staging (the merge operands themselves are the staged form). FTS attributes are rejected (`TreeError::InvalidSchema`) — bulk FTS column backfill would need tokenization and term-dictionary allocation.
+*(For exact byte layouts, see [key-encoding.md](key-encoding.md#511-merge-operator-patch-operands).)*
 
 ---
 
-## 3. Two-Phase Whole-Column Ingest
+## 2. One Atomic Change Engine
 
-1. **Build (`&self`, read-only):** validate columns (exist, non-FTS), de-duplicate the input stream (`ColumnDuplicatePolicy`), snapshot a watermark for statistics, and return a `ColumnIngestJob` owning only the sorted input (weakly tied to the source storage instance). Nothing is written. Publishing a job into a different collection is rejected with `TreeError::InvalidConfig`.
-2. **Publish (`&mut self`, one atomic transaction):** every input `DocId` resolves against the collection **as it is at publish time** — this subsumes rows inserted, deleted, CoW-moved, sealed, or compacted between build and publish, with no pending state blocking compaction. In `Replace` mode, live rows omitted from the input are cleared: found via `TAG_PRESENT` postings for filterable columns, or a live-row scan for non-filterable columns. In `Merge` mode omitted rows keep their values.
+Every in-place operation—whole-column `publish_columns`, `set_columns`, `patch`, `update_by_filter`, and same-vector/same-FTS `upsert`—uses the same internal engine and commits everything in **one atomic `WriteBatch`**:
 
-Adding a brand-new attribute needs no special path: declare it in `CollectionConfig` on reopen (`CollectionSchema::reconcile` registers it; existing rows read `Null`), then bulk-ingest it like any other field. Because values land in `cf_records` `0x01`/`cf_columns`/`cf_postings` `0x01`, ingested fields automatically gain bit-sliced range indexes, leaf-colocated ANN pruning, and the posting cache.
+| Target | Change written |
+|---|---|
+| `cf_records 0x01` | One row patch per changed `(row, attribute)` |
+| `cf_columns` | One column-block patch per touched block on sealed columnar segments |
+| `cf_postings 0x01` | Posting patches for filterable attributes—old and new keys are diffed first, so unchanged keys (like non-null presence when changing from one value to another) emit no write |
+| `default[0x06]` | Exact live-count deltas (`-1` removed, `+1` added) |
+| `default[0x12]` | Zone min/max widened when needed (never shrunk, so pruning stays sound) |
+| `cf_records 0x02` | Affected 65,536-row bit-sliced range chunks rebuilt (or newly created if `bit_sliced_index` is enabled on a sealed columnar segment) |
+| `cf_leaf_entries` & `default[0x03]` | Affected vector leaves are marked dirty (following compaction redirects) and refreshed at commit time with updated inline scalars and summaries |
 
-`izzydb-bulk`'s `izzydb-import columns` subcommand scans Parquet columns (`scan_columns_from_parquet`) into `column_ingest` + `publish_columns`. Offline initial import/append writes every attribute through the unified row/column/posting SST pipeline (`SST_BUNDLE_FORMAT_VERSION = 7`).
+### Special rules for encoded string columns
+
+- **Dictionary strings:** Reads see both the committed dictionary and any entries added earlier in the same transaction. Existing strings reuse their code; unseen strings are appended to the chunk dictionary and written in the **same atomic batch** as the block patch.
+  - If appending would exceed `65,536` entries or `2 MiB`, **only that 256-row block** switches to raw strings; sibling blocks keep using the dictionary.
+  - An all-null chunk creates a fresh dictionary on its first string write.
+- **FSST strings:** Symbol tables are immutable. New values are compressed against the existing chunk table (unseen substrings use escape bytes), so only the block patch is written. All-null blocks inside an FSST chunk stay FSST-coded.
+- **Both enabled:** Each block follows whichever encoding its chunk actually uses (dictionary first, then FSST, else raw).
+
+### Caches and limits
+
+- After commit, affected posting-cache entries and modified chunk-dictionary cache entries are invalidated. Because FSST tables are never rewritten by point updates, the FSST cache does not need invalidation until a segment retires.
+- Memory staged during a commit scales with the number of changed cells (plus any dirty chunk dictionaries). No temporary SST files are needed.
+- **Full-text attributes are rejected** by column ingest—backfilling full-text columns would require tokenizing text and allocating new term IDs.
 
 ---
 
-## 4. Point Writes & CoW Interaction
+## 3. Whole-Column Ingest (Two Phases)
 
-- **`set_columns(id, attrs)` / `set_columns_batch`:** in-place merge-operator patches; the `RowId` never moves and no vector/FTS work happens. Missing documents return `TreeError::DocumentNotFound`. FTS attributes are rejected (`TreeError::InvalidSchema`). Dictionary-enabled `String` updates append unseen strings to the chunk dictionary (clearing `DICT_FLAG_SORTED` if out of byte order; queries then use the dictionary's equality hash/compare path), clear slots with code patches, or overflow the affected block to raw when dictionary limits are reached. FSST-enabled `String` updates compress against the immutable chunk table and stage FSST patches (unseen strings escape-encode; tables are never rewritten), and chunks that fell back to raw stay raw.
-- **`patch` / `patch_batch` / `update_by_filter`:** in-place via `apply_cell_changes_in_tx` when the embedding is omitted/bitwise-equal and no FTS attribute actually changes (same-value FTS attributes do not force CoW; idempotent patches are zero-write no-ops). Otherwise copy-on-write semantics — the merged row carries every untouched attribute (including previously ingested values) to the new `RowId`.
-- **`upsert` / `upsert_batch`:** full replacement; omitted attributes become `Null`. For existing documents with a bitwise-equal vector and no actually-changed FTS attribute, the replacement is applied in place (omitted attributes cleared to `Null`); a changed vector or changed FTS attribute copy-on-writes.
-- **Compaction:** rows are copied through the iterator fold, so ingested values (and their postings, columns, BSI planes, zones) carry into the target segment uniformly; dictionary- and/or FSST-enabled `String` columns are re-encoded per 65,536-row chunk into sorted chunk dictionaries and/or FSST symbol tables (dictionary first when both are enabled, then FSST fallback, else raw fallback) in the target segment, and retired segments are reclaimed by the usual range-delete + orphan compaction filter (`ColumnDict` and `ColumnFsstTable` keys share the segment key prefix).
+Bulk-loading a column into an existing collection happens in two clean phases so heavy input preparation never blocks queries or compaction:
+
+```text
+Phase 1: Build (read-only)
+  validate columns exist & are not FTS -> deduplicate input stream
+  returns a ColumnIngestJob (writes nothing; tied to the source collection)
+
+Phase 2: Publish (one atomic commit)
+  resolve every DocId against the collection's CURRENT state
+    (handles inserts, deletes, moves, seals, and compactions since Build)
+  +-- Replace mode: clears omitted live rows
+  |                 (uses presence postings if filterable, else scans live rows)
+  +-- Merge mode:   leaves omitted live rows untouched
+```
+
+Publishing a job built from a different collection is rejected with an invalid-config error.
+
+**Adding a brand-new column:** declare it in `CollectionConfig` and reopen—existing rows automatically read as `Null`. Then bulk-ingest its values like any other field; it immediately gets range indexes, leaf-level ANN pruning, and posting caching.
+
+From the CLI, `izzydb-import columns` reads Parquet columns straight into this build-and-publish pipeline. Initial bulk import and bulk append write every attribute through the regular unified SST pipeline (`SST_BUNDLE_FORMAT_VERSION = 7`).
+
+---
+
+## 4. How Point Writes and Compaction Interact
+
+- **`set_columns` / `set_columns_batch`:** Always patches in place (the row never moves, and vectors/FTS are untouched). Fails if the document is missing or if an attribute uses full-text search. Adding an out-of-order string to a dictionary clears its sorted flag (queries then fall back to its hash/compare lookup).
+- **`patch` / `patch_batch` / `update_by_filter`:** Patches in place when the vector is unchanged and no FTS attribute actually changes value (a no-op patch writes nothing). Otherwise copies the row forward, keeping every untouched attribute—including previously bulk-ingested ones.
+- **`upsert` / `upsert_batch`:** Full replacement (omitted attributes become `Null`). If the document already exists with the exact same vector and no changed FTS attribute, it applies in place; otherwise it copies on write.
+- **Compaction:** Copies rows through RocksDB's normal merge-folding iterator, so patched and ingested values carry seamlessly into the new segment. Dictionary and FSST string columns are re-encoded cleanly per 65,536-row chunk. Because dictionary and FSST keys share the segment prefix, retiring the old segment reclaims them automatically.
+
+---
+
+## Sources and Companion Docs
+
+- Patch codecs (pure logic): [`crates/izzydb-codec/src/row/patch.rs`](../../crates/izzydb-codec/src/row/patch.rs), [`crates/izzydb-codec/src/posting_patch.rs`](../../crates/izzydb-codec/src/posting_patch.rs), [`crates/izzydb-storage/src/column/patch.rs`](../../crates/izzydb-storage/src/column/patch.rs)
+- Merge operator registration: [`crates/izzydb-storage/src/storage/cf_options.rs`](../../crates/izzydb-storage/src/storage/cf_options.rs)
+- Change engine & publish: [`crates/izzydb/src/column_ingest/mod.rs`](../../crates/izzydb/src/column_ingest/mod.rs)
+- Transaction staging: [`crates/izzydb-storage/src/storage/tx/patches.rs`](../../crates/izzydb-storage/src/storage/tx/patches.rs)
+- Companion docs: [key-encoding.md](key-encoding.md), [segments-and-compaction.md](segments-and-compaction.md), [filtering-and-inverted-index.md](filtering-and-inverted-index.md)
