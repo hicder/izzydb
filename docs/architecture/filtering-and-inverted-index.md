@@ -1,77 +1,90 @@
 # Filtering & Inverted Index Architecture
 
-This document specifies IzzyDB v3's attribute schema, filter AST, order-preserving encodings, **value-major per-segment** inverted index (`AttributeIndex`), exact live counts (`0x06`), per-segment zone maps (`0x12`), and faceting engine.
-
-Implementation sources:
-- Schema: [`crates/izzydb-core/src/schema/mod.rs`](../../crates/izzydb-core/src/schema/mod.rs)
-- Filter AST & validation: [`crates/izzydb-core/src/filter.rs`](../../crates/izzydb-core/src/filter.rs)
-- `RowView` v3, `SegPosting`, `ZoneEntry`, and scalar order-preserving codecs: [`crates/izzydb-codec/src/lib.rs`](../../crates/izzydb-codec/src/lib.rs)
-- `ColumnBlock` readers (`AttrReader`, `ColumnReader`, `RowStoreReader`): [`crates/izzydb/src/attr_reader.rs`](../../crates/izzydb/src/attr_reader.rs)
-- `AttributeIndex` write hook: [`crates/izzydb/src/attr_index.rs`](../../crates/izzydb/src/attr_index.rs)
-- Filter planning ([query-planner.md](query-planner.md)): [`crates/izzydb/src/planner/`](../../crates/izzydb/src/planner/mod.rs)
-- Row-source execution (`RowSet`): [`crates/izzydb/src/filter_plan/mod.rs`](../../crates/izzydb/src/filter_plan/mod.rs)
-- Faceting engine: [`crates/izzydb/src/facet/mod.rs`](../../crates/izzydb/src/facet/mod.rs)
+This manual explains how IzzyDB models attributes and filters, stores columnar forward blocks, accelerates range and vector filtering, organizes its **value-major** inverted index, encodes values to preserve sort order, and computes facets.
 
 ---
 
-## 1. Overview: Segment-Scoped & Value-Major (v3)
+## Contents
 
-In v2, `AttributeIndex` indexed documents by ANN `(cluster_id, local_id)`, causing index churn whenever vectors split, merged, or moved under LIRE. In v3, `AttributeIndex` is decoupled from the ANN tree and keyed by **`RowId = (SegmentId, LocalId)`**:
-
-- **No cross-index churn on ANN splits/LIRE:** Moving a vector between ANN leaves changes zero attribute index keys.
-- **Value-major postings (`cf_postings` `0x01`):** Storing `encoded_val` *before* `seg` groups all segments holding a given `(attr_id, type_tag, encoded_val)` together so `OrderBy`, `Terms` facets, and range scans stream values in sorted order without scattering across hundreds of ANN leaves.
-- **Write-once sealed postings + RAM liveness:** Once a segment seals (`Open -> Sealed`), base `cf_postings` `0x01` and `0x12` zone entries are write-once; in-place attribute updates patch them via `SegPostingPatch` merge operands and zone widening (folded on read/compaction), while deletions decrement `default[0x06]` live counts and mark `0x10` tombstones. Compaction reclaims dead postings cleanly via `dropped_segments`.
+- [1. Why Value-Major and Segment-Scoped?](#1-why-value-major-and-segment-scoped)
+- [2. Schema and Filter Rules](#2-schema-and-filter-rules)
+- [3. Columnar Forward Blocks (`cf_columns`)](#3-columnar-forward-blocks-cf_columns)
+- [4. Accelerators and the Inverted Index](#4-accelerators-and-the-inverted-index)
+  - [4.1 Column Families and Keys](#41-column-families-and-keys)
+  - [4.2 Order-Preserving Inverted Key Encoding](#42-order-preserving-inverted-key-encoding)
+- [5. Faceting Engine](#5-faceting-engine)
+- [Sources and Companion Docs](#sources-and-companion-docs)
 
 ---
 
-## 2. Schema & Validation
+## 1. Why Value-Major and Segment-Scoped?
 
-Each `AttributeConfig` declares:
-- `name: String` (unique, non-empty)
-- `attr_type: AttributeType` (`String`, `Int`, `Uint`, `Float`, `Bool`, `StringArray`, `IntArray`, `UintArray`)
-- `filterable: bool` (enables inverted index keys in `cf_postings` `0x01`, live counts `0x06`, zone maps `0x12`, `Filter` predicates, and facets)
-- All attributes are stored uniformly in `cf_records` `0x01` (+ sealed `cf_columns` when columnar); there is no per-attribute column-ingest storage mode. `String` attributes may opt into chunk-scoped dictionary encoding (`dictionary: bool`, `.with_dictionary(true)`) and/or FSST compression (`fsst: bool`, `.with_fsst(true)`) in `cf_columns`, each with adaptive raw fallback. See [column-ingest.md](column-ingest.md) for merge-operator in-place updates and [key-encoding.md](key-encoding.md) §4.4.1–§4.4.2 for the chunk formats.
-- `column: bool` (optional `.with_column(true)` / `.with_column_attribute(...)` to opt non-filterable `String` / array attributes into sealed `cf_columns`; `dictionary: bool` and `fsst: bool` opt `String` attributes into `cf_columns` plus chunk dictionaries / FSST tables; `filterable` attributes and scalar `Bool`/`Int`/`Uint`/`Float` are automatically columnar on seal via `SchemaEntry::is_columnar()`)
-- Optional `FullTextSearchConfig` (`String` / `StringArray` attributes only)
+In v2, attribute postings referenced vector-tree leaves, so every leaf split, merge, or move forced attribute-index updates. In v3, the inverted index is completely independent of the vector tree and keys directly on segment rows (`RowId = (SegmentId, LocalId)`):
 
-Validation rules (`Filter::validate` & `CollectionSchema`):
-- `dictionary` and `fsst` are accepted only on `String` attributes.
+```text
+cf_postings 0x01 key (value-major):
+  0x01 || attr_id (2B BE) || type_tag (1B) || encoded_val (var) || seg (4B BE)
+                                              ^^^^^^^^^^^^^^^^
+                                              all segments for one value sit together
+```
+
+- **No churn when vectors move.** Splitting or rebalancing vector leaves never touches attribute postings.
+- **Fast sorted scans.** Putting the value *before* the segment ID groups every segment holding the same value side by side, so sorting (`OrderBy`), term facets, and range queries stream values in order straight from disk.
+- **Write-once base plus exact patches.** Once a segment seals, base postings and zone maps are never rewritten. In-place attribute updates apply small merge patches to postings and widen zones; deletes decrement global live counts (`default[0x06]`) and mark tombstones (`default[0x10]`).
+
+---
+
+## 2. Schema and Filter Rules
+
+Every attribute is stored uniformly in the row store (`cf_records 0x01`), plus sealed `cf_columns` when it is columnar—there is no separate storage mode for bulk column ingest.
+
+| Setting | What it controls |
+|---|---|
+| `name` | Unique, non-empty attribute name |
+| `attr_type` | `String`, `Int`, `Uint`, `Float`, `Bool`, `StringArray`, `IntArray`, or `UintArray` |
+| `filterable` | Builds inverted postings (`cf_postings 0x01`), live counts (`default[0x06]`), zone maps (`default[0x12]`), and enables filters and facets |
+| `column` | Opts non-filterable strings and arrays into sealed `cf_columns` (filterable fields and all `Bool`/`Int`/`Uint`/`Float` scalars are columnar automatically) |
+| `dictionary` / `fsst` | `String`-only opt-ins for chunk-scoped dictionaries and/or immutable FSST compression with automatic fallback to raw strings ([key-encoding.md](key-encoding.md) §5.4.1–§5.4.2, [column-ingest.md](column-ingest.md)) |
+| `fts` | Optional full-text search configuration (`String` and `StringArray` only) |
+
+### Validation and matching behavior
+- `dictionary` and `fsst` are allowed only on `String` attributes.
 - `NaN` floats are rejected everywhere; `-0.0` normalizes to `+0.0`.
-- Missing attributes and explicit `AttributeValue::Null` are equivalent.
-- Negations (`NotEq`, `NotIn`, `Not`) include missing/`Null` documents (`NotEq("cat", "books")` matches docs with no `cat`). Ranges (`Lt`/`Lte`/`Gt`/`Gte`) exclude `Null`.
-- `Contains`/`ContainsAny` apply to array attributes (`StringArray`, `IntArray`, `UintArray`); empty arrays still emit `TAG_PRESENT` (`0x00`) so `IsNotNull` matches them.
+- Missing attributes and explicit `Null` values behave identically.
+- Negations (`NotEq`, `NotIn`, `Not`) **include** missing/`Null` documents (for example, `NotEq("category", "books")` matches documents with no `category`). Range comparisons (`Lt`, `Lte`, `Gt`, `Gte`) **exclude** `Null`.
+- `Contains` and `ContainsAny` apply to array attributes. Empty arrays still record a non-null presence entry (`TAG_PRESENT`), so `IsNotNull` matches them.
 
 ---
 
 ## 3. Columnar Forward Blocks (`cf_columns`)
 
-While `cf_records` `0x01` stores per-row `RowView` v3 directories (fast for multi-attribute point `get` and `RowView::matches_filter`), reading one attribute across many rows uses 256-slot columnar `ColumnBlock`s:
-- **`cf_columns` (10 B keys):** data blocks use `seg BE || attr_id BE || block BE`; chunk dictionaries for dictionary-enabled `String` attributes use `seg BE || attr_id BE || (0x8000_0000 | chunk) BE`; FSST symbol tables for FSST-enabled `String` attributes use `seg BE || attr_id BE || (0x4000_0000 | chunk) BE` (`chunk = block >> 8`, 65,536 rows per chunk dictionary/table). Built for columnar attributes (`SchemaEntry::is_columnar()`) when a segment is sealed (or deferred to `maintenance()`). Dictionary-aware filter pushdown resolves `Eq`/`NotEq`/`In`/`NotIn` to single codes or small code sets and sorted range predicates to contiguous code ranges once per chunk; block evaluation composes 256-slot `[u64; 4]` masks, short-circuits constant blocks and empty/full-range dictionary blocks, scans dense code slices with width-specialized loops, and appends matched runs to the output bitmap, while raw blocks in the same chunk keep byte comparisons. FSST blocks compare stored compressed slices against literals compressed once per chunk for equality, and range predicates walk compressed symbols against the literal in registers without materializing decompression. Columnar facets count dictionary blocks by code into reused dense/sparse scratch buffers and translate once per chunk; FSST blocks count borrowed compressed slices within each chunk and decompress only distinct buckets.
-- `AttrReader` abstracts over `cf_columns` (sealed segments) and `cf_records` `0x01` (open-segment or deferred-column segments). `ColumnReader::load_column_chunks` groups a sorted row batch by `(segment, chunk)`, issues one ascending `multi_get` for its blocks, and shares one cached `ColumnDict` and `ColumnFsstTable` plus parsed block views across the chunk; `read_scalars`, `ORDER BY`, `GROUP BY`, forward facet passes, and `ColumnFilter` residual verification during ANN `PostFilter` search use it. Merge operands fold transparently on both paths.
+Row storage (`cf_records 0x01`) is great when you need all fields of one document. When a query inspects *one attribute across many rows*, IzzyDB reads 256-slot columnar blocks instead:
+
+- **10-byte keys:** data blocks use `seg || attr_id || block`; chunk dictionaries set bit 31 and FSST tables set bit 30 of the block field (one dictionary/table per 256 blocks = 65,536 rows). Built when a segment seals, or deferred to `maintenance()`.
+- **Dictionary pushdown:** Turns `Eq` / `NotEq` / `In` / `NotIn` into integer code lookups and sorted ranges into contiguous code ranges once per chunk. Evaluation works on 256-row bitmasks and skips constant blocks or empty/full ranges in one check.
+- **FSST pushdown:** Compresses equality literals once per chunk so blocks never need to be decompressed; range filters walk compressed symbols against the literal directly.
+- **Fast facets:** Dictionary blocks count integer codes in small scratch buffers and translate codes to text once per chunk; FSST blocks count compressed slices and decode only distinct buckets at the end.
+- **Unified reading:** Readers hide whether a segment is sealed (column blocks) or open/deferred (row store), fold merge patches transparently, and batch lookups by 65,536-row chunk so each dictionary, FSST table, and block view is loaded only once.
 
 ---
 
-## 3b. Leaf-Colocated Scalars, Summaries & Bit-Sliced Ranges
+## 4. Accelerators and the Inverted Index
 
-Two search-path accelerators sit alongside the value-major index without changing its semantics:
+Three structures sit alongside the value-major index to speed up vector filtering and wide numeric ranges without changing filter semantics:
 
-- **Trailing `LeafAttrBlock` (Phase 5):** Every `PackedLeafNode` appends fixed-width `Bool`/`Int`/`Uint`/`Float` values for eligible `filterable` attributes, aligned `0..slot_cap`. `LeafAttrFilter` compiles a scalar filter once into dense predicate nodes and evaluates it directly on each leaf blob the traversal already fetched, so `MaskedTraversal` / `PostFilter` avoid `cf_columns` and posting reads for these predicates. Missing attributes and explicit nulls are absent bits in the column's presence mask. Floats narrow to `f32` when every present value round-trips losslessly. Strings and arrays are never colocated.
-- **`default[0x03]` node summaries (Phase 5):** Each leaf and internal node has a conservative `(min, max, present_count, value-bloom)` rollup per eligible attribute. `StagedTraversal` can test a child's cached summary before computing its centroid distance or reading `cf_leaf_entries`, and leaf scoring re-checks the exact trailing scalar mask. `complete = false` summaries disable pruning. Summary checks are opt-in (`SearchOptions::with_summary_pruning(true)`) because they help correlated attributes but cost more than they save on uncorrelated ones.
-- **`cf_records` `0x02` (Phase 6, opt-in):** Ordered numeric (`Int`/`Uint`/`Float`) segments may store a per-`(seg, attr, 65,536-row chunk)` bit-sliced index of `value - base`. The planner chooses it for sealed segment classes only when the query range spans at least 1,024 distinct values; a segment without a complete base/presence record falls back to value-major postings. This turns large `Lt`/`Lte`/`Gt`/`Gte` unions into a bounded number of plane intersections. Online construction happens at seal time (`SegmentStore::seal`, or `maintenance()` for deferred columns); bulk import emits the planes directly when `bit_sliced_index` is enabled. `CollectionConfig::with_bit_sliced_index(true)` enables new BSI construction (default off after the Phase 6 measurement gate).
+- **Inline leaf scalars (`cf_leaf_entries`):** Every vector leaf appends fixed-width `Bool`, `Int`, `Uint`, and `Float` columns aligned to its slots (strings and arrays are never duplicated here). Vector search checks scalar filters right inside the leaf blob it already fetched from disk—no second lookup needed. Missing values have clear presence bits; floats narrow to `f32` when lossless.
+- **Node summaries (`default[0x03]`):** Each leaf and internal node keeps a small summary in memory: min, max, non-null count, and a 64-bit Bloom filter for each scalar attribute. When summary pruning is turned on (`with_summary_pruning(true)`), search checks the summary first to skip entire subtrees without doing centroid math or reading leaves. It is opt-in because it pays off mainly when filters correlate with vector clusters. An incomplete flag disables pruning for that subtree.
+- **Bit-Sliced Index (`cf_records 0x02`, opt-in):** Enabled via `with_bit_sliced_index(true)` (default off). Stores one bit-plane per bit of `value - base` per 65,536-row chunk for sealed numeric columns. The planner picks it when a range spans at least `1,024` distinct values, turning huge posting unions into a handful of fast bitwise operations. Missing segments fall back to value-major postings.
 
-The colocated scalar block and `default[0x03]` node summaries are maintained automatically by `TxContext::commit`: every dirty leaf is rebuilt in one pass from its stored `RowId`s (`cf_records` `0x01`), its scalar block is embedded into the leaf blob, its summary is written to `default[0x03 || node_id BE]`, and ancestor summaries are rolled up in level order. `Collection::verify_invariants` re-decodes every leaf slot against `cf_records` `0x01` and checks every leaf/internal summary against the child rollup.
+Every transaction commit refreshes inline leaf scalars and node summaries automatically for touched leaves and their ancestors. `Collection::verify_invariants` double-checks every leaf slot and summary against the row store.
 
----
+### 4.1 Column Families and Keys
 
-## 4. Inverted Keyspaces & Binary Encodings
-
-### 4.1 Column Families & Keys
-
-- **`cf_postings` `0x01`:** `POSTING_ATTR_TAG (0x01) || attr_id (u16 BE) || type_tag (u8) || encoded_val || seg (u32 BE)` $\to$ `SegPosting` (`0x00` Sparse `[u32; len]` LE for `<= 32` locals; `0x01` `RoaringBitmap`). Whole-key Bloom 10 bpk; uncompressed (`None`); no fixed prefix extractor (prefix scans use explicit upper bounds). `SegPostingView` adds zero-allocation `contains(local)` (binary search over sparse/array values, direct container bit tests) and ORs raw serialized containers into a flat `SegBitsetAccum` for `In` / range / `Or` unions.
-- **Sealed posting cache:** `Storage::attr_posting_cache` is a bounded 64 MiB FIFO of decoded sealed-segment bitmaps keyed by the full `(attr_key, seg)` posting key. Entries are immutable snapshots, dropped when the segment retires or when an in-place update touches the attribute (post-commit `AttrPostingCache` invalidation); open-segment postings bypass the cache.
-- **`default[0x06]`:** Global live-doc counts (`u64` LE; deleted at `0`) keyed identically to `(attr_id, type_tag, encoded_val)` (the same value-key prefix as `cf_postings` `0x01`). Gives $O(1)$ cardinality estimation for the query planner, `"global"`/`"complement"` facets, and exact `TotalHits` without scanning postings.
-- **`default[0x12]` (`ZoneEntry`):** `0x12 || seg (u32 BE) || attr_id (u16 BE) || type_tag (u8)` $\to$ `[min_len: u16 LE][max_len: u16 LE][min][max]` (order-preserving encoded bytes) for ordered scalar attributes. Cached in `Storage::zone_cache` to prune segments with zero posting I/O on range predicates.
-- **In-place patches (`SegPostingPatch` merge operands):** `set_columns`, whole-column publish, and in-place document attribute updates (`patch` / `patch_batch` / `update_by_filter` / same-vector `upsert` when no FTS attribute actually changes) remove the row's `LocalId` from its old-value posting and insert it into the new-value posting in the same atomic batch, so value-major scans stay 100% exact with no correction sets. See [column-ingest.md](column-ingest.md).
+- **`cf_postings 0x01`:** Value-major postings keyed as `0x01 || attr_id BE || type_tag || encoded_val || seg BE`. Small sets (`<= 32` rows) store a sorted `u32` list; larger sets store a `RoaringBitmap`. Uses a 10-bit whole-key Bloom filter, no compression, and explicit upper bounds for prefix scans.
+- **Sealed posting cache:** A 64 MiB FIFO cache stores decoded immutable sealed-segment bitmaps keyed by the full posting key. Entries are cleared when a segment retires or when an in-place update touches that attribute; open-segment postings bypass the cache.
+- **`default[0x06]`:** Global live-document count per `(attr_id, type_tag, encoded_val)` (deleted when it reaches `0`). Gives instant cardinality estimates for planning, global/complement facets, and exact hit counts.
+- **`default[0x12]` zone maps:** Per-segment min/max bounds for ordered scalars, cached in memory so range queries skip entire segments without reading postings.
+- **In-place updates:** Attribute updates patch old and new value postings atomically in the same batch ([column-ingest.md](column-ingest.md)), keeping value-major scans exact without extra correction sets.
 
 ### 4.2 Order-Preserving Inverted Key Encoding
 
@@ -79,22 +92,34 @@ The colocated scalar block and `default[0x03]` node summaries are maintained aut
 |---:|---|---|
 | `0x00` | `TAG_PRESENT` | Empty (0 B) — marks non-null presence |
 | `0x01` | `TAG_BOOL` | `0x00` (`false`) / `0x01` (`true`) |
-| `0x02` | `TAG_INT` | `((v as u64) ^ (1u64 << 63)).to_be_bytes()` (`i64::MIN -> 0x0000...`, `MAX -> 0xFFFF...`) |
-| `0x03` | `TAG_UINT` | `v.to_be_bytes()` |
-| `0x04` | `TAG_FLOAT` | `-0.0 -> +0.0`; negative bits inverted (`!bits`), non-negative sign bit flipped |
-| `0x05` | `TAG_STRING` | Escaped-null UTF-8 (`0x00 -> 0x00 0xFF`), terminated with `[0x00, 0x00]` |
+| `0x02` | `TAG_INT` | Sign-flipped big-endian 64-bit integer (`i64::MIN → 0x0000…`, `MAX → 0xFFFF…`) |
+| `0x03` | `TAG_UINT` | Big-endian `u64` |
+| `0x04` | `TAG_FLOAT` | `-0.0 → +0.0`; negative bits inverted, non-negative sign bit flipped |
+| `0x05` | `TAG_STRING` | Escaped-null UTF-8 (`0x00 → 0x00 0xFF`), terminated with `[0x00, 0x00]` |
 
-Every `encoded_val` is **self-delimiting**, so parsers can unambiguously split the trailing 4-byte `seg: u32 BE` suffix both in range scans and inside the RocksDB compaction filter.
+Every encoded value is **self-delimiting**, so readers and compaction filters can always peel off the trailing 4-byte segment ID unambiguously.
 
 ---
 
-## 5. Faceting Engine (`crates/izzydb/src/facet/mod.rs`)
+## 5. Faceting Engine
 
-Every `filterable = true` attribute supports exact facets according to its type (`Terms` on all types, `Ranges` on ordered scalars and arrays, `Stats`/`Histogram` on numeric scalars) plus disjunctive `FacetFilterMode` (`ExcludeSelf`, etc.). The [query planner](query-planner.md) chooses a strategy per facet group:
+Every filterable attribute supports exact facets appropriate to its type (`Terms` on all types; `Ranges` on ordered scalars and arrays; `Stats` and `Histogram` on numbers) plus disjunctive modes like `ExcludeSelf`. The [query planner](query-planner.md) picks one strategy per facet group:
 
-| Strategy | Trigger | Mechanism |
+| Strategy | When it is used | How it works |
 |---|---|---|
-| `global` | Unfiltered, non-array-range group | Ordered scan over `default[0x06]` with prefix/range bounds; 0 segment/row reads |
-| `complement` | Top-level `Not` / `NotEq` / `NotIn` whose positive inner filter resolves to `<= 2,048` live rows | Subtracts forward `AttrAccs` pass counts over excluded rows from `global` |
-| `docs` | Explicit doc sets (`TopK`, `Candidates`, `FusedCandidates`) or materialized `<= 2,048` rows | Chunk-grouped `ColumnReader` forward pass (`RowStoreReader` fallback for open/un-columnar rows); dictionary-encoded string blocks count codes in reused dense/sparse buffers and translate once per chunk, while FSST blocks count borrowed compressed slices and decompress distinct buckets once per chunk |
-| `leaf_masks_views` / `leaf_masks_no_views` | Broad filters (`> 2,048` rows) | Evaluates segment-level `SegPosting` bitmaps once against `SegmentTableSnapshot` liveness and counts via bitwise intersection |
+| `global` | Unfiltered, non-array-range facet | Scans `default[0x06]` live counts directly (zero row or segment reads). |
+| `complement` | Top-level negation excluding `<= 2,048` rows | Counts values over the small excluded set and subtracts from global counts. |
+| `docs` | Explicit doc sets (top-`k`, candidates, fused) or `<= 2,048` matching rows | Streams rows in chunk order through columns (or the row store for open segments). Dictionary blocks count codes; FSST blocks count compressed slices. |
+| `leaf_masks_views` / `leaf_masks_no_views` | Broad filters (`> 2,048` rows) | Intersects per-segment posting bitmaps directly against live-row masks. |
+
+---
+
+## Sources and Companion Docs
+
+- Schema & filter AST: [`crates/izzydb-core/src/schema/mod.rs`](../../crates/izzydb-core/src/schema/mod.rs), [`crates/izzydb-core/src/filter.rs`](../../crates/izzydb-core/src/filter.rs)
+- Row, posting, zone, and order-preserving codecs: [`crates/izzydb-codec/src/lib.rs`](../../crates/izzydb-codec/src/lib.rs)
+- Column & row readers: [`crates/izzydb/src/attr_reader.rs`](../../crates/izzydb/src/attr_reader.rs)
+- Attribute index write hook: [`crates/izzydb/src/attr_index.rs`](../../crates/izzydb/src/attr_index.rs)
+- Planner & filter execution: [`crates/izzydb/src/planner/`](../../crates/izzydb/src/planner/mod.rs), [`crates/izzydb/src/filter_plan/mod.rs`](../../crates/izzydb/src/filter_plan/mod.rs)
+- Faceting engine: [`crates/izzydb/src/facet/mod.rs`](../../crates/izzydb/src/facet/mod.rs)
+- Companion docs: [key-encoding.md](key-encoding.md), [column-ingest.md](column-ingest.md), [query-planner.md](query-planner.md)

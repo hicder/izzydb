@@ -1,53 +1,107 @@
 # Bulk Import & Append Architecture (`izzydb-bulk`)
 
-This document describes the offline Parquet bulk importer, **populated-target appender (`bulk_append`)**, and the whole-column ingest CLI (`izzydb-import columns`) in [`crates/izzydb-bulk`](../../crates/izzydb-bulk).
-
-Implementation sources:
-- Orchestrator (`bulk_import`, `build_ssts`, `ingest_ssts`, `bulk_append`): [`crates/izzydb-bulk/src/lib.rs`](../../crates/izzydb-bulk/src/lib.rs)
-- Parallel Parquet scanner & column scanner: [`crates/izzydb-bulk/src/common/parquet_reader/mod.rs`](../../crates/izzydb-bulk/src/common/parquet_reader/mod.rs)
-- Segment SST emitters: [`crates/izzydb-bulk/src/pipeline/mod.rs`](../../crates/izzydb-bulk/src/pipeline/mod.rs)
-- ANN tree builder over `RowId`s (skeleton + partitioned external-scatter builder): [`crates/izzydb-bulk/src/tree_builder/mod.rs`](../../crates/izzydb-bulk/src/tree_builder/mod.rs), [`crates/izzydb-bulk/src/tree_builder/partition.rs`](../../crates/izzydb-bulk/src/tree_builder/partition.rs), [`crates/izzydb-bulk/src/tree_builder/skeleton.rs`](../../crates/izzydb-bulk/src/tree_builder/skeleton.rs)
-- SST bundle manifest v7 (`SST_BUNDLE_FORMAT_VERSION = 7`, including `ManifestAnnMeta.rabitq_bits` and `vector_dtype`): [`crates/izzydb-bulk/src/common/sst.rs`](../../crates/izzydb-bulk/src/common/sst.rs)
-- CLI (`izzydb-import import | append | columns`): [`crates/izzydb-bulk/src/bin/izzydb-import.rs`](../../crates/izzydb-bulk/src/bin/izzydb-import.rs)
+This manual explains how `izzydb-bulk` loads large Parquet datasets directly into RocksDB SST files for empty collections (`bulk_import`), appends new data into already-populated collections (`bulk_append`), and imports individual columns (`izzydb-import columns`).
 
 ---
 
-## 1. Empty Import (`bulk_import`, `build_ssts`, `ingest_ssts`)
+## Contents
 
-Because v3 rows live in independent sealed segments and secondary indexes use `RowId = (seg, local)` coordinates, `bulk_import` partitions imported rows directly into sealed segments sized by `SegmentConfig.seal_rows` (default `65,536`):
-
-1. **Phase 0 (Prepare & Validate):** Validates `CollectionConfig` (supporting both vectored and **vectorless** collections via `CollectionConfig::without_vectors()`), `BulkImportConfig`, target emptiness, and `work_dir` filesystem device (`move_files = true` hard-links when on the same filesystem).
-2. **Phase 1 (Parallel Parquet Scan & Stage):** Projects `id_column`, optional `vector_column`, and schema attributes via `rayon`:
-   - Writes `vectors.bin` (if `has_vectors`), `doc_ids_by_row.bin`, and `docs_shard_*.bin` + `docs.idx` (v3 `RowView` payloads encoding every attribute).
-   - Deduplicates `(doc_id, row)` via external LZ4-framed sorting under `DuplicatePolicy::{Error, LastWins}` and writes `rows_by_doc_id.bin` mapping `DocId` rank to staged Parquet row.
-3. **Phase 2 (Optional ANN Build):** When `has_vectors` is true, trains a coarse clustering skeleton via `balanced_two_means` (a two-stage build: skeleton leaves stop splitting once they hold `SKELETON_MIN_SAMPLES_PER_LEAF = 16` training samples, with a 2M-sample floor bounded by memory, so sample starvation does not occur at billion scale). Actual fine-grained leaves are formed during repair over real vectors: oversize/undersize leaves split/merge, followed by two bounded Lloyd refinement iterations that reassign entries within each sibling group (parallelized over entries, honoring `[min_leaf_size, max_leaf_size]`). `izzydb-bulk` assigns BFS `NodeId`s and records `VecEntry { row_id, vec_idx }` into compact `PackedLeafNode` v5 leaves (`cf_leaf_entries`, honoring `TreeConfig::rabitq_bits` for inline 2-bit `ex_codes`) and internal nodes (`default[0x02]`). Large inputs use the **partitioned external-scatter builder** (`tree_builder/partition.rs`) instead of routing in leaf order (a random permutation over the staged vector file once the dataset exceeds RAM):
-   - **Scatter:** samples the skeleton, groups whole level-1 subtrees into partition files (`part_*.bin`, sized proportionally to `memory_budget_bytes` with at most 512 simultaneously open files, adjacent partitions merged when needed), then streams `vectors.bin` sequentially once, routes each vector, and scatters `(leaf, doc_order, staged_row, doc_id, vector)` records to its partition.
-   - **Repair:** loads one partition at a time, splits oversize leaves and merges undersize leaves in RAM, runs two bounded Lloyd refinement iterations over the partition's actual vectors, and carries any underfull residual leaf (`< min_leaf_size`, possible when actual routing deviates from sampled skeleton weights) into the next partition so no illegal leaf is ever emitted. Repaired leaves are written as dense leaf-ordered `vectors_by_row_id.bin` + `doc_ids_by_row_id.bin` files aligned with the final leaf order.
-   - **Replication (`max_replicas > 1` with `boundary_epsilon > 0`):** after primary leaf assignment, boundary/SOAR secondary replicas are selected from the same shared selector used by online inserts. Import selects replicas in parallel over primaries, spills `(leaf_id, row_id, vec_idx)` records through `ExternalSorter`, and merge-joins them with primaries leaf-by-leaf during SST emission (per-leaf `RowId` uniqueness and `leaf_replica_cap(max_leaf_size)` enforcement); stored-dtype (`f32`/`f16`) `cf_slabs` `0x02` vector chunks remain primary-only (1.0×) while `AnnMeta.num_leaf_entries` counts every emitted leaf slot and `AnnMeta.max_replicas` persists the build cap. `bulk_append` uses the in-RAM `append_secondary_replicas` path with per-leaf uniqueness sets.
-   - **Cluster-ordered `RowId` assignment (Phase 4 of the filtered-search plan):** after the tree is built, `izzydb-bulk` walks `built_tree.leaves` in leaf order (so sibling leaves under one parent receive adjacent ids) and overwrites each entry with a dense sequential `RowId::new(pos / seal_rows, pos % seal_rows)`. A staged `rows_by_row_id.bin` maps the new dense position back to the Parquet row for doc payloads/attributes, while the segment emitters read vectors and doc ids sequentially from the dense files above. Vectorless collections keep the `DocId`-ordered assignment.
-4. **Phase 3 (Emit Segment SSTs):** Streams sorted SSTs directly in segment/column-family order across the 6 CFs:
-   - `cf_slabs` (`0x01` doc-ID block SSTs, `0x02` 8-row sealed `f32`/`f16` vector-chunk SSTs, and `0x04` 256-row 4-bit RaBitQ slabs relative to global `routing_ref`, all emitted independently per worker and ordered by tag), `cf_records` (`0x01` row SSTs, `0x02` per-segment ordered numeric bit-slice SSTs when `bit_sliced_index` is enabled, and `0x03` FTS position SSTs in tag order), `cf_columns` (sealed columnar blocks built directly through `StringChunkColumnBuilder`; dictionary- and/or FSST-enabled `String` attributes emit each chunk's sorted FSST tables then sorted chunk dictionaries after its blocks in key order), trailing compact `PackedLeafNode` v5 Fastscan leaves + scalar columns in `cf_leaf_entries`, `cf_postings` (`0x01` `SegPosting` value-major and `0x02` `FtsChunk` v4 skip chunks in tag order), and `default` (`\x01schema` v7, `\x01manifest`, `\x01ann_meta` 61 B including `num_leaf_entries`, `max_replicas`, `rabitq_bits`, and `vector_dtype`, `\x01routing_ref`, `\x01fts_meta` v4, `0x02` v3, `0x03` node summaries sorted by node id, `0x05`, `0x06`, `0x11` sealed `SegmentMeta`, `0x12` zones in `part-00`, then `0x20` id-map SSTs from an external `DocId` sorter and `0x21` FTS term SSTs sorted by tag).
-5. **Phase 4 (Crash-Safe Ingest):** Brackets multi-CF `ingest_external_file_cf_opts` with `default[b"\x01bulk_import_v3"]` (`sync = true`), ingesting all 5 data CFs before `default`, then clearing the marker.
+- [1. Importing Into an Empty Collection](#1-importing-into-an-empty-collection)
+  - [Phase 0 — Validate Setup](#phase-0--validate-setup)
+  - [Phase 1 — Scan and Deduplicate Parquet](#phase-1--scan-and-deduplicate-parquet)
+  - [Phase 2 — Build the Vector Tree (Optional)](#phase-2--build-the-vector-tree-optional)
+  - [Phase 3 — Emit Non-Overlapping SST Files](#phase-3--emit-non-overlapping-sst-files)
+  - [Phase 4 — Crash-Safe Ingest](#phase-4--crash-safe-ingest)
+- [2. Appending Into an Existing Collection](#2-appending-into-an-existing-collection)
+- [3. CLI Subcommands (`izzydb-import`)](#3-cli-subcommands-izzydb-import)
+- [Sources and Companion Docs](#sources-and-companion-docs)
 
 ---
 
-## 2. Populated-Target Bulk Append (`bulk_append`)
+## 1. Importing Into an Empty Collection
 
-Segmented v3 storage enables **`bulk_append(target, files, config, progress)`** onto an **already-populated** collection without rewriting existing segments:
+Instead of inserting one document at a time, `bulk_import` packs rows straight into sealed segments (sized by `seal_rows`, default `65,536`), writes sorted RocksDB SST files (`SST_BUNDLE_FORMAT_VERSION = 7`), and ingests them directly.
 
-1. **Pre-flight & Open:** Opens the existing `Collection` (verifying no incomplete `\x01bulk_import_v3` marker and matching schema, `dim`, `metric`, `vector_storage_dtype`, and `rabitq_bits`).
-2. **Scan & Assign New Segments:** Scans the Parquet input and assigns fresh sealed segment IDs strictly starting at `Manifest.next_segment_id`, writing new non-overlapping segments via `emit_segment_range_ssts` (note: `cf_postings` `0x01` global SST keys are disjoint or merged cleanly by `seg`, while existing `0x06` counts, zones, doc lengths, and FTS terms with colliding tokens are reconciled transactionally).
-3. **Overlap / Replacement Handling:** For any incoming `DocId` already present in `default[0x20]` id map, marks the previous `old_row` tombstoned (`Collection::with_bulk_tx` / `delete_row_for_replace`) in one atomic transaction (`docs_replaced`).
-4. **Global ANN Strategy:**
-   - **Incremental insertion** (`rebuilt_ann_tree = false`): when appended docs are at most 30% of existing live vectors, inserts new vectors into the existing `AnnIndex`.
-   - **Threshold tree rebuild** (`rebuilt_ann_tree = true`): when appended docs exceed 30% of existing live vectors (or the tree was empty), trains/rebuilds the global ANN tree across all live vectors atomically via `replace_ann_tree`.
-5. **Recovery & Safety:** New segments are first persisted as `SegmentState::Building` and flipped to `Sealed` in the final atomic commit alongside replacement tombstones. If the process crashes earlier, `Storage::open` runs `recover_building_segments`, which marks those segments dropped and deletes their range keys, so the original collection opens cleanly unchanged.
+```text
+Parquet files
+  |
+  v  Phase 1: Parallel scan & external deduplication
+Staged rows, vectors, and DocIds
+  |
+  v  Phase 2 (vectored only): Train skeleton, scatter to partitions, repair leaves
+Cluster-ordered RowIds + finished ANN tree (+ optional boundary replicas)
+  |
+  v  Phase 3: Stream disjoint SST files for all 6 column families
+default | cf_records | cf_columns | cf_postings | cf_slabs | cf_leaf_entries
+  |
+  v  Phase 4: Write sync marker, ingest 5 data CFs, ingest default, clear marker
+Ready-to-query Collection
+```
+
+### Phase 0 — Validate Setup
+Checks the collection config (vectored or vectorless), import options, that the target directory is empty, and whether the working directory is on the same filesystem (so moving files can use instant hard-links).
+
+### Phase 1 — Scan and Deduplicate Parquet
+Reads the ID column, optional vector column, and schema attributes in parallel across CPU cores:
+- Stages encoded v3 rows, DocIds, and (if vectored) raw vectors into temporary shard files.
+- Sorts and deduplicates `(DocId, row)` externally using LZ4 compression, honoring your duplicate policy (`Error` or `LastWins`).
+
+### Phase 2 — Build the Vector Tree (Optional)
+Vectorless collections skip this step and keep `DocId`-ordered rows. For vectored collections:
+
+1. **Train a coarse skeleton.** Uses balanced two-means clustering on a sample (stopping once skeleton leaves hold at least `16` samples, with a 2M-sample floor capped by memory) so huge datasets do not starve leaves of training data.
+2. **Scatter across partitions (when larger than RAM).** Groups top-level subtrees into partition files (at most `512` open files at once, sized to your memory budget), then streams the vector file sequentially once to route each record into its partition.
+3. **Repair one partition at a time.** Splits oversized leaves, merges undersized ones, and runs two bounded Lloyd refinement passes inside each sibling group so every leaf obeys `[min_leaf_size, max_leaf_size]`. Any leftover tiny leaf carries into the next partition rather than being written illegally. Writes dense, leaf-ordered vector and DocId files.
+4. **Optional boundary replication (`max_replicas > 1`).** Uses the same secondary-leaf selector as online inserts, sorts replica records externally, and merges them into leaves during SST emission (keeping row IDs unique per leaf and respecting the per-leaf replica cap). Full stored vectors stay stored only once per row (`cf_slabs 0x02`).
+5. **Assign cluster-ordered `RowId`s.** Walks finished leaves in order and assigns sequential `RowId`s so neighboring vectors live side by side inside the same segments, improving locality for filtered search and reranking.
+
+### Phase 3 — Emit Non-Overlapping SST Files
+Because every CF separates keyspaces by leading tag (or leading segment ID in `cf_columns`), SST files never overlap and can be ingested in tag order:
+
+| Column family | What gets emitted |
+|---|---|
+| `cf_slabs` | `0x01` doc-ID blocks, `0x02` 8-row `f32`/`f16` vector chunks, `0x04` 256-row 4-bit RaBitQ chunks (emitted independently per worker) |
+| `cf_records` | `0x01` v3 rows, `0x02` optional bit-sliced range planes, `0x03` FTS positions |
+| `cf_columns` | Sealed column blocks; opted-in strings emit FSST tables then dictionaries right after each chunk's blocks |
+| `cf_leaf_entries` | Compact v5 Fastscan leaves (with 2-bit extension bits when configured) plus trailing scalar blocks |
+| `cf_postings` | `0x01` value-major attribute postings, `0x02` v4 FTS skip/posting chunks |
+| `default` | Metadata singletons (`schema` v7, `manifest`, `ann_meta` 61 B, `routing_ref`, `fts_meta` v4), internal nodes (`0x02`), node summaries (`0x03`), doc lengths (`0x05`), live counts (`0x06`), sealed segment metadata (`0x11`), zone maps (`0x12`), then `0x20` ID map and `0x21` FTS terms |
+
+### Phase 4 — Crash-Safe Ingest
+Writes a durable marker (`default[\x01bulk_import_v3]`), ingests the five data CFs first, ingests `default` last, and then clears the marker. If the process crashes midway, reopening detects the marker instead of serving half-loaded data.
+
+---
+
+## 2. Appending Into an Existing Collection
+
+`bulk_append` adds new Parquet data as fresh sealed segments **without rewriting existing segments**:
+
+1. **Validate the target.** Confirms no interrupted import marker exists and that the schema, dimension, metric, vector storage dtype, and RaBitQ bit width all match.
+2. **Write new hidden segments.** Assigns segment IDs starting at the next unused ID and writes them as `Building` (invisible to queries). Shared counts, zones, doc lengths, and colliding FTS terms are reconciled transactionally.
+3. **Handle overlapping `DocId`s.** Any incoming `DocId` that already exists marks the old row tombstoned inside the final atomic commit.
+4. **Update the vector tree:**
+   - **Small append (`<= 30%` of existing vectors):** inserts the new vectors incrementally into the existing tree (adding in-RAM replicas if configured).
+   - **Large append (`> 30%`, or empty tree):** rebuilds the global vector tree across all live vectors and swaps it in atomically.
+5. **Commit or roll back cleanly.** The final commit flips the new segments from `Building` to `Sealed` alongside replacement tombstones. If the process crashes earlier, reopening automatically drops the unfinished `Building` segments, leaving the original collection untouched.
 
 ---
 
 ## 3. CLI Subcommands (`izzydb-import`)
 
-`izzydb-import` provides three subcommands:
-- `izzydb-import import`: populate a new/empty collection (vectored with `--dim`, or vectorless when `--dim` is omitted).
-- `izzydb-import append`: bulk-append Parquet files as new sealed segments into an existing collection.
-- `izzydb-import columns`: scan `--columns col1 col2 ...` from Parquet and ingest into existing documents via `Collection::column_ingest` + `publish_columns` (`--mode replace|merge`), applying merge-operator patches in one atomic batch. For a vectored target pass `--dim` and `--metric` matching the collection; omit both for vectorless.
+| Subcommand | What it does | Key flags |
+|---|---|---|
+| `izzydb-import import` | Populate a new/empty collection | Pass `--dim` for vectored; omit for vectorless |
+| `izzydb-import append` | Append Parquet files as new sealed segments | Must match the target collection's settings |
+| `izzydb-import columns` | Load specific columns into existing documents | `--columns c1 c2 …`, `--mode replace\|merge`; pass `--dim` and `--metric` for vectored targets (omit both for vectorless) |
+
+---
+
+## Sources and Companion Docs
+
+- Orchestrator (`bulk_import`, `build_ssts`, `ingest_ssts`, `bulk_append`): [`crates/izzydb-bulk/src/lib.rs`](../../crates/izzydb-bulk/src/lib.rs)
+- Parallel Parquet & column scanner: [`crates/izzydb-bulk/src/common/parquet_reader/mod.rs`](../../crates/izzydb-bulk/src/common/parquet_reader/mod.rs)
+- Segment SST emitters: [`crates/izzydb-bulk/src/pipeline/mod.rs`](../../crates/izzydb-bulk/src/pipeline/mod.rs)
+- ANN tree builder (skeleton & partitioned scatter): [`crates/izzydb-bulk/src/tree_builder/`](../../crates/izzydb-bulk/src/tree_builder/mod.rs)
+- SST bundle manifest v7: [`crates/izzydb-bulk/src/common/sst.rs`](../../crates/izzydb-bulk/src/common/sst.rs)
+- CLI binary: [`crates/izzydb-bulk/src/bin/izzydb-import.rs`](../../crates/izzydb-bulk/src/bin/izzydb-import.rs)
+- Companion docs: [key-encoding.md](key-encoding.md), [column-ingest.md](column-ingest.md), [segments-and-compaction.md](segments-and-compaction.md)

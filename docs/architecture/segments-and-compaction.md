@@ -1,121 +1,170 @@
-# Segments, In-Place & CoW Updates, Compaction & ANN Vacuum
+# Segments, Compaction & ANN Vacuum
 
-This document specifies IzzyDB v3's append-only segment store, in-place merge-operator and copy-on-write (CoW) document lifecycle, background segment compaction, ANN vacuuming, and RocksDB compaction filter reclamation.
-
-Implementation sources:
-- Write-path segment store & hooks: [`crates/izzydb/src/segments.rs`](../../crates/izzydb/src/segments.rs)
-- Segment table & compaction filter: [`crates/izzydb-storage/src/storage/`](../../crates/izzydb-storage/src/storage/)
-- Segment compaction & RowId forwarding: [`crates/izzydb/src/compaction.rs`](../../crates/izzydb/src/compaction.rs)
-- ANN vacuum & forwarding retire coordination: [`crates/izzydb/src/tree/mod.rs`](../../crates/izzydb/src/tree/mod.rs)
-- Sealed-segment columnar builder: [`crates/izzydb/src/columns.rs`](../../crates/izzydb/src/columns.rs)
+This manual explains how IzzyDB stores rows in append-only segments, how segments move from open to retired, how compaction reclaims dead rows without stalling to rewrite the vector tree, and how RocksDB physically deletes old data.
 
 ---
 
-## 1. Coordinate System (`RowId = (SegmentId, LocalId)`)
+## Contents
 
-In v3, user primary keys (`DocId: u64`) are decoupled from physical storage locations (`RowId: u64`):
-
-```text
-RowId (u64):  [ SegmentId: u32 (seg) | LocalId: u32 (local) ]
-RowBlock:     (SegmentId, block = local >> 8)   // 256 rows/block
-SkipChunk:    (SegmentId, chunk = block >> 8)   // 256 blocks = 65,536 rows
-```
-
-- **`default[0x20]` id map:** maps live `DocId (u64 BE) -> RowId (u64 BE)` under 9-byte `0x20 || doc_id BE` keys.
-- **`cf_slabs` `0x01`:** stores 256-slot `[DocId; 256]` LE blocks keyed by `0x01 || seg BE || block BE` (`doc_id_block_cache`, bounded FIFO in RAM).
-- **`SegmentId`s are strictly monotonic** (`Manifest.next_segment_id`) and **never reused**.
-- **`LocalId`s are dense and append-only** inside a segment (`0..row_count`, max `MAX_SEGMENT_ROWS = 1 << 20`).
-
-Because every `RowId` is immutable until compaction retires its segment, sealed-segment inverted postings (`cf_postings` `0x01`), FTS chunks (`cf_postings` `0x02`), and columnar data blocks (`cf_columns`) are **write-once** for sealed rows (in-place column updates land as merge operands folded on read/compaction — see [column-ingest.md](column-ingest.md)). Chunk dictionaries (`cf_columns` high-bit keys) are rewritten atomically in the same transaction when an in-place append adds unseen strings for a dictionary-enabled `String` attribute; chunk FSST symbol tables (bit-30 keys) are immutable and in-place updates compress through escape codes instead of rewriting them.
+- [1. Coordinates: How Rows Are Addressed](#1-coordinates-how-rows-are-addressed)
+- [2. Segment States and Liveness](#2-segment-states-and-liveness)
+- [3. In-Place Updates vs. Copy-on-Write](#3-in-place-updates-vs-copy-on-write)
+- [4. Two-Phase Compaction and Redirects](#4-two-phase-compaction-and-redirects)
+- [5. ANN Vacuum and Physical Key Reclamation](#5-ann-vacuum-and-physical-key-reclamation)
+- [6. Combined Housekeeping (`Collection::maintenance`)](#6-combined-housekeeping-collectionmaintenance)
+- [Sources and Companion Docs](#sources-and-companion-docs)
 
 ---
 
-## 2. Segment State Machine & Lifecycle
+## 1. Coordinates: How Rows Are Addressed
 
-Every non-dropped segment has a `SegmentMeta` record under `default[0x11 || seg BE]`:
+Every stored copy of a document lives at a physical **`RowId`** made of a segment number and a dense offset inside that segment:
 
 ```text
-          alloc first row
-[None] ───────────────────────► Open (state = 0)
-                                  │
-       row_count >= seal_rows     │  (or explicit col.seal())
-                                  ▼
-                                Sealed (state = 1)
-                                  │
-       compaction Step A/B        │  live rows copied to new Building -> Sealed target segment
-                                  ▼
-                              Forwarding (state = 3)
-                                  │
-       vacuum_epoch advances      │  (all ANN leaves scrubbed beyond forwarded_at_epoch)
-                                  ▼
-                               Retired (state = 4) ──► dropped_segments bitmap + delete_range
+RowId (64 bits):  [ segment ID (32 bits) | local offset (32 bits) ]
+Row block:        256 consecutive rows   (local >> 8)
+Chunk:            256 blocks             (65,536 rows)
 ```
 
-| State | Code | Visible to Queries? | Mutable? | Purpose |
+- `default[0x20]` maps each live user `DocId` to its current `RowId`.
+- `cf_slabs 0x01` stores the reverse mapping (256 `DocId`s per block), cached in RAM.
+- Segment IDs count up from `0` and are **never reused**—which makes background deletion safe without locks.
+- Local offsets are dense and append-only within a segment (up to `1,048,576` rows per segment).
+
+Once a segment seals, its base postings, FTS chunks, and column blocks are never rewritten in place. Attribute updates land as small merge patches that RocksDB folds on read and during compaction ([column-ingest.md](column-ingest.md)). Chunk dictionaries (bit-31 keys) can rewrite atomically in the same transaction when new strings appear; FSST symbol tables (bit-30 keys) stay immutable and encode unseen substrings with escape codes.
+
+---
+
+## 2. Segment States and Liveness
+
+Each active segment records its state in `SegmentMeta` (`default[0x11 || seg BE]`):
+
+```text
+  first row written
+[None] -------------> [ Open (0) ]
+                           |
+                           | hits seal_rows (or col.seal())
+                           v
+                      [ Sealed (1) ]
+                           |
+                           | compacted into a newer segment
+                           v
+                    [ Forwarding (3) ]
+                           |
+                           | full ANN vacuum pass finishes
+                           v
+                     [ Retired (4) ] --> marked dropped & reclaimed
+```
+
+| State | Code | Visible to queries? | Can change? | Role |
 |---|---:|---|---|---|
-| `Open` | `0` | Yes | Append, tombstone, in-place column patches | Active write tail (`<= SegmentConfig.seal_rows`, default `65,536`) |
-| `Sealed` | `1` | Yes | Tombstone + in-place column patches | Immutable rows + per-segment `cf_columns` (merge operands and chunk-dictionary updates fold on read/compaction; FSST tables are immutable and patched via compressed slices) |
-| `Building` | `2` | **No** | Compaction output only | Crash-safe compaction target prior to Step B commit |
-| `Forwarding` | `3` | **No** | Tombstone redirects | Holds rank-based `LocalId -> target LocalId` mapping for stale ANN leaf entries |
-| `Retired` | `4` | **No** | Tombstone removed | Recorded in `dropped_segments`; keys reclaimed asynchronously by compaction filter |
+| `Open` | `0` | Yes | Append, delete, patch | The single active write tail (default max `65,536` rows) |
+| `Sealed` | `1` | Yes | Delete, patch | Packed immutable storage with columns, vector chunks, and RaBitQ codes |
+| `Building` | `2` | **No** | Compaction output only | Temporary target hidden until compaction commits; dropped on crash |
+| `Forwarding` | `3` | **No** | Redirects only | Keeps a lightweight redirect for old ANN leaf references |
+| `Retired` | `4` | **No** | Dropped | Added to `dropped_segments` for async disk cleanup |
 
-### Liveness & Tombstones
+### When is a row live?
 
-A row `(seg, local)` is live iff:
-1. `SegmentMeta` exists with `state` in `{Open, Sealed}` and `local < seg_meta.row_count`, and
-2. Bit `local` is **not** set in `default[0x10 || seg BE]` (deleted `LocalId`s `RoaringBitmap`).
+A row is live if both conditions hold:
+1. Its segment is `Open` or `Sealed`, and its local offset is below the segment's row count.
+2. Its offset is **not** marked in the segment's tombstone bitmap (`default[0x10 || seg BE]`).
 
-`Storage` keeps an immutable `Arc<SegmentTableSnapshot>` updated via `ArcSwap` on every transaction commit, giving queries lock-free RAM access to segment visibility and per-block `[u64; 4]` live masks (`block_live_mask(seg, block)`).
-
----
-
-## 3. In-Place Updates & Copy-on-Write (`upsert`, `patch`, `delete`)
-
-Every mutation (`upsert`, `patch`, `delete`, and `*_batch`) executes inside one `TxContext` atomic `WriteBatch`. Document attribute updates stay in place — no tombstone, no new row, no ANN stale entry — when the vector is unchanged and no FTS attribute actually changes: `apply_cell_changes_in_tx` stages merge operands on `cf_records` `0x01` (and `cf_columns` for sealed segments with columns, alongside atomic chunk-dictionary updates for dictionary-enabled strings and compressed-slice patches against immutable FSST tables), diffs `cf_postings` `0x01` membership and `0x06` counts, widens `0x12` zones, and records affected BSI chunks / leaves to refresh before commit (see [column-ingest.md](column-ingest.md)). This covers `patch`, `patch_batch`, `update_by_filter`, and existing-document `upsert`/`upsert_batch` with a bitwise-equal vector and no changed FTS attribute (omitted attributes are cleared to `Null` on `upsert`). A changed vector or changed FTS attribute takes the copy-on-write path:
-
-- **Tombstone old row (on `delete` or CoW `upsert`/`patch`):**
-  1. Adds `old_row.local()` to `default[0x10 || old_seg]` (incrementing `SegmentMeta.deleted_count` and decrementing `Manifest.live_rows`).
-  2. Reads `old_row` from `cf_records` `0x01` (`RowView`) to decrement `default[0x06]` live attribute counts and FTS `TermRecord.doc_freq` + `FtsMeta` stats; never modifies sealed `cf_postings` `0x01`, `0x12` zone maps, or sealed `cf_postings` `0x02` chunks.
-  3. If the collection has vectors and the old row had one, marks up to `max_replicas` leaf entries stale by adding `max_replicas` to `AnnMeta.stale_rows` (a conservative upper bound when replicated; deferred leaf vacuum; entries are only deleted from the ANN tree eagerly if a leaf happens to split/repack or when `vacuum_ann` scans it).
-- **Append new row (on CoW `upsert` or `patch`):**
-  1. Allocates a fresh `new_row = (open_seg, local)` via `SegmentStore::alloc_row`, seals `open_seg` if `row_count >= seal_rows` (building `cf_columns` and — when `bit_sliced_index` is enabled — `cf_records` `0x02` BSI planes, both skipped at seal when `defer_column_build` is true and built later by `maintenance()`; 8-slot stored-dtype `cf_slabs` `0x02` vector chunks; 4-bit `cf_slabs` `0x04` RaBitQ chunks relative to the global `routing_ref`; then range-deleting sealed `cf_slabs` `0x03` open-vector entries).
-  2. Writes `cf_records` `0x01` rows for `new_row`, `default[0x20][doc_id] = new_row`, a `cf_slabs` `0x01` doc-ID block, optional `cf_slabs` `0x03` open vector, `cf_postings` `0x01` + `0x06` counts + `0x12` zone widening, and FTS blocks. On `patch`, untouched attribute values carry over in the merged row; `upsert` does **not** carry over unmentioned attributes.
-  3. Routes into the global ANN tree (`ClusteringTree`), inserting `(new_row, quant_code)` into its primary leaf (reusing/evicting any dead slot) and, when boundary/SOAR multi-assignment is configured, replica code entries into selected secondary leaves.
-
-**Cost implication:** Updating a single non-FTS attribute via `patch` (or same-vector `upsert`) with an unchanged vector now patches the row in place via merge operators and leaves sealed segments untouched except for the merge operand itself — no CoW rewrite, tombstone, or ANN churn. Only vector changes and actually-changed FTS attributes force CoW; `set_columns` / whole-column ingest use the same in-place engine (see [column-ingest.md](column-ingest.md)).
+Storage keeps an immutable snapshot of all segments and deletion bitmaps in memory, swapping it atomically on every commit. Queries read that snapshot lock-free to check visibility and get 256-row liveness masks instantly.
 
 ---
 
-## 4. Two-Phase Segment Compaction & RowId Forwarding
+## 3. In-Place Updates vs. Copy-on-Write
 
-Over time, tombstones accumulate in sealed segments and sparse deletions leave undersized segments. `Collection::compact(CompactionOptions)` merges eligible segments (`deleted_count / row_count >= 0.30` or `live < seal_rows * 0.25`) safely with full crash recovery:
+Every change commits inside one atomic `WriteBatch`:
 
-1. **Pre-flight & Recovery:** Any leftover `Building` segment from a crashed prior compaction run is deleted via `drop_segments` before starting.
-2. **Step A (Build target segment — invisible):**
-   - Allocates one target segment (`SegmentState::Building`), copying all live rows (`cf_records` `0x01` — iterator folds any merge operands into base values — `cf_slabs` `0x02` vector chunks, `cf_slabs` `0x04` RaBitQ chunks, `cf_columns` rebuilt per 256-row block or per 65,536-row chunk for dictionary- and/or FSST-enabled `String` attributes, `cf_records` `0x02` BSI when enabled), live `cf_postings` `0x01` / `0x12` zones, and FTS blocks into dense `0..M` locals.
-   - Commits Step A so `Building` rows exist durably while source segments are still live.
-3. **Step B (Atomic cutover):**
-   - Atomically switches `target` from `Building -> Sealed`, updates `default[0x20]` id map for every moved `DocId`, and marks source segments as `SegmentState::Forwarding { forward_target, forward_base, forwarded_at_epoch }`. Their `0x10` tombstones stay intact because rank-based forwarding still needs them; after the pass, `retire_eligible_forwarding_segments` retires eligible sources (immediately for vectorless collections, otherwise once `vacuum_epoch` advances) and range-deletes their keys.
-   - Note: `cf_postings` `0x01` (`0x12` excluded), `cf_postings` `0x02` FTS chunks, `cf_records` `0x01` rows (plus `0x02` BSI range-deletes), and `cf_slabs` tag ranges (`0x01`–`0x04`) for `Forwarding` sources are dropped once retired.
-4. **Rank-Based Forwarding Without Per-Row Map:**
-   - Because live rows in source segment $S$ were copied in dense ascending `LocalId` order into $[B, B + L)$ inside target $T$, any old `RowId(S, l)` maps in $O(\log |\text{deleted}_S|)$ via `deleted_bitmap_S.rank(l)`:
-     $$\text{new\_local} = \text{forward\_base} + (l - \text{deleted}_S.\text{rank}(l))$$
-   - Dead `LocalId`s (`deleted_S.contains(l)`) map to tombstoned (`None`). ANN leaf scans and `vacuum_ann` resolve `RowResolver` / `SegmentTableSnapshot::resolve_forwarding` transparently without rewriting the entire ANN tree synchronously during compaction!
+- **In-place fast path:** Taken by `patch`, `set_columns`, whole-column ingest, and same-vector `upsert` when no full-text attribute actually changes value. Small merge patches update the row, sealed column block, and attribute postings without creating a tombstone, allocating a new row, or adding stale vector entries.
+- **Copy-on-write path:** Taken by deletes, vector changes, and full-text attribute changes:
+  1. Mark the old row dead in its segment's tombstone bitmap, decrement live attribute and FTS counts, and bump the stale-vector counter (by `max_replicas` if it had a vector).
+  2. For updates, append a new row to the open segment (sealing the segment first if full), update `default[0x20]`, write postings/counts/zones/FTS blocks, and insert into the vector tree. `patch` carries forward untouched fields; `upsert` resets omitted fields to `Null`.
 
 ---
 
-## 5. ANN Vacuum (`vacuum_ann`) & Compaction Filter Reclamation
+## 4. Two-Phase Compaction and Redirects
 
-- **`Collection::vacuum_ann(VacuumBudget)`** resumes from `AnnMeta.vacuum_cursor`, scanning up to `max_leaves` / `max_bytes` of `cf_leaf_entries`:
-  - Resolves every `RowId` in each leaf through forwarding chains: drops dead/retired entries (including replicated entries), rewrites forwarded `RowId`s to their current target `(T, new_local)`, re-packs `PackedLeafNode` (compact v5 Fastscan, honoring the collection's `rabitq_bits`), merges underflowing leaves, and decrements `AnnMeta.stale_rows` as stale slots are dropped.
-  - When `vacuum_cursor` wraps around `next_node_id`, it increments `AnnMeta.vacuum_epoch += 1` (`completed_pass = true`). With `max_replicas > 1`, the completed pass also recomputes `AnnMeta.stale_rows` to the exact observed stale-slot count (it is only an upper bound between epochs).
-  - Vacuum and compaction rebuild the in-memory `FlatCentroidTree` and drop the optional centroid graph; structurally-changing commits delete the persisted centroid-graph sidecar atomically.
-- **Retiring `Forwarding` segments:** Once `AnnMeta.vacuum_epoch > seg_meta.forwarded_at_epoch`, **no** ANN leaf anywhere in the tree can still hold a reference to that `Forwarding` segment. Compaction/vacuum immediately transitions it to `dropped_segments` (`\x01dropped_segments`), issues bounded `delete_range`s, and lets the RocksDB compaction filter finish physical key reclamation.
-- **RocksDB Compaction Filter:** Installed on `cf_slabs` (`TaggedLeadingSeg`: segment id at key bytes `1..5` after the leading tag, covering all four tags), `cf_records` (`RecordsCf`: `0x01`/`0x02` at key bytes `1..5`, `0x03` at bytes `5..9`), `cf_columns` (`LeadingSeg`, bytes `0..4`), `cf_postings` (`PostingsCf`: `0x01` split posting key, `0x02` bytes `5..9`), and `default[0x05]` / `default[0x12]` (`DefaultCf`). Each filter shares an `Arc<RwLock<Arc<RoaringBitmap>>>` of `dropped_segments` and drops keys belonging to dead segments during normal RocksDB SST compaction—race-free because segment IDs are never reused. Merge operands on `cf_records` `0x01`/`cf_columns`/`cf_postings` `0x01` resolve to base values before the filter runs at the bottommost level. Retirement range-deletes reclaim operands on `cf_records` `0x01`/`0x02`, `cf_columns`, and all four `cf_slabs` tag ranges (`0x01`–`0x04`); `cf_postings` `0x01`/`0x02` and `cf_records` `0x03` operands are not range-deleted — they fold at compaction and are filter-reclaimed with their keys.
+Over time, deletes leave dead space and sparse segments. `Collection::compact` merges any segment where at least **30%** of rows are deleted or fewer than **25%** of `seal_rows` remain alive.
 
-## 6. Combined Maintenance (`Collection::maintenance`)
+```text
+1. Clean up     Drop any leftover Building segment from a crashed run.
 
-`Collection::maintenance(MaintenanceOptions)` runs one bounded housekeeping cycle:
-1. Materializes `cf_columns` for any `Sealed` segment missing `SEG_FLAG_HAS_COLUMNS` (when `defer_column_build` was set) and, when `bit_sliced_index` is enabled, builds its `cf_records` `0x02` BSI planes.
-2. Runs `vacuum_ann` when `stale_rows / (num_vectors + stale_rows) > vacuum_stale_ratio` (default `0.2`).
-3. Runs `compact` and tightens FTS `TermRecord` upper bounds (`compact_fts_stats`) if segments were forwarded or retired.
+2. Build        Create a hidden Building target segment.
+   (Step A)     Copy all surviving rows (folding merge patches), rebuild columns
+                (including dicts/FSST per 65,536-row chunk), optional BSI,
+                vectors, RaBitQ chunks, postings, zones, and FTS blocks
+                into dense offsets 0..M. Commit.
+
+3. Cut over     In one atomic commit: flip the target Building -> Sealed,
+   (Step B)     point default[0x20] to the new RowIds, and mark the old source
+                segments Forwarding (keeping their deletion bitmaps).
+
+4. Retire       Vectorless collections retire old segments immediately.
+                Vectored collections wait until a full ANN vacuum pass finishes.
+```
+
+### How old row references redirect without a giant lookup table
+
+Because surviving rows of a compacted segment are copied in ascending order into a contiguous range starting at `forward_base` inside the new segment, any old offset translates using just a rank query on the deletion bitmap:
+
+```text
+new_local = forward_base + (old_local - deleted_bitmap.rank(old_local))
+```
+
+If the old offset was deleted, it resolves to "dead." Searches and vacuum follow these redirects transparently, so compaction never has to block while rewriting the entire vector tree.
+
+---
+
+## 5. ANN Vacuum and Physical Key Reclamation
+
+### Incremental vacuum (`vacuum_ann`)
+
+Starting from a saved cursor, `vacuum_ann` visits leaves within a caller-supplied leaf/byte budget:
+- Follows redirect chains for every slot in each leaf.
+- Drops dead or retired entries (including replicas), rewrites redirected rows to their new segment locations, repacks compact v5 leaves, merges underfull leaves, and lowers the stale-slot counter.
+- When the cursor wraps back to the start, the vacuum **epoch** increments by `1`. With replication enabled, a finished pass also resets the stale-slot counter to the exact count observed.
+- Both vacuum and compaction rebuild the in-memory centroid tree and drop the optional centroid graph.
+
+### Reclaiming retired segments
+
+Once the vacuum epoch advances past a forwarding segment's retirement epoch, **no** vector leaf anywhere can still mention that segment. Its ID is added to `default[\x01dropped_segments]`, and two cleanup mechanisms run:
+
+1. **Immediate range deletes:** Issued right away for `cf_records` (`0x01`, `0x02`), `cf_columns`, all four `cf_slabs` tags (`0x01`–`0x04`), `default[0x12]` (zones), and `default[0x05]` (FTS doc lengths).
+2. **Background compaction filters:** Every CF shares the read-only bitmap of dropped segment IDs and discards matching keys during normal RocksDB compaction (lock-free and race-free because segment IDs are never reused). Merge patches fold into base values before the filter runs at the bottom level.
+
+| Column family | Keyspace | Segment ID bytes |
+|---|---|---|
+| `default` | `0x05` FTS doc lengths | bytes `3..7` (after tag + attribute ID) |
+| `default` | `0x12` zone maps | bytes `1..5` |
+| `cf_slabs` | all tags (`0x01`–`0x04`) | bytes `1..5` |
+| `cf_records` | `0x01` rows, `0x02` BSI planes | bytes `1..5` |
+| `cf_records` | `0x03` FTS positions | bytes `5..9` |
+| `cf_columns` | all keys | bytes `0..4` |
+| `cf_postings` | `0x01` attribute postings | last 4 bytes |
+| `cf_postings` | `0x02` FTS skip chunks | bytes `5..9` |
+
+`cf_postings` (`0x01`, `0x02`) and `cf_records` (`0x03`) are **not** range-deleted—the compaction filters reclaim them lazily.
+
+---
+
+## 6. Combined Housekeeping (`Collection::maintenance`)
+
+`Collection::maintenance` runs one bounded maintenance pass in three steps:
+
+1. Materializes missing column blocks (and optional BSI planes) for sealed segments created with `defer_column_build`.
+2. Runs `vacuum_ann` if stale vector slots exceed the configured ratio (default `20%` of total leaf slots).
+3. Runs `compact` and tightens full-text upper bounds (`compact_fts_stats`) whenever segments were forwarded or retired.
+
+---
+
+## Sources and Companion Docs
+
+- Segment store & write hooks: [`crates/izzydb/src/segments.rs`](../../crates/izzydb/src/segments.rs)
+- Segment table & compaction filters: [`crates/izzydb-storage/src/storage/`](../../crates/izzydb-storage/src/storage/)
+- Compaction & forwarding: [`crates/izzydb/src/compaction.rs`](../../crates/izzydb/src/compaction.rs)
+- ANN vacuum & retirement: [`crates/izzydb/src/tree/mod.rs`](../../crates/izzydb/src/tree/mod.rs)
+- Columnar seal builder: [`crates/izzydb/src/columns.rs`](../../crates/izzydb/src/columns.rs)
+- Companion docs: [key-encoding.md](key-encoding.md), [column-ingest.md](column-ingest.md), [index-path.md](index-path.md)
