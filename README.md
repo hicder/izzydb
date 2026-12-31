@@ -331,6 +331,7 @@ cargo run --release -p izzydb-bench --bin churn_bench
 cargo run --release -p izzydb-bench --bin column_ingest_bench
 cargo run --release -p izzydb-bench --bin column_dict_bench
 cargo run --release -p izzydb-bench --bin column_fsst_bench
+cargo run --release -p izzydb-bench --bin column_filter_bench -- --iters 5000 --rows 262144
 cargo run --release -p izzydb-bench --bin fastscan_leaf_bench -- --dim 96 --leaf-size 512
 ```
 

@@ -20,6 +20,7 @@ mod dict_builder;
 mod fsst;
 mod fsst_builder;
 mod patch;
+pub mod simd;
 mod view;
 #[cfg(test)]
 mod tests;

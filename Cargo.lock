@@ -731,6 +731,7 @@ dependencies = [
  "arrow-schema",
  "izzydb",
  "izzydb-bulk",
+ "izzydb-storage",
  "parquet",
  "rand",
  "tempfile",
