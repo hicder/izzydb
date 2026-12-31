@@ -17,8 +17,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use izzydb_core::config::{DocId, NodeId, SegmentId, TreeConfig};
+use izzydb_core::config::{DocId, NodeId, RowId, SegmentId, TreeConfig};
 use izzydb_core::error::{Result, TreeError};
+use izzydb_core::filter::Filter;
 use izzydb_core::metric::prepare_vector;
 use izzydb_core::schema::{Attributes, CollectionConfig, CollectionSchema};
 use izzydb_storage::codec::Manifest;
@@ -343,6 +344,32 @@ impl Collection {
             self.ann_meta.as_ref(),
             &self.config,
             &self.schema,
+        )
+    }
+
+    #[doc(hidden)]
+    /// Evaluate `filter` over sorted candidate `RowId`s through the columnar candidate-batch
+    /// matcher without planning or row-store fallback. Returns `None` when the filter is not a
+    /// pure columnar scalar predicate. Intended for benchmarks and diagnostics.
+    pub fn match_column_filter_candidates(
+        &self,
+        filter: &Filter,
+        rows: &[RowId],
+    ) -> Result<Option<Vec<Option<bool>>>> {
+        let Some(column_filter) = crate::filter_plan::ColumnFilter::new(&self.schema, filter)
+        else {
+            return Ok(None);
+        };
+        let snap = self.segment_snapshot();
+        column_filter.match_candidates(
+            &self.storage,
+            |seg| {
+                snap.get(seg).is_some_and(|e| {
+                    e.meta.state == izzydb_storage::codec::SegmentState::Sealed
+                        && e.meta.flags & izzydb_storage::codec::SEG_FLAG_HAS_COLUMNS != 0
+                })
+            },
+            rows,
         )
     }
 

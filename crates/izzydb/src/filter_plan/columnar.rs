@@ -9,8 +9,10 @@ use izzydb_core::config::{AttrId, RowId, SegmentId, for_each_set_bit_256};
 use izzydb_core::error::{Result, TreeError};
 use izzydb_core::filter::Filter;
 use izzydb_core::schema::{AttributeType, CollectionSchema, ScalarValue};
+use izzydb_storage::column::simd::{self as column_simd, ColumnSimdTier};
 use izzydb_storage::column::{
-    CmpOp, ColumnBlockView, ColumnDict, ColumnFsstTable, DictBlockCodes,
+    CmpOp, ColumnBlockView, ColumnDict, ColumnFsstTable, DictBlockCodes, IntBlockValues,
+    UintBlockValues,
 };
 use izzydb_storage::Storage;
 
@@ -35,6 +37,8 @@ pub(crate) struct CompiledColumnFilter {
     dict_attrs: Vec<bool>,
     /// Parallel to `attrs`: whether each schema attribute is FSST-enabled.
     fsst_attrs: Vec<bool>,
+    /// Runtime-detected SIMD kernel tier captured once at compile time.
+    simd_tier: ColumnSimdTier,
 }
 
 impl CompiledColumnFilter {
@@ -64,6 +68,7 @@ impl CompiledColumnFilter {
             predicate,
             dict_attrs,
             fsst_attrs,
+            simd_tier: ColumnSimdTier::detect(),
         })
     }
 
@@ -130,11 +135,44 @@ impl<'a> ColumnFilter<'a> {
         if key_count == 0 || key_count > column_rows {
             return Ok(None);
         }
-        let keys: Vec<_> = blocks
-            .iter()
-            .flat_map(|&(seg, block, _)| attrs.iter().map(move |&attr| (seg, attr, block)))
-            .collect();
-        let slices = storage.multi_get_column_blocks_pinned(&keys, attrs.len() == 1)?;
+        // Emit keys in sorted `(seg, attr, block)` order so RocksDB uses its sorted multi-get path.
+        let mut keys: Vec<(SegmentId, AttrId, u32)> = Vec::with_capacity(key_count);
+        let single_attr = attrs.len() == 1;
+        let mut slice_indices = if single_attr {
+            Vec::new()
+        } else {
+            vec![0usize; key_count]
+        };
+        if single_attr {
+            let attr = attrs[0];
+            for &(seg, block, _) in &blocks {
+                keys.push((seg, attr, block));
+            }
+        } else {
+            let mut seg_start = 0usize;
+            while seg_start < blocks.len() {
+                let seg = blocks[seg_start].0;
+                let mut seg_end = seg_start + 1;
+                while seg_end < blocks.len() && blocks[seg_end].0 == seg {
+                    seg_end += 1;
+                }
+                for (ai, &attr) in attrs.iter().enumerate() {
+                    for (bi, &(block_seg, block_idx, _)) in blocks
+                        .iter()
+                        .enumerate()
+                        .take(seg_end)
+                        .skip(seg_start)
+                    {
+                        debug_assert_eq!(block_seg, seg);
+                        let idx = bi * attrs.len() + ai;
+                        slice_indices[idx] = keys.len();
+                        keys.push((seg, attr, block_idx));
+                    }
+                }
+                seg_start = seg_end;
+            }
+        }
+        let slices = storage.multi_get_column_blocks_pinned(&keys, true)?;
         let mut matches = vec![None; rows.len()];
         let mut views: Vec<Option<ColumnBlockView<'_>>> = vec![None; attrs.len()];
         let mut dicts: Vec<Option<Arc<ColumnDict>>> = vec![None; attrs.len()];
@@ -171,7 +209,11 @@ impl<'a> ColumnFilter<'a> {
             {
                 let slice_start = bi * attrs.len();
                 for (ai, view) in views.iter_mut().enumerate() {
-                    let slice = &slices[slice_start + ai];
+                    let slice = if single_attr {
+                        &slices[bi]
+                    } else {
+                        &slices[slice_indices[slice_start + ai]]
+                    };
                     *view = slice
                         .as_ref()
                         .map(|s| ColumnBlockView::parse(s))
@@ -184,7 +226,8 @@ impl<'a> ColumnFilter<'a> {
                     let s = rows[i].slot() as usize;
                     mask[s >> 6] |= 1u64 << (s & 63);
                 }
-                let matched = resolved.eval_block_mask(&views, mask)?;
+                let matched =
+                    resolved.eval_block_mask(&views, mask, self.compiled.simd_tier)?;
                 for i in indices.clone() {
                     let s = rows[i].slot() as usize;
                     matches[i] = Some(((matched[s >> 6] >> (s & 63)) & 1) != 0);
@@ -209,7 +252,7 @@ fn code_bitset(len: usize, codes: impl IntoIterator<Item = u32>) -> Vec<u64> {
 }
 
 /// Pre-normalized right-hand side of a compiled column predicate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum ColRhs {
     Bool(bool),
     Int(i64),
@@ -538,12 +581,1012 @@ fn eval_slot_mask(cand: [u64; 4], mut f: impl FnMut(u8) -> bool) -> [u64; 4] {
     out
 }
 
+#[inline]
+fn active_mask(view: &ColumnBlockView<'_>, cand: [u64; 4]) -> [u64; 4] {
+    let p = view.present_mask();
+    [
+        p[0] & cand[0],
+        p[1] & cand[1],
+        p[2] & cand[2],
+        p[3] & cand[3],
+    ]
+}
+
+/// Where a comparison operand falls relative to a frame-of-reference block's encoded range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForTarget {
+    /// Operand is strictly below the block base, so every stored value is greater.
+    Below,
+    /// Operand is strictly above the largest representable delta, so every value is smaller.
+    Above,
+    /// Operand lies inside the encoded range; the payload is this unsigned delta.
+    Delta(u64),
+}
+
+#[inline]
+fn signed_for_target(base: i64, width_max: u64, value: i64) -> ForTarget {
+    let base_i = base as i128;
+    let value_i = value as i128;
+    if value_i < base_i {
+        ForTarget::Below
+    } else if value_i > base_i + width_max as i128 {
+        ForTarget::Above
+    } else {
+        ForTarget::Delta((value_i - base_i) as u64)
+    }
+}
+
+#[inline]
+fn unsigned_for_target(base: u64, width_max: u64, value: u64) -> ForTarget {
+    let base_i = base as u128;
+    let value_i = value as u128;
+    if value_i < base_i {
+        ForTarget::Below
+    } else if value_i > base_i + width_max as u128 {
+        ForTarget::Above
+    } else {
+        ForTarget::Delta((value_i - base_i) as u64)
+    }
+}
+
+#[inline]
+fn int_for_no_wrap(base: i64, width_max: u64) -> bool {
+    (base as i128) + (width_max as i128) <= i64::MAX as i128
+}
+
+#[inline]
+fn uint_for_no_wrap(base: u64, width_max: u64) -> bool {
+    (base as u128) + (width_max as u128) <= u64::MAX as u128
+}
+
+#[inline]
+fn for_cmp_short(target: ForTarget, op: CmpOp) -> Option<bool> {
+    match target {
+        ForTarget::Below => Some(matches!(op, CmpOp::Gt | CmpOp::Gte)),
+        ForTarget::Above => Some(matches!(op, CmpOp::Lt | CmpOp::Lte)),
+        ForTarget::Delta(_) => None,
+    }
+}
+
+#[inline]
+fn rhs_eq_view(view: &ColumnBlockView<'_>, slot: u8, rhs: &ColRhs) -> bool {
+    match rhs {
+        ColRhs::Bool(r) => view.get_bool(slot) == Some(*r),
+        ColRhs::Int(r) => view.get_i64(slot) == Some(*r),
+        ColRhs::Uint(r) => view.get_u64(slot) == Some(*r),
+        ColRhs::Float(r) => view
+            .get_f64(slot)
+            .is_some_and(|v| !v.is_nan() && !r.is_nan() && v == *r),
+        ColRhs::Str(r) => !view.is_fsst() && view.get_str(slot) == Some(r.as_slice()),
+    }
+}
+
+fn eval_plain_in_scalar(
+    view: Option<&ColumnBlockView<'_>>,
+    vals: &[ColRhs],
+    cand: [u64; 4],
+) -> [u64; 4] {
+    let Some(view) = view else {
+        return [0; 4];
+    };
+    eval_slot_mask(cand, |slot| {
+        vals.iter().any(|rhs| rhs_eq_view(view, slot, rhs))
+    })
+}
+
+fn eval_int_eq(
+    view: &ColumnBlockView<'_>,
+    value: i64,
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let Some(values) = view.int_values() else {
+        return [0; 4];
+    };
+    let active = active_mask(view, cand);
+    if active == [0; 4] {
+        return [0; 4];
+    }
+    match values {
+        IntBlockValues::Empty => [0; 4],
+        IntBlockValues::Const(base) => {
+            if base == value {
+                active
+            } else {
+                [0; 4]
+            }
+        }
+        IntBlockValues::ForU8 { base, deltas } => {
+            if !int_for_no_wrap(base, u8::MAX as u64) {
+                return eval_slot_mask(cand, |slot| view.get_i64(slot) == Some(value));
+            }
+            match signed_for_target(base, u8::MAX as u64, value) {
+                ForTarget::Delta(d) => column_simd::eq_u8(tier, deltas, active, d as u8),
+                _ => [0; 4],
+            }
+        }
+        IntBlockValues::ForU16 { base, deltas } => {
+            if !int_for_no_wrap(base, u16::MAX as u64) {
+                return eval_slot_mask(cand, |slot| view.get_i64(slot) == Some(value));
+            }
+            match signed_for_target(base, u16::MAX as u64, value) {
+                ForTarget::Delta(d) => column_simd::eq_u16(tier, deltas, active, d as u16),
+                _ => [0; 4],
+            }
+        }
+        IntBlockValues::ForU32 { base, deltas } => {
+            if !int_for_no_wrap(base, u32::MAX as u64) {
+                return eval_slot_mask(cand, |slot| view.get_i64(slot) == Some(value));
+            }
+            match signed_for_target(base, u32::MAX as u64, value) {
+                ForTarget::Delta(d) => column_simd::eq_u32(tier, deltas, active, d as u32),
+                _ => [0; 4],
+            }
+        }
+        IntBlockValues::Full(bytes) => column_simd::eq_i64(tier, bytes, active, value),
+    }
+}
+
+fn eval_int_cmp(
+    view: &ColumnBlockView<'_>,
+    value: i64,
+    op: CmpOp,
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let Some(values) = view.int_values() else {
+        return [0; 4];
+    };
+    let active = active_mask(view, cand);
+    if active == [0; 4] {
+        return [0; 4];
+    }
+    match values {
+        IntBlockValues::Empty => [0; 4],
+        IntBlockValues::Const(base) => {
+            if cmp_matches(base.cmp(&value), op) {
+                active
+            } else {
+                [0; 4]
+            }
+        }
+        IntBlockValues::ForU8 { base, deltas } => {
+            if !int_for_no_wrap(base, u8::MAX as u64) {
+                return eval_slot_mask(cand, |slot| {
+                    view.get_i64(slot)
+                        .is_some_and(|v| cmp_matches(v.cmp(&value), op))
+                });
+            }
+            match signed_for_target(base, u8::MAX as u64, value) {
+                ForTarget::Delta(d) => {
+                    column_simd::cmp_u8(tier, deltas, active, op, d as u8)
+                }
+                target => {
+                    let known = for_cmp_short(target, op).unwrap_or(false);
+                    if known { active } else { [0; 4] }
+                }
+            }
+        }
+        IntBlockValues::ForU16 { base, deltas } => {
+            if !int_for_no_wrap(base, u16::MAX as u64) {
+                return eval_slot_mask(cand, |slot| {
+                    view.get_i64(slot)
+                        .is_some_and(|v| cmp_matches(v.cmp(&value), op))
+                });
+            }
+            match signed_for_target(base, u16::MAX as u64, value) {
+                ForTarget::Delta(d) => {
+                    column_simd::cmp_u16(tier, deltas, active, op, d as u16)
+                }
+                target => {
+                    let known = for_cmp_short(target, op).unwrap_or(false);
+                    if known { active } else { [0; 4] }
+                }
+            }
+        }
+        IntBlockValues::ForU32 { base, deltas } => {
+            if !int_for_no_wrap(base, u32::MAX as u64) {
+                return eval_slot_mask(cand, |slot| {
+                    view.get_i64(slot)
+                        .is_some_and(|v| cmp_matches(v.cmp(&value), op))
+                });
+            }
+            match signed_for_target(base, u32::MAX as u64, value) {
+                ForTarget::Delta(d) => {
+                    column_simd::cmp_u32(tier, deltas, active, op, d as u32)
+                }
+                target => {
+                    let known = for_cmp_short(target, op).unwrap_or(false);
+                    if known { active } else { [0; 4] }
+                }
+            }
+        }
+        IntBlockValues::Full(bytes) => column_simd::cmp_i64(tier, bytes, active, op, value),
+    }
+}
+
+fn eval_int_in(
+    view: &ColumnBlockView<'_>,
+    vals: &[ColRhs],
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let Some(values) = view.int_values() else {
+        return [0; 4];
+    };
+    let active = active_mask(view, cand);
+    if active == [0; 4] {
+        return [0; 4];
+    }
+    match values {
+        IntBlockValues::Empty => [0; 4],
+        IntBlockValues::Const(base) => {
+            if vals
+                .iter()
+                .any(|rhs| matches!(rhs, ColRhs::Int(v) if *v == base))
+            {
+                active
+            } else {
+                [0; 4]
+            }
+        }
+        IntBlockValues::ForU8 { base, deltas } => {
+            if !int_for_no_wrap(base, u8::MAX as u64) {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            let mut small = [0u8; 8];
+            let mut small_len = 0usize;
+            let mut big = false;
+            let mut lut = [0u64; 4];
+            let mut any = false;
+            for rhs in vals {
+                let ColRhs::Int(v) = rhs else { continue };
+                let ForTarget::Delta(d) = signed_for_target(base, u8::MAX as u64, *v) else {
+                    continue;
+                };
+                let d = d as u8;
+                let word = (d >> 6) as usize;
+                let bit = 1u64 << (d & 63);
+                if lut[word] & bit != 0 {
+                    continue;
+                }
+                lut[word] |= bit;
+                any = true;
+                if !big {
+                    if small_len < small.len() {
+                        small[small_len] = d;
+                        small_len += 1;
+                    } else {
+                        big = true;
+                    }
+                }
+            }
+            if !any {
+                return [0; 4];
+            }
+            if !big {
+                return column_simd::in_u8(tier, deltas, active, &small[..small_len]);
+            }
+            let mut out = [0u64; 4];
+            for_each_set_bit_256(&active, |slot| {
+                let d = deltas[slot as usize] as usize;
+                if (lut[d >> 6] >> (d & 63)) & 1 != 0 {
+                    let s = slot as usize;
+                    out[s >> 6] |= 1u64 << (s & 63);
+                }
+            });
+            out
+        }
+        IntBlockValues::ForU16 { base, deltas } => {
+            if !int_for_no_wrap(base, u16::MAX as u64) {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            let mut small = [0u16; 8];
+            let mut small_len = 0usize;
+            let mut big = false;
+            for rhs in vals {
+                let ColRhs::Int(v) = rhs else { continue };
+                let ForTarget::Delta(d) = signed_for_target(base, u16::MAX as u64, *v) else {
+                    continue;
+                };
+                let d = d as u16;
+                if small[..small_len].contains(&d) {
+                    continue;
+                }
+                if small_len < small.len() {
+                    small[small_len] = d;
+                    small_len += 1;
+                } else {
+                    big = true;
+                    break;
+                }
+            }
+            if small_len == 0 {
+                return [0; 4];
+            }
+            if big {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            column_simd::in_u16(tier, deltas, active, &small[..small_len])
+        }
+        IntBlockValues::ForU32 { base, deltas } => {
+            if !int_for_no_wrap(base, u32::MAX as u64) {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            let mut small = [0u32; 8];
+            let mut small_len = 0usize;
+            let mut big = false;
+            for rhs in vals {
+                let ColRhs::Int(v) = rhs else { continue };
+                let ForTarget::Delta(d) = signed_for_target(base, u32::MAX as u64, *v) else {
+                    continue;
+                };
+                let d = d as u32;
+                if small[..small_len].contains(&d) {
+                    continue;
+                }
+                if small_len < small.len() {
+                    small[small_len] = d;
+                    small_len += 1;
+                } else {
+                    big = true;
+                    break;
+                }
+            }
+            if small_len == 0 {
+                return [0; 4];
+            }
+            if big {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            column_simd::in_u32(tier, deltas, active, &small[..small_len])
+        }
+        IntBlockValues::Full(bytes) => {
+            let mut targets = [0i64; 4];
+            let mut n = 0usize;
+            let mut big = false;
+            for rhs in vals {
+                let ColRhs::Int(v) = rhs else { continue };
+                if targets[..n].contains(v) {
+                    continue;
+                }
+                if n < targets.len() {
+                    targets[n] = *v;
+                    n += 1;
+                } else {
+                    big = true;
+                    break;
+                }
+            }
+            if n == 0 {
+                return [0; 4];
+            }
+            if big {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            column_simd::in_i64(tier, bytes, active, &targets[..n])
+        }
+    }
+}
+
+fn eval_uint_eq(
+    view: &ColumnBlockView<'_>,
+    value: u64,
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let Some(values) = view.uint_values() else {
+        return [0; 4];
+    };
+    let active = active_mask(view, cand);
+    if active == [0; 4] {
+        return [0; 4];
+    }
+    match values {
+        UintBlockValues::Empty => [0; 4],
+        UintBlockValues::Const(base) => {
+            if base == value {
+                active
+            } else {
+                [0; 4]
+            }
+        }
+        UintBlockValues::ForU8 { base, deltas } => {
+            if !uint_for_no_wrap(base, u8::MAX as u64) {
+                return eval_slot_mask(cand, |slot| view.get_u64(slot) == Some(value));
+            }
+            match unsigned_for_target(base, u8::MAX as u64, value) {
+                ForTarget::Delta(d) => column_simd::eq_u8(tier, deltas, active, d as u8),
+                _ => [0; 4],
+            }
+        }
+        UintBlockValues::ForU16 { base, deltas } => {
+            if !uint_for_no_wrap(base, u16::MAX as u64) {
+                return eval_slot_mask(cand, |slot| view.get_u64(slot) == Some(value));
+            }
+            match unsigned_for_target(base, u16::MAX as u64, value) {
+                ForTarget::Delta(d) => column_simd::eq_u16(tier, deltas, active, d as u16),
+                _ => [0; 4],
+            }
+        }
+        UintBlockValues::ForU32 { base, deltas } => {
+            if !uint_for_no_wrap(base, u32::MAX as u64) {
+                return eval_slot_mask(cand, |slot| view.get_u64(slot) == Some(value));
+            }
+            match unsigned_for_target(base, u32::MAX as u64, value) {
+                ForTarget::Delta(d) => column_simd::eq_u32(tier, deltas, active, d as u32),
+                _ => [0; 4],
+            }
+        }
+        UintBlockValues::Full(bytes) => column_simd::eq_u64(tier, bytes, active, value),
+    }
+}
+
+fn eval_uint_cmp(
+    view: &ColumnBlockView<'_>,
+    value: u64,
+    op: CmpOp,
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let Some(values) = view.uint_values() else {
+        return [0; 4];
+    };
+    let active = active_mask(view, cand);
+    if active == [0; 4] {
+        return [0; 4];
+    }
+    match values {
+        UintBlockValues::Empty => [0; 4],
+        UintBlockValues::Const(base) => {
+            if cmp_matches(base.cmp(&value), op) {
+                active
+            } else {
+                [0; 4]
+            }
+        }
+        UintBlockValues::ForU8 { base, deltas } => {
+            if !uint_for_no_wrap(base, u8::MAX as u64) {
+                return eval_slot_mask(cand, |slot| {
+                    view.get_u64(slot)
+                        .is_some_and(|v| cmp_matches(v.cmp(&value), op))
+                });
+            }
+            match unsigned_for_target(base, u8::MAX as u64, value) {
+                ForTarget::Delta(d) => {
+                    column_simd::cmp_u8(tier, deltas, active, op, d as u8)
+                }
+                target => {
+                    let known = for_cmp_short(target, op).unwrap_or(false);
+                    if known { active } else { [0; 4] }
+                }
+            }
+        }
+        UintBlockValues::ForU16 { base, deltas } => {
+            if !uint_for_no_wrap(base, u16::MAX as u64) {
+                return eval_slot_mask(cand, |slot| {
+                    view.get_u64(slot)
+                        .is_some_and(|v| cmp_matches(v.cmp(&value), op))
+                });
+            }
+            match unsigned_for_target(base, u16::MAX as u64, value) {
+                ForTarget::Delta(d) => {
+                    column_simd::cmp_u16(tier, deltas, active, op, d as u16)
+                }
+                target => {
+                    let known = for_cmp_short(target, op).unwrap_or(false);
+                    if known { active } else { [0; 4] }
+                }
+            }
+        }
+        UintBlockValues::ForU32 { base, deltas } => {
+            if !uint_for_no_wrap(base, u32::MAX as u64) {
+                return eval_slot_mask(cand, |slot| {
+                    view.get_u64(slot)
+                        .is_some_and(|v| cmp_matches(v.cmp(&value), op))
+                });
+            }
+            match unsigned_for_target(base, u32::MAX as u64, value) {
+                ForTarget::Delta(d) => {
+                    column_simd::cmp_u32(tier, deltas, active, op, d as u32)
+                }
+                target => {
+                    let known = for_cmp_short(target, op).unwrap_or(false);
+                    if known { active } else { [0; 4] }
+                }
+            }
+        }
+        UintBlockValues::Full(bytes) => column_simd::cmp_u64(tier, bytes, active, op, value),
+    }
+}
+
+fn eval_uint_in(
+    view: &ColumnBlockView<'_>,
+    vals: &[ColRhs],
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let Some(values) = view.uint_values() else {
+        return [0; 4];
+    };
+    let active = active_mask(view, cand);
+    if active == [0; 4] {
+        return [0; 4];
+    }
+    match values {
+        UintBlockValues::Empty => [0; 4],
+        UintBlockValues::Const(base) => {
+            if vals
+                .iter()
+                .any(|rhs| matches!(rhs, ColRhs::Uint(v) if *v == base))
+            {
+                active
+            } else {
+                [0; 4]
+            }
+        }
+        UintBlockValues::ForU8 { base, deltas } => {
+            if !uint_for_no_wrap(base, u8::MAX as u64) {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            let mut small = [0u8; 8];
+            let mut small_len = 0usize;
+            let mut big = false;
+            let mut lut = [0u64; 4];
+            let mut any = false;
+            for rhs in vals {
+                let ColRhs::Uint(v) = rhs else { continue };
+                let ForTarget::Delta(d) = unsigned_for_target(base, u8::MAX as u64, *v) else {
+                    continue;
+                };
+                let d = d as u8;
+                let word = (d >> 6) as usize;
+                let bit = 1u64 << (d & 63);
+                if lut[word] & bit != 0 {
+                    continue;
+                }
+                lut[word] |= bit;
+                any = true;
+                if !big {
+                    if small_len < small.len() {
+                        small[small_len] = d;
+                        small_len += 1;
+                    } else {
+                        big = true;
+                    }
+                }
+            }
+            if !any {
+                return [0; 4];
+            }
+            if !big {
+                return column_simd::in_u8(tier, deltas, active, &small[..small_len]);
+            }
+            let mut out = [0u64; 4];
+            for_each_set_bit_256(&active, |slot| {
+                let d = deltas[slot as usize] as usize;
+                if (lut[d >> 6] >> (d & 63)) & 1 != 0 {
+                    let s = slot as usize;
+                    out[s >> 6] |= 1u64 << (s & 63);
+                }
+            });
+            out
+        }
+        UintBlockValues::ForU16 { base, deltas } => {
+            if !uint_for_no_wrap(base, u16::MAX as u64) {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            let mut small = [0u16; 8];
+            let mut small_len = 0usize;
+            let mut big = false;
+            for rhs in vals {
+                let ColRhs::Uint(v) = rhs else { continue };
+                let ForTarget::Delta(d) = unsigned_for_target(base, u16::MAX as u64, *v) else {
+                    continue;
+                };
+                let d = d as u16;
+                if small[..small_len].contains(&d) {
+                    continue;
+                }
+                if small_len < small.len() {
+                    small[small_len] = d;
+                    small_len += 1;
+                } else {
+                    big = true;
+                    break;
+                }
+            }
+            if small_len == 0 {
+                return [0; 4];
+            }
+            if big {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            column_simd::in_u16(tier, deltas, active, &small[..small_len])
+        }
+        UintBlockValues::ForU32 { base, deltas } => {
+            if !uint_for_no_wrap(base, u32::MAX as u64) {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            let mut small = [0u32; 8];
+            let mut small_len = 0usize;
+            let mut big = false;
+            for rhs in vals {
+                let ColRhs::Uint(v) = rhs else { continue };
+                let ForTarget::Delta(d) = unsigned_for_target(base, u32::MAX as u64, *v) else {
+                    continue;
+                };
+                let d = d as u32;
+                if small[..small_len].contains(&d) {
+                    continue;
+                }
+                if small_len < small.len() {
+                    small[small_len] = d;
+                    small_len += 1;
+                } else {
+                    big = true;
+                    break;
+                }
+            }
+            if small_len == 0 {
+                return [0; 4];
+            }
+            if big {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            column_simd::in_u32(tier, deltas, active, &small[..small_len])
+        }
+        UintBlockValues::Full(bytes) => {
+            let mut targets = [0u64; 4];
+            let mut n = 0usize;
+            let mut big = false;
+            for rhs in vals {
+                let ColRhs::Uint(v) = rhs else { continue };
+                if targets[..n].contains(v) {
+                    continue;
+                }
+                if n < targets.len() {
+                    targets[n] = *v;
+                    n += 1;
+                } else {
+                    big = true;
+                    break;
+                }
+            }
+            if n == 0 {
+                return [0; 4];
+            }
+            if big {
+                return eval_plain_in_scalar(Some(view), vals, cand);
+            }
+            column_simd::in_u64(tier, bytes, active, &targets[..n])
+        }
+    }
+}
+
+fn eval_float_eq(
+    view: &ColumnBlockView<'_>,
+    value: f64,
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    if value.is_nan() {
+        return [0; 4];
+    }
+    let Some(bytes) = view.float_bytes() else {
+        return [0; 4];
+    };
+    let active = active_mask(view, cand);
+    column_simd::eq_f64(tier, bytes, active, value)
+}
+
+fn eval_float_cmp(
+    view: &ColumnBlockView<'_>,
+    value: f64,
+    op: CmpOp,
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    if value.is_nan() {
+        return [0; 4];
+    }
+    let Some(bytes) = view.float_bytes() else {
+        return [0; 4];
+    };
+    let active = active_mask(view, cand);
+    column_simd::cmp_f64(tier, bytes, active, op, value)
+}
+
+fn eval_float_in(
+    view: &ColumnBlockView<'_>,
+    vals: &[ColRhs],
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let Some(bytes) = view.float_bytes() else {
+        return [0; 4];
+    };
+    let mut targets = [0.0f64; 4];
+    let mut n = 0usize;
+    let mut big = false;
+    for rhs in vals {
+        let ColRhs::Float(v) = rhs else { continue };
+        if v.is_nan() {
+            continue;
+        }
+        if targets[..n].contains(v) {
+            continue;
+        }
+        if n < targets.len() {
+            targets[n] = *v;
+            n += 1;
+        } else {
+            big = true;
+            break;
+        }
+    }
+    if n == 0 {
+        return [0; 4];
+    }
+    if big {
+        return eval_plain_in_scalar(Some(view), vals, cand);
+    }
+    let active = active_mask(view, cand);
+    column_simd::in_f64(tier, bytes, active, &targets[..n])
+}
+
+fn eval_plain_eq(
+    view: Option<&ColumnBlockView<'_>>,
+    rhs: &ColRhs,
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let Some(view) = view else {
+        return [0; 4];
+    };
+    match rhs {
+        ColRhs::Bool(r) => {
+            let Some(values) = view.bool_values_mask() else {
+                return [0; 4];
+            };
+            let active = active_mask(view, cand);
+            let mut out = [0u64; 4];
+            for w in 0..4 {
+                let m = if *r { values[w] } else { !values[w] };
+                out[w] = active[w] & m;
+            }
+            out
+        }
+        ColRhs::Int(r) => eval_int_eq(view, *r, cand, tier),
+        ColRhs::Uint(r) => eval_uint_eq(view, *r, cand, tier),
+        ColRhs::Float(r) => eval_float_eq(view, *r, cand, tier),
+        ColRhs::Str(_) => eval_slot_mask(cand, |slot| rhs_eq_view(view, slot, rhs)),
+    }
+}
+
+fn eval_plain_in(
+    view: Option<&ColumnBlockView<'_>>,
+    vals: &[ColRhs],
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let Some(view) = view else {
+        return [0; 4];
+    };
+    let Some(first) = vals.first() else {
+        return [0; 4];
+    };
+    match first {
+        ColRhs::Bool(_) => {
+            let Some(values) = view.bool_values_mask() else {
+                return [0; 4];
+            };
+            let mut has_true = false;
+            let mut has_false = false;
+            for rhs in vals {
+                match rhs {
+                    ColRhs::Bool(true) => has_true = true,
+                    ColRhs::Bool(false) => has_false = true,
+                    _ => {}
+                }
+            }
+            let active = active_mask(view, cand);
+            let mut out = [0u64; 4];
+            for w in 0..4 {
+                let mut m = 0u64;
+                if has_true {
+                    m |= values[w];
+                }
+                if has_false {
+                    m |= !values[w];
+                }
+                out[w] = active[w] & m;
+            }
+            out
+        }
+        ColRhs::Int(_) => eval_int_in(view, vals, cand, tier),
+        ColRhs::Uint(_) => eval_uint_in(view, vals, cand, tier),
+        ColRhs::Float(_) => eval_float_in(view, vals, cand, tier),
+        ColRhs::Str(_) => eval_plain_in_scalar(Some(view), vals, cand),
+    }
+}
+
+fn eval_plain_cmp(
+    view: Option<&ColumnBlockView<'_>>,
+    rhs: &ColRhs,
+    op: CmpOp,
+    cand: [u64; 4],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let Some(view) = view else {
+        return [0; 4];
+    };
+    match rhs {
+        ColRhs::Int(r) => eval_int_cmp(view, *r, op, cand, tier),
+        ColRhs::Uint(r) => eval_uint_cmp(view, *r, op, cand, tier),
+        ColRhs::Float(r) => eval_float_cmp(view, *r, op, cand, tier),
+        ColRhs::Bool(_) => [0; 4],
+        ColRhs::Str(r) => {
+            if view.is_fsst() {
+                [0; 4]
+            } else {
+                eval_slot_mask(cand, |slot| {
+                    view.get_str(slot)
+                        .is_some_and(|value| cmp_matches(value.cmp(r.as_slice()), op))
+                })
+            }
+        }
+    }
+}
+
+fn eval_dict_eq_mask(
+    codes: DictBlockCodes<'_>,
+    view: &ColumnBlockView<'_>,
+    cand: [u64; 4],
+    code: u32,
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let active = active_mask(view, cand);
+    if active == [0; 4] {
+        return [0; 4];
+    }
+    match codes {
+        DictBlockCodes::Empty => [0; 4],
+        DictBlockCodes::Const(c) => {
+            if c == code {
+                active
+            } else {
+                [0; 4]
+            }
+        }
+        DictBlockCodes::U8(bytes) => match u8::try_from(code) {
+            Ok(c) => column_simd::eq_u8(tier, bytes, active, c),
+            Err(_) => [0; 4],
+        },
+        DictBlockCodes::U16(bytes) => match u16::try_from(code) {
+            Ok(c) => column_simd::eq_u16(tier, bytes, active, c),
+            Err(_) => [0; 4],
+        },
+        DictBlockCodes::U32(bytes) => column_simd::eq_u32(tier, bytes, active, code),
+    }
+}
+
+fn eval_dict_range_mask(
+    codes: DictBlockCodes<'_>,
+    view: &ColumnBlockView<'_>,
+    cand: [u64; 4],
+    range: &Range<u32>,
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let active = active_mask(view, cand);
+    if active == [0; 4] || range.is_empty() {
+        return [0; 4];
+    }
+    match codes {
+        DictBlockCodes::Empty => [0; 4],
+        DictBlockCodes::Const(c) => {
+            if range.contains(&c) {
+                active
+            } else {
+                [0; 4]
+            }
+        }
+        DictBlockCodes::U8(bytes) => {
+            if range.start > u8::MAX as u32 {
+                return [0; 4];
+            }
+            let end = range.end.min(u8::MAX as u32 + 1);
+            let hi = (end - 1) as u8;
+            column_simd::range_u8(tier, bytes, active, range.start as u8, hi)
+        }
+        DictBlockCodes::U16(bytes) => {
+            if range.start > u16::MAX as u32 {
+                return [0; 4];
+            }
+            let end = range.end.min(u16::MAX as u32 + 1);
+            let hi = (end - 1) as u16;
+            column_simd::range_u16(tier, bytes, active, range.start as u16, hi)
+        }
+        DictBlockCodes::U32(bytes) => {
+            let hi = range.end - 1;
+            column_simd::range_u32(tier, bytes, active, range.start, hi)
+        }
+    }
+}
+
+fn eval_dict_in_mask(
+    codes: DictBlockCodes<'_>,
+    view: &ColumnBlockView<'_>,
+    cand: [u64; 4],
+    code_list: &[u32],
+    tier: ColumnSimdTier,
+) -> [u64; 4] {
+    let active = active_mask(view, cand);
+    if active == [0; 4] || code_list.is_empty() {
+        return [0; 4];
+    }
+    match codes {
+        DictBlockCodes::Empty => [0; 4],
+        DictBlockCodes::Const(c) => {
+            if code_list.contains(&c) {
+                active
+            } else {
+                [0; 4]
+            }
+        }
+        DictBlockCodes::U8(bytes) => {
+            let mut buf = [0u8; 8];
+            let mut n = 0usize;
+            for &code in code_list {
+                if let Ok(c) = u8::try_from(code)
+                    && !buf[..n].contains(&c)
+                {
+                    if n == buf.len() {
+                        return eval_dict_codes_mask(codes, view, cand, |c| {
+                            code_list.contains(&c)
+                        });
+                    }
+                    buf[n] = c;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return [0; 4];
+            }
+            column_simd::in_u8(tier, bytes, active, &buf[..n])
+        }
+        DictBlockCodes::U16(bytes) => {
+            let mut buf = [0u16; 8];
+            let mut n = 0usize;
+            for &code in code_list {
+                if let Ok(c) = u16::try_from(code)
+                    && !buf[..n].contains(&c)
+                {
+                    if n == buf.len() {
+                        return eval_dict_codes_mask(codes, view, cand, |c| {
+                            code_list.contains(&c)
+                        });
+                    }
+                    buf[n] = c;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return [0; 4];
+            }
+            column_simd::in_u16(tier, bytes, active, &buf[..n])
+        }
+        DictBlockCodes::U32(bytes) => column_simd::in_u32(tier, bytes, active, code_list),
+    }
+}
+
 impl ResolvedPredicate<'_, '_> {
     fn eval_eq_str_mask(
         &self,
         view: &ColumnBlockView<'_>,
         r: &StrResolved<'_, '_>,
         cand: [u64; 4],
+        tier: ColumnSimdTier,
     ) -> [u64; 4] {
         if view.is_fsst() {
             // Compressed-byte equality: compare the stored slice against the literal
@@ -579,7 +1622,7 @@ impl ResolvedPredicate<'_, '_> {
             let Some(codes) = view.dict_codes() else {
                 return [0; 4];
             };
-            eval_dict_codes_mask(codes, view, cand, |c| c == code)
+            eval_dict_eq_mask(codes, view, cand, code, tier)
         } else {
             let view = *view;
             eval_slot_mask(cand, |slot| view.get_str(slot) == Some(r.raw))
@@ -591,6 +1634,7 @@ impl ResolvedPredicate<'_, '_> {
         &self,
         views: &[Option<ColumnBlockView<'_>>],
         cand: [u64; 4],
+        tier: ColumnSimdTier,
     ) -> Result<[u64; 4]> {
         if cand == [0; 4] {
             return Ok(cand);
@@ -601,7 +1645,7 @@ impl ResolvedPredicate<'_, '_> {
             Self::And(children) => {
                 let mut out = cand;
                 for child in children {
-                    out = child.eval_block_mask(views, out)?;
+                    out = child.eval_block_mask(views, out, tier)?;
                     if out == [0; 4] {
                         break;
                     }
@@ -612,7 +1656,7 @@ impl ResolvedPredicate<'_, '_> {
                 let mut remaining = cand;
                 let mut out = [0u64; 4];
                 for child in children {
-                    let m = child.eval_block_mask(views, remaining)?;
+                    let m = child.eval_block_mask(views, remaining, tier)?;
                     for i in 0..4 {
                         out[i] |= m[i];
                         remaining[i] &= !m[i];
@@ -623,7 +1667,10 @@ impl ResolvedPredicate<'_, '_> {
                 }
                 Ok(out)
             }
-            Self::Not(child) => Ok(mask_not(child.eval_block_mask(views, cand)?, cand)),
+            Self::Not(child) => Ok(mask_not(
+                child.eval_block_mask(views, cand, tier)?,
+                cand,
+            )),
             Self::IsNull(idx) => match view_at(views, *idx) {
                 None => Ok(cand),
                 Some(view) => {
@@ -643,29 +1690,28 @@ impl ResolvedPredicate<'_, '_> {
                     Ok([p[0] & cand[0], p[1] & cand[1], p[2] & cand[2], p[3] & cand[3]])
                 }
             },
-            Self::EqPlain(idx, rhs) => {
-                Ok(eval_slot_mask(cand, |slot| rhs_eq(views, *idx, slot, rhs)))
-            }
+            Self::EqPlain(idx, rhs) => Ok(eval_plain_eq(view_at(views, *idx), rhs, cand, tier)),
             Self::NotEqPlain(idx, rhs) => {
-                Ok(eval_slot_mask(cand, |slot| !rhs_eq(views, *idx, slot, rhs)))
+                let eq = eval_plain_eq(view_at(views, *idx), rhs, cand, tier);
+                Ok(mask_not(eq, cand))
             }
-            Self::InPlain(idx, vals) => Ok(eval_slot_mask(cand, |slot| {
-                vals.iter().any(|rhs| rhs_eq(views, *idx, slot, rhs))
-            })),
-            Self::CmpPlain(idx, op, rhs) => Ok(eval_slot_mask(cand, |slot| {
-                rhs_cmp(views, *idx, slot, rhs).is_some_and(|ord| cmp_matches(ord, *op))
-            })),
+            Self::InPlain(idx, vals) => {
+                Ok(eval_plain_in(view_at(views, *idx), vals, cand, tier))
+            }
+            Self::CmpPlain(idx, op, rhs) => {
+                Ok(eval_plain_cmp(view_at(views, *idx), rhs, *op, cand, tier))
+            }
             Self::EqStr(idx, r) => {
                 let Some(view) = view_at(views, *idx) else {
                     return Ok([0; 4]);
                 };
-                Ok(self.eval_eq_str_mask(view, r, cand))
+                Ok(self.eval_eq_str_mask(view, r, cand, tier))
             }
             Self::NotEqStr(idx, r) => {
                 let Some(view) = view_at(views, *idx) else {
                     return Ok(cand);
                 };
-                let eq = self.eval_eq_str_mask(view, r, cand);
+                let eq = self.eval_eq_str_mask(view, r, cand, tier);
                 Ok(mask_not(eq, cand))
             }
             Self::InStr(idx, r) => {
@@ -703,10 +1749,7 @@ impl ResolvedPredicate<'_, '_> {
                             bit_test(bits, code, r.dict_len)
                         }))
                     } else {
-                        let codes_list = &r.codes;
-                        Ok(eval_dict_codes_mask(codes, view, cand, |code| {
-                            codes_list.binary_search(&code).is_ok()
-                        }))
+                        Ok(eval_dict_in_mask(codes, view, cand, &r.codes, tier))
                     }
                 } else {
                     let view = *view;
@@ -729,21 +1772,12 @@ impl ResolvedPredicate<'_, '_> {
                             return Ok([0; 4]);
                         }
                         if range.start == 0 && range.end as usize == r.dict_len {
-                            let p = view.present_mask();
-                            return Ok([
-                                p[0] & cand[0],
-                                p[1] & cand[1],
-                                p[2] & cand[2],
-                                p[3] & cand[3],
-                            ]);
+                            return Ok(active_mask(view, cand));
                         }
                         let Some(codes) = view.dict_codes() else {
                             return Ok([0; 4]);
                         };
-                        let range = range.clone();
-                        return Ok(eval_dict_codes_mask(codes, view, cand, |code| {
-                            range.contains(&code)
-                        }));
+                        return Ok(eval_dict_range_mask(codes, view, cand, range, tier));
                     }
                     let Some(mask) = &r.code_mask else {
                         return Ok([0; 4]);
@@ -957,11 +1991,14 @@ fn compile_predicate(
                 return ColumnPredicate::False;
             };
             let has_null = values.iter().any(|v| matches!(v, ScalarValue::Null));
-            let normalized: Vec<ColRhs> = values
-                .iter()
-                .filter(|v| !matches!(v, ScalarValue::Null))
-                .filter_map(|v| normalize_rhs(v, ty))
-                .collect();
+            let mut normalized: Vec<ColRhs> = Vec::new();
+            for value in values.iter().filter(|v| !matches!(v, ScalarValue::Null)) {
+                if let Some(rhs) = normalize_rhs(value, ty)
+                    && !normalized.contains(&rhs)
+                {
+                    normalized.push(rhs);
+                }
+            }
             let pred = if has_null {
                 ColumnPredicate::Or(vec![
                     ColumnPredicate::IsNull(idx),
@@ -994,54 +2031,6 @@ fn compile_predicate(
             })
         }
         _ => ColumnPredicate::False,
-    }
-}
-
-#[inline]
-fn rhs_eq(views: &[Option<ColumnBlockView<'_>>], idx: usize, slot: u8, rhs: &ColRhs) -> bool {
-    let Some(view) = view_at(views, idx) else {
-        return false;
-    };
-    match rhs {
-        ColRhs::Bool(r) => view.get_bool(slot) == Some(*r),
-        ColRhs::Int(r) => view.get_i64(slot) == Some(*r),
-        ColRhs::Uint(r) => view.get_u64(slot) == Some(*r),
-        ColRhs::Float(r) => view
-            .get_f64(slot)
-            .is_some_and(|v| !v.is_nan() && !r.is_nan() && v == *r),
-        ColRhs::Str(r) => !view.is_fsst() && view.get_str(slot) == Some(r.as_slice()),
-    }
-}
-
-#[inline]
-fn rhs_cmp(
-    views: &[Option<ColumnBlockView<'_>>],
-    idx: usize,
-    slot: u8,
-    rhs: &ColRhs,
-) -> Option<std::cmp::Ordering> {
-    let view = view_at(views, idx)?;
-    match rhs {
-        ColRhs::Int(r) => view.get_i64(slot).map(|v| v.cmp(r)),
-        ColRhs::Uint(r) => view.get_u64(slot).map(|v| v.cmp(r)),
-        ColRhs::Float(r) => {
-            let v = view.get_f64(slot)?;
-            if v.is_nan() || r.is_nan() {
-                None
-            } else {
-                let vn = if v == 0.0 { 0.0 } else { v };
-                let rn = if *r == 0.0 { 0.0 } else { *r };
-                Some(vn.total_cmp(&rn))
-            }
-        }
-        ColRhs::Str(r) => {
-            if view.is_fsst() {
-                None
-            } else {
-                view.get_str(slot).map(|v| v.cmp(r.as_slice()))
-            }
-        }
-        ColRhs::Bool(_) => None,
     }
 }
 
@@ -1192,7 +2181,7 @@ pub(super) fn eval_column_filter_segment(
             ensure_dicts_present(&views, &dicts)?;
             ensure_fssts_present(&views, &fssts)?;
             let (blk, mask) = by_block[bi];
-            let matched = resolved.eval_block_mask(&views, mask)?;
+            let matched = resolved.eval_block_mask(&views, mask, compiled.simd_tier)?;
             if matched != [0; 4] {
                 append_block_mask(&mut out, blk, matched);
             }
@@ -1206,7 +2195,10 @@ pub(super) fn eval_column_filter_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AttributeType, Attributes, Collection, CollectionConfig, Document};
+    use crate::{
+        AttributeConfig, AttributeType, AttributeValue, Attributes, Collection, CollectionConfig,
+        Document, ScalarValue,
+    };
 
     #[test]
     fn candidate_filter_batches_blocks_and_leaves_open_rows_for_fallback() {
@@ -1265,5 +2257,376 @@ mod tests {
                 .unwrap(),
             None,
         );
+    }
+
+    #[test]
+    fn simd_float_block_handles_nan_and_signed_zero() {
+        let values = [
+            f64::NAN,
+            -0.0,
+            0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            1.0,
+            2.0,
+        ];
+        let mut builder = izzydb_storage::column::ColumnBlockBuilder::new(AttributeType::Float);
+        for (slot, &value) in values.iter().enumerate() {
+            builder
+                .set_attr_value(slot as u8, &AttributeValue::Float(value))
+                .unwrap();
+        }
+        let bytes = builder.encode();
+        let view = ColumnBlockView::parse(&bytes).unwrap();
+        let cand = [0xFFu64, 0, 0, 0];
+        let mask_of = |slots: &[u8]| {
+            slots.iter().fold([0u64; 4], |mut m, &slot| {
+                m[(slot >> 6) as usize] |= 1u64 << (slot & 63);
+                m
+            })
+        };
+        let tier = ColumnSimdTier::detect();
+        for tier in [ColumnSimdTier::Scalar, tier] {
+            assert_eq!(eval_float_eq(&view, 0.0, cand, tier), mask_of(&[1, 2]));
+            assert_eq!(eval_float_eq(&view, f64::NAN, cand, tier), [0; 4]);
+            assert_eq!(
+                mask_not(eval_float_eq(&view, 0.0, cand, tier), cand),
+                mask_of(&[0, 3, 4, 5, 6, 7])
+            );
+            assert_eq!(
+                eval_float_cmp(&view, 0.0, CmpOp::Lt, cand, tier),
+                mask_of(&[4, 5])
+            );
+            assert_eq!(
+                eval_float_cmp(&view, 0.0, CmpOp::Lte, cand, tier),
+                mask_of(&[1, 2, 4, 5])
+            );
+            assert_eq!(
+                eval_float_cmp(&view, 0.0, CmpOp::Gt, cand, tier),
+                mask_of(&[3, 6, 7])
+            );
+            assert_eq!(
+                eval_float_cmp(&view, 0.0, CmpOp::Gte, cand, tier),
+                mask_of(&[1, 2, 3, 6, 7])
+            );
+            assert_eq!(
+                eval_float_cmp(&view, f64::NAN, CmpOp::Lt, cand, tier),
+                [0; 4]
+            );
+            let in_vals = [ColRhs::Float(f64::NAN), ColRhs::Float(0.0), ColRhs::Float(1.0)];
+            assert_eq!(
+                eval_float_in(&view, &in_vals, cand, tier),
+                mask_of(&[1, 2, 6])
+            );
+            assert_eq!(
+                eval_float_in(&view, &[ColRhs::Float(f64::NAN)], cand, tier),
+                [0; 4]
+            );
+        }
+    }
+
+    #[test]
+    fn simd_column_filter_matches_oracle_across_types_nulls_and_masks() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CollectionConfig::without_vectors()
+            .with_seal_rows(1024)
+            .with_attribute("b", AttributeType::Bool, true)
+            .with_attribute("i8", AttributeType::Int, true)
+            .with_attribute("i16", AttributeType::Int, true)
+            .with_attribute("i32", AttributeType::Int, true)
+            .with_attribute("i64", AttributeType::Int, true)
+            .with_attribute("u8", AttributeType::Uint, true)
+            .with_attribute("u64", AttributeType::Uint, true)
+            .with_attribute("f", AttributeType::Float, true)
+            .with_attribute("raw", AttributeType::String, true)
+            .with_attribute_config(
+                AttributeConfig::new("dict", AttributeType::String)
+                    .filterable(true)
+                    .with_dictionary(true),
+            );
+        let mut collection = Collection::open(dir.path(), config).unwrap();
+        let cats = ["alpha", "beta", "gamma", "delta", "epsilon"];
+        let mut oracle_attrs = Vec::new();
+        let mut docs = Vec::with_capacity(512);
+        for i in 0..512u64 {
+            let mut a = Attributes::new();
+            if i % 9 != 0 {
+                a.insert("b".into(), (i % 3 == 0).into());
+            }
+            if i % 11 != 0 {
+                a.insert("i8".into(), (-128i64 + (i % 256) as i64).into());
+            }
+            if i % 13 != 0 {
+                let v = match i {
+                    1 => -30_000i64,
+                    2 => 35_535i64,
+                    _ => -30_000 + ((i * 257) % 40_000) as i64,
+                };
+                a.insert("i16".into(), v.into());
+            }
+            if i % 17 != 0 {
+                let v = match i {
+                    1 => -2_000_000_000i64,
+                    2 => 2_294_967_295i64,
+                    _ => -2_000_000_000 + ((i * 10_000_019) % 4_000_000_000) as i64,
+                };
+                a.insert("i32".into(), v.into());
+            }
+            if i % 19 != 0 {
+                let v = match i {
+                    1 => -5_000_000_000_000i64,
+                    2 => 5_000_000_000_000i64,
+                    _ => (i as i64 - 256) * 10_000_000_000,
+                };
+                a.insert("i64".into(), v.into());
+            }
+            if i % 7 != 0 {
+                a.insert("u8".into(), (1000 + i % 160).into());
+            }
+            if i % 23 != 0 {
+                let v = match i {
+                    1 => 10_000_000_000_000u64,
+                    2 => 10_000_000_000_000u64 + u32::MAX as u64,
+                    _ => 10_000_000_000_000u64 + (i % 1000) * 1_000_000,
+                };
+                a.insert("u64".into(), v.into());
+            }
+            if i % 29 != 0 {
+                let v = match i % 10 {
+                    0 => -2.5,
+                    1 => -0.0,
+                    2 => 0.0,
+                    3 => f64::INFINITY,
+                    4 => f64::NEG_INFINITY,
+                    _ => ((i % 37) as f64 - 18.0) * 0.5,
+                };
+                a.insert("f".into(), v.into());
+            }
+            if i % 31 != 0 {
+                a.insert("dict".into(), cats[(i as usize) % cats.len()].into());
+            }
+            if i % 37 != 0 {
+                a.insert("raw".into(), format!("r{}", i % 4).into());
+            }
+            oracle_attrs.push(a.clone());
+            docs.push(Document {
+                id: i,
+                embedding: None,
+                attributes: a,
+            });
+        }
+        collection.upsert_batch(&docs).unwrap();
+        collection.seal().unwrap();
+
+        let big_set: Vec<i64> = (-60..=-49).collect();
+        let mixed_i8: Vec<ScalarValue> = big_set
+            .iter()
+            .map(|&v| ScalarValue::Int(v))
+            .chain(std::iter::once(ScalarValue::Int(500)))
+            .collect();
+        let mixed_u8: Vec<ScalarValue> = (1000u64..=1011).map(ScalarValue::Uint).collect();
+        let filters: Vec<Filter> = vec![
+            Filter::Eq("b".into(), true.into()),
+            Filter::NotEq("b".into(), true.into()),
+            Filter::In("b".into(), vec![true.into(), false.into()]),
+            Filter::Eq("i8".into(), 0i64.into()),
+            Filter::NotEq("i8".into(), 0i64.into()),
+            Filter::Lt("i8".into(), (-128i64).into()),
+            Filter::Lte("i8".into(), (-128i64).into()),
+            Filter::Gt("i8".into(), 127i64.into()),
+            Filter::Gte("i8".into(), 127i64.into()),
+            Filter::Lt("i8".into(), (-500i64).into()),
+            Filter::Gt("i8".into(), 500i64.into()),
+            Filter::In("i8".into(), mixed_i8),
+            Filter::Lt("i16".into(), (-30_000i64).into()),
+            Filter::Gt("i16".into(), 35_535i64.into()),
+            Filter::Gte("i16".into(), (-30_000i64).into()),
+            Filter::Eq("i16".into(), 35_535i64.into()),
+            Filter::NotEq("i16".into(), 35_535i64.into()),
+            Filter::Lt("i16".into(), (-10_000_000i64).into()),
+            Filter::Gt("i16".into(), 10_000_000i64.into()),
+            Filter::In(
+                "i16".into(),
+                (-30_000i64..=-29_991).map(ScalarValue::Int).collect(),
+            ),
+            Filter::Lt("i32".into(), (-2_000_000_000i64).into()),
+            Filter::Gt("i32".into(), 2_294_967_295i64.into()),
+            Filter::Lte("i32".into(), (-3_000_000_000i64).into()),
+            Filter::Gte("i32".into(), 3_000_000_000i64.into()),
+            Filter::Eq("i32".into(), 2_294_967_295i64.into()),
+            Filter::In(
+                "i32".into(),
+                vec![
+                    ScalarValue::Int(-2_000_000_000),
+                    ScalarValue::Int(0),
+                    ScalarValue::Int(2_294_967_295),
+                    ScalarValue::Int(7),
+                ],
+            ),
+            Filter::Lt("i64".into(), 0i64.into()),
+            Filter::Gte("i64".into(), 0i64.into()),
+            Filter::Eq("i64".into(), 5_000_000_000_000i64.into()),
+            Filter::In(
+                "i64".into(),
+                vec![
+                    ScalarValue::Int(-5_000_000_000_000),
+                    ScalarValue::Int(0),
+                    ScalarValue::Int(5_000_000_000_000),
+                    ScalarValue::Int(1),
+                    ScalarValue::Int(9),
+                ],
+            ),
+            Filter::Gte("u8".into(), 1005u64.into()),
+            Filter::Eq("u8".into(), 1000u64.into()),
+            Filter::Lte("u8".into(), 1159u64.into()),
+            Filter::NotEq("u8".into(), 1005u64.into()),
+            Filter::Lt("u8".into(), 900u64.into()),
+            Filter::In("u8".into(), mixed_u8),
+            Filter::Eq("u64".into(), 10_000_000_000_000u64.into()),
+            Filter::Gte("u64".into(), (10_000_000_000_000u64 + u32::MAX as u64).into()),
+            Filter::Lt("u64".into(), 0u64.into()),
+            Filter::In(
+                "u64".into(),
+                vec![
+                    ScalarValue::Uint(10_000_000_000_000),
+                    ScalarValue::Uint(10_000_000_001_000_000),
+                    ScalarValue::Uint(0),
+                    ScalarValue::Uint(1),
+                    ScalarValue::Uint(2),
+                ],
+            ),
+            Filter::Lt("f".into(), 0.0.into()),
+            Filter::Lte("f".into(), 0.0.into()),
+            Filter::Gt("f".into(), 0.0.into()),
+            Filter::Gte("f".into(), 0.0.into()),
+            Filter::Eq("f".into(), 0.0.into()),
+            Filter::NotEq("f".into(), 0.0.into()),
+            Filter::Eq("f".into(), f64::NAN.into()),
+            Filter::NotEq("f".into(), f64::NAN.into()),
+            Filter::Lt("f".into(), f64::NAN.into()),
+            Filter::In(
+                "f".into(),
+                vec![
+                    ScalarValue::Float(0.0),
+                    ScalarValue::Float(1.0),
+                    ScalarValue::Float(f64::NAN),
+                ],
+            ),
+            Filter::In(
+                "f".into(),
+                vec![
+                    ScalarValue::Float(-2.0),
+                    ScalarValue::Float(0.0),
+                    ScalarValue::Float(1.0),
+                    ScalarValue::Float(2.0),
+                    ScalarValue::Float(3.0),
+                    ScalarValue::Float(f64::INFINITY),
+                ],
+            ),
+            Filter::Eq("dict".into(), "alpha".into()),
+            Filter::Eq("dict".into(), "missing".into()),
+            Filter::NotEq("dict".into(), "alpha".into()),
+            Filter::In(
+                "dict".into(),
+                vec!["alpha".into(), "gamma".into(), "missing".into()],
+            ),
+            Filter::Gt("dict".into(), "beta".into()),
+            Filter::Lt("dict".into(), "delta".into()),
+            Filter::In(
+                "dict".into(),
+                vec![
+                    "alpha".into(),
+                    "beta".into(),
+                    "gamma".into(),
+                    "delta".into(),
+                    "epsilon".into(),
+                ],
+            ),
+            Filter::Eq("raw".into(), "r2".into()),
+            Filter::NotEq("raw".into(), "r2".into()),
+            Filter::In("raw".into(), vec!["r0".into(), "r2".into()]),
+            Filter::Gt("raw".into(), "r1".into()),
+            Filter::And(vec![
+                Filter::Lt("f".into(), 5.0.into()),
+                Filter::Eq("b".into(), true.into()),
+                Filter::In("dict".into(), vec!["alpha".into(), "gamma".into()]),
+            ]),
+            Filter::Or(vec![
+                Filter::Lt("f".into(), (-5.0).into()),
+                Filter::Gt("i8".into(), 100i64.into()),
+                Filter::Eq("dict".into(), "delta".into()),
+            ]),
+            Filter::Not(Box::new(Filter::And(vec![
+                Filter::Gte("u8".into(), 1050u64.into()),
+                Filter::Lte("u8".into(), 1100u64.into()),
+            ]))),
+            Filter::And(vec![
+                Filter::IsNotNull("b".into()),
+                Filter::NotEq("u8".into(), 1001u64.into()),
+                Filter::Lt("i16".into(), 0i64.into()),
+            ]),
+            Filter::Or(vec![
+                Filter::IsNull("dict".into()),
+                Filter::And(vec![
+                    Filter::Eq("dict".into(), "epsilon".into()),
+                    Filter::Gt("f".into(), 0.0.into()),
+                ]),
+            ]),
+        ];
+
+        // Dense masks, all-active block masks, sparse per-word masks, and mixed sparse/dense words.
+        let all_rows: Vec<RowId> = (0..512).map(|i| RowId::new(0, i)).collect();
+        let block0_rows: Vec<RowId> = (0..256).map(|i| RowId::new(0, i)).collect();
+        let sparse_rows: Vec<RowId> = (0..2u32)
+            .flat_map(|block| {
+                (0..4u32).flat_map(move |word| {
+                    [0u32, 3 + word, 40 + word]
+                        .into_iter()
+                        .map(move |slot| RowId::new(0, (block << 8) | (word * 64 + slot)))
+                })
+            })
+            .collect();
+        let mixed_rows: Vec<RowId> = {
+            let mut rows = Vec::new();
+            let counts = [[1usize, 4, 30, 64], [2, 16, 64, 1]];
+            for (block, block_counts) in counts.iter().enumerate() {
+                for (word, &count) in block_counts.iter().enumerate() {
+                    for slot in 0..count {
+                        rows.push(RowId::new(
+                            0,
+                            (block as u32) << 8 | ((word * 64 + slot) as u32),
+                        ));
+                    }
+                }
+            }
+            rows
+        };
+
+        let snap = collection.segment_snapshot();
+        let columnized = |seg| {
+            snap.get(seg).is_some_and(|e| {
+                e.meta.state == izzydb_storage::codec::SegmentState::Sealed
+                    && e.meta.flags & izzydb_storage::codec::SEG_FLAG_HAS_COLUMNS != 0
+            })
+        };
+        for filter in &filters {
+            let column_filter = ColumnFilter::new(&collection.schema, filter).unwrap();
+            for candidates in [&all_rows, &block0_rows, &sparse_rows, &mixed_rows] {
+                let got = column_filter
+                    .match_candidates(&collection.storage, columnized, candidates)
+                    .unwrap()
+                    .expect("filter should evaluate per candidate");
+                assert_eq!(got.len(), candidates.len());
+                for (&row, cell) in candidates.iter().zip(got.iter()) {
+                    let expected = filter.matches(&oracle_attrs[row.local() as usize]);
+                    assert_eq!(
+                        *cell,
+                        Some(expected),
+                        "filter={filter:?} row={row:?}",
+                    );
+                }
+            }
+        }
     }
 }

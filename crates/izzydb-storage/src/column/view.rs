@@ -60,6 +60,94 @@ impl DictBlockCodes<'_> {
     }
 }
 
+/// Typed zero-copy view of a 256-slot `Int` block payload.
+///
+/// Exposes the physical encoding (constant, frame-of-reference with narrow unsigned deltas,
+/// or full-width little-endian values) so filter evaluation can dispatch once per block and
+/// run width-specialized SIMD kernels without touching raw payload bytes.
+///
+/// ```text
+/// match view.int_values() {
+///     Some(IntBlockValues::ForU8 { base, deltas }) => { /* base + deltas[slot] */ }
+///     Some(IntBlockValues::Full(bytes)) => { /* 256 little-endian i64 values */ }
+///     _ => { /* not an Int block, or empty */ }
+/// }
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub enum IntBlockValues<'a> {
+    /// An empty `Int` block with no present slots (`present_count == 0`).
+    Empty,
+    /// A constant frame-of-reference block (`width == 0`): every present slot has this value.
+    Const(i64),
+    /// Frame-of-reference block storing one-byte unsigned deltas from `base`.
+    ForU8 {
+        /// Minimum value added to each delta.
+        base: i64,
+        /// 256 unsigned one-byte deltas indexed by slot.
+        deltas: &'a [u8],
+    },
+    /// Frame-of-reference block storing little-endian `u16` deltas from `base`.
+    ForU16 {
+        /// Minimum value added to each delta.
+        base: i64,
+        /// 256 little-endian `u16` deltas (512 bytes) indexed by slot.
+        deltas: &'a [u8],
+    },
+    /// Frame-of-reference block storing little-endian `u32` deltas from `base`.
+    ForU32 {
+        /// Minimum value added to each delta.
+        base: i64,
+        /// 256 little-endian `u32` deltas (1024 bytes) indexed by slot.
+        deltas: &'a [u8],
+    },
+    /// Full-width block storing 256 little-endian `i64` values (2048 bytes).
+    Full(&'a [u8]),
+}
+
+/// Typed zero-copy view of a 256-slot `Uint` block payload.
+///
+/// Exposes the physical encoding (constant, frame-of-reference with narrow unsigned deltas,
+/// or full-width little-endian values) so filter evaluation can dispatch once per block and
+/// run width-specialized SIMD kernels without touching raw payload bytes.
+///
+/// ```text
+/// match view.uint_values() {
+///     Some(UintBlockValues::ForU16 { base, deltas }) => { /* base + deltas[slot] */ }
+///     Some(UintBlockValues::Full(bytes)) => { /* 256 little-endian u64 values */ }
+///     _ => { /* not a Uint block, or empty */ }
+/// }
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub enum UintBlockValues<'a> {
+    /// An empty `Uint` block with no present slots (`present_count == 0`).
+    Empty,
+    /// A constant frame-of-reference block (`width == 0`): every present slot has this value.
+    Const(u64),
+    /// Frame-of-reference block storing one-byte unsigned deltas from `base`.
+    ForU8 {
+        /// Minimum value added to each delta.
+        base: u64,
+        /// 256 unsigned one-byte deltas indexed by slot.
+        deltas: &'a [u8],
+    },
+    /// Frame-of-reference block storing little-endian `u16` deltas from `base`.
+    ForU16 {
+        /// Minimum value added to each delta.
+        base: u64,
+        /// 256 little-endian `u16` deltas (512 bytes) indexed by slot.
+        deltas: &'a [u8],
+    },
+    /// Frame-of-reference block storing little-endian `u32` deltas from `base`.
+    ForU32 {
+        /// Minimum value added to each delta.
+        base: u64,
+        /// 256 little-endian `u32` deltas (1024 bytes) indexed by slot.
+        deltas: &'a [u8],
+    },
+    /// Full-width block storing 256 little-endian `u64` values (2048 bytes).
+    Full(&'a [u8]),
+}
+
 /// Zero-copy borrowed view over an encoded 256-slot `ColumnBlock`.
 #[derive(Debug, Clone, Copy)]
 pub struct ColumnBlockView<'a> {
@@ -413,6 +501,110 @@ impl<'a> ColumnBlockView<'a> {
             4 => DictBlockCodes::U32(&self.payload[..ROW_BLOCK_SIZE * 4]),
             _ => return None,
         })
+    }
+
+    /// Load the block's `Bool` value bitmap (`true` bits) as four `u64` words.
+    ///
+    /// Returns `None` for non-`Bool` blocks. Callers still mask with the block's present
+    /// bitmap so absent slots are never treated as `false`.
+    ///
+    /// ```text
+    /// let values = view.bool_values_mask().unwrap();
+    /// let present = view.present_mask();
+    /// let true_mask = [values[0] & present[0], values[1] & present[1], values[2] & present[2], values[3] & present[3]];
+    /// ```
+    #[inline(always)]
+    pub fn bool_values_mask(&self) -> Option<[u64; 4]> {
+        if self.attr_type != AttributeType::Bool {
+            return None;
+        }
+        let mut out = [0u64; 4];
+        for (i, w) in out.iter_mut().enumerate() {
+            let off = i * 8;
+            *w = u64::from_le_bytes(self.payload[off..off + 8].try_into().unwrap());
+        }
+        Some(out)
+    }
+
+    /// Expose the block's `Int` payload as a width-specialized view.
+    ///
+    /// Returns `None` for non-`Int` blocks, and [`IntBlockValues::Empty`] for an empty
+    /// non-FOR block. Frame-of-reference deltas borrow the payload directly.
+    #[inline(always)]
+    pub fn int_values(&self) -> Option<IntBlockValues<'a>> {
+        if self.attr_type != AttributeType::Int {
+            return None;
+        }
+        if (self.flags & COL_FLAG_FOR) != 0 {
+            let base = i64::from_le_bytes(self.payload[0..8].try_into().unwrap());
+            return Some(match self.width {
+                0 => IntBlockValues::Const(base),
+                1 => IntBlockValues::ForU8 {
+                    base,
+                    deltas: &self.payload[8..8 + ROW_BLOCK_SIZE],
+                },
+                2 => IntBlockValues::ForU16 {
+                    base,
+                    deltas: &self.payload[8..8 + ROW_BLOCK_SIZE * 2],
+                },
+                4 => IntBlockValues::ForU32 {
+                    base,
+                    deltas: &self.payload[8..8 + ROW_BLOCK_SIZE * 4],
+                },
+                _ => return None,
+            });
+        }
+        match self.width {
+            0 => Some(IntBlockValues::Empty),
+            8 => Some(IntBlockValues::Full(&self.payload[..ROW_BLOCK_SIZE * 8])),
+            _ => None,
+        }
+    }
+
+    /// Expose the block's `Uint` payload as a width-specialized view.
+    ///
+    /// Returns `None` for non-`Uint` blocks, and [`UintBlockValues::Empty`] for an empty
+    /// non-FOR block. Frame-of-reference deltas borrow the payload directly.
+    #[inline(always)]
+    pub fn uint_values(&self) -> Option<UintBlockValues<'a>> {
+        if self.attr_type != AttributeType::Uint {
+            return None;
+        }
+        if (self.flags & COL_FLAG_FOR) != 0 {
+            let base = u64::from_le_bytes(self.payload[0..8].try_into().unwrap());
+            return Some(match self.width {
+                0 => UintBlockValues::Const(base),
+                1 => UintBlockValues::ForU8 {
+                    base,
+                    deltas: &self.payload[8..8 + ROW_BLOCK_SIZE],
+                },
+                2 => UintBlockValues::ForU16 {
+                    base,
+                    deltas: &self.payload[8..8 + ROW_BLOCK_SIZE * 2],
+                },
+                4 => UintBlockValues::ForU32 {
+                    base,
+                    deltas: &self.payload[8..8 + ROW_BLOCK_SIZE * 4],
+                },
+                _ => return None,
+            });
+        }
+        match self.width {
+            0 => Some(UintBlockValues::Empty),
+            8 => Some(UintBlockValues::Full(&self.payload[..ROW_BLOCK_SIZE * 8])),
+            _ => None,
+        }
+    }
+
+    /// Expose the raw little-endian `f64` payload of a `Float` block (2,048 bytes).
+    ///
+    /// Returns `None` for non-`Float` blocks.
+    #[inline(always)]
+    pub fn float_bytes(&self) -> Option<&'a [u8]> {
+        if self.attr_type != AttributeType::Float {
+            return None;
+        }
+        Some(&self.payload[..ROW_BLOCK_SIZE * 8])
     }
 
     /// Resolve a dictionary-coded string slot to its validated UTF-8 entry.
